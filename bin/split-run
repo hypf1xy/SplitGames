@@ -784,8 +784,8 @@ try:
             use_srt_here = bool(srt_prefix) and not launch_exe.lower().endswith(".appimage")
             if use_srt_here:
                 for sd in srt_dirs:
-                    if sd not in h_ro: h_ro.append(sd)
-                pv_rw = [p for p in [mnt, gse_dir if gb_mode != "none" else ""] + h_rw if p and os.path.isdir(p) and ":" not in p]
+                    if sd not in h_rw: h_rw.append(sd)
+                pv_rw = [p for p in [mnt, gse_dir if gb_mode != "none" else ""] + [x for x in h_rw if x not in srt_dirs] if p and os.path.isdir(p) and ":" not in p]
                 if pv_rw:
                     prev_pvrw = [x for x in env_d.get("PRESSURE_VESSEL_FILESYSTEMS_RW", "").split(":") if x]
                     for p in pv_rw:
