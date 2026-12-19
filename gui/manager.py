@@ -17,6 +17,7 @@ class GameManagerPage(QWidget):
         self._existing_lslugs = set()
         self._sel_runner = ""
         self._games = []
+        self._prune_keep = max(0, int(core.load_ui_cfg().get("prune_backups_keep", 2)))
         self._build_ui()
 
     def _build_ui(self):
@@ -51,7 +52,7 @@ class GameManagerPage(QWidget):
         fg = QGridLayout(); fg.setSpacing(8)
         self.ed_target = QLineEdit(); self.ed_target.setPlaceholderText("Lutris slug or file path"); self.ed_target.textEdited.connect(lambda _t: setattr(self, "_sel_runner", ""))
         self.ed_slug = QLineEdit(); self.ed_slug.setPlaceholderText("Empty = auto")
-        self.sp_add_p = QSpinBox(); self.sp_add_p.setRange(0, 4); self.sp_add_p.setSpecialValueText("Current/2"); self.sp_add_p.setValue(0)
+        self.sp_add_p = QSpinBox(); self.sp_add_p.setRange(0, 4); self.sp_add_p.setSpecialValueText("Default"); self.sp_add_p.setValue(0)
         self.ed_add_appid = QLineEdit(); self.ed_add_appid.setPlaceholderText("Auto")
         self.cb_add_gb = QComboBox(); self.cb_add_gb.addItems(["auto", "dll", "steamclient", "none"])
         self.cb_add_gbv = QComboBox(); self.cb_add_gbv.addItems(["experimental", "regular"]); self.cb_add_gbv.setEnabled(False)
@@ -106,8 +107,8 @@ class GameManagerPage(QWidget):
         b_upa = QPushButton("Upgrade All (--all)"); b_upa.clicked.connect(lambda: self._run_upgrade(True))
         b_ai = QPushButton("Update AppImage..."); b_ai.clicked.connect(self._run_upgrade_appimage)
         b_gb = QPushButton("Select Goldberg Archive..."); b_gb.clicked.connect(self._run_upgrade_goldberg)
-        b_prn = QPushButton("Prune Backups (keep 2)"); b_prn.clicked.connect(self._run_prune_backups)
-        for b in (b_up1, b_upa, b_ai, b_gb, b_prn): r1.addWidget(b)
+        self.btn_prune = QPushButton(f"Prune Backups (keep {self._prune_keep})"); self.btn_prune.clicked.connect(self._run_prune_backups)
+        for b in (b_up1, b_upa, b_ai, b_gb, self.btn_prune): r1.addWidget(b)
         v.addLayout(r1)
         r2 = QHBoxLayout(); r2.setSpacing(8)
         b_ref = QPushButton("Refresh Sizes"); b_ref.clicked.connect(self._populate_manage_table)
@@ -224,8 +225,12 @@ class GameManagerPage(QWidget):
         cmd = [os.path.join(core.BIN_DIR, "split-upgrade"), "--goldberg", fp, "--all", "--no-context"]
         self.runActionRequested.emit("Upgrade Goldberg", cmd, True)
 
+    def set_prune_keep(self, n):
+        self._prune_keep = max(0, int(n))
+        self.btn_prune.setText(f"Prune Backups (keep {self._prune_keep})")
+
     def _run_prune_backups(self):
-        self.runActionRequested.emit("Prune backups", [os.path.join(core.BIN_DIR, "split-upgrade"), "--prune-backups", "2", "--no-context"], True)
+        self.runActionRequested.emit("Prune backups", [os.path.join(core.BIN_DIR, "split-upgrade"), "--prune-backups", str(self._prune_keep), "--no-context"], True)
 
     def _run_remove(self, delete_saves):
         sg = self._selected_mgr_slug()

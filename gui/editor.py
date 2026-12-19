@@ -413,3 +413,6 @@ class GameEditorPage(QWidget):
             self.cb_proton.setEditText(dp)
             if not os.path.isfile(os.path.join(dp, "proton")) and not os.path.isfile(os.path.join(dp, "bin", "wine")):
                 QMessageBox.warning(self, "Check Proton Folder", "No 'proton' or 'bin/wine' found in the selected folder. Make sure this is a valid Proton/Wine directory.")
+
+    def has_unsaved_changes(self):
+        return bool(self._slug and (self._json_dirty or self._form_dirty_check()))

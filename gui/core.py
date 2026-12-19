@@ -1,4 +1,5 @@
-import glob, json, os, re, shutil, sqlite3, subprocess, tempfile, time
+from typing import Any
+import copy, glob, json, os, re, shutil, sqlite3, subprocess, tempfile, time
 
 NL = chr(10)
 HOME = os.path.expanduser("~")
@@ -64,21 +65,79 @@ def save_game_json(slug, data):
     atomic_write_json(path, clean)
     return path
 
+DEFAULT_UI_CFG: dict[str, Any] = {
+    "width": 1280,
+    "height": 820,
+    "hide_on_launch": False,
+    "minimize_on_close": True,
+    "log_open": False,
+    "pad_nav": False,
+    "default_use_gamescope": True,
+    "prune_backups_keep": 2,
+    "warn_unsaved_nav": True,
+    "default_profiles": ["Player1", "Player2", "Player3", "Player4"],
+    "default_proton": "Proton-GE Latest",
+    "default_players": 2,
+    "default_vertical_2p": True,
+    "default_single_monitor_split": False,
+    "default_force_16_9": False,
+    "default_render_w": 1280,
+    "default_render_h": 720,
+    "default_scaler": "",
+    "default_stretch_wide": False,
+    "default_lowres_600p": False,
+    "default_fps_limit": 60,
+    "default_mangohud_af": 16,
+    "default_vkbasalt": "auto",
+    "default_grab_cursor": False,
+    "default_pause_between_starts": 1.0,
+    "default_auto_register": True,
+    "default_wow64": "auto",
+    "default_sony_xinput": True,
+    "default_hidraw": "auto",
+    "default_goldberg_mode": "auto",
+    "default_goldberg_variant_win": "experimental",
+    "default_goldberg_variant_linux": "regular",
+    "default_eos_mode": "auto",
+    "default_netns_mode": "auto",
+    "default_isolate_tmp": False,
+    "default_isolate_dbus": False,
+    "default_expose_wayland": False,
+    "default_isolate_dev": False,
+    "default_no_overlay_mode": "auto",
+    "default_env": {},
+}
+
+def validate_profiles(profs):
+    cleaned = []
+    seen = set()
+    for p in profs:
+        s = str(p).strip()
+        if not s:
+            continue
+        if s in (".", "..") or "/" in s or chr(92) in s:
+            return None, f"Invalid profile name: {s}"
+        if s in seen:
+            return None, f"Duplicate profile name: {s}"
+        seen.add(s)
+        cleaned.append(s)
+    if not cleaned:
+        return None, "At least one profile name is required."
+    return cleaned, ""
+
 def load_ui_cfg():
-    def_cfg = {
-        "width": 1280,
-        "height": 820,
-        "hide_on_launch": False,
-        "minimize_on_close": True,
-        "log_open": False,
-        "pad_nav": False,
-        "default_proton": "Proton-GE Latest",
-    }
+    def_cfg = copy.deepcopy(DEFAULT_UI_CFG)
     if os.path.isfile(GUI_CFG_PATH):
         try:
             d = json.load(open(GUI_CFG_PATH, encoding="utf-8"))
-            if isinstance(d, dict): def_cfg.update(d)
-        except Exception: pass
+            if isinstance(d, dict):
+                def_cfg.update(d)
+        except Exception:
+            pass
+    if not isinstance(def_cfg.get("default_profiles"), list):
+        def_cfg["default_profiles"] = list(DEFAULT_UI_CFG["default_profiles"])
+    if not isinstance(def_cfg.get("default_env"), dict):
+        def_cfg["default_env"] = {}
     return def_cfg
 
 def save_ui_cfg(d):

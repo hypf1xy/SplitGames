@@ -16,16 +16,48 @@ def resolve_goldberg_root():
     return os.path.expanduser("~/.local/share/split-screen/goldberg")
 gb_root = resolve_goldberg_root()
 
-def load_default_proton():
+def load_global_defaults():
     cfg_p = os.path.expanduser("~/.config/split-gui/ui.json")
     if os.path.isfile(cfg_p):
         try:
             d = json.load(open(cfg_p, encoding="utf-8"))
-            if isinstance(d, dict) and "default_proton" in d:
-                return str(d.get("default_proton") or "").strip()
+            if isinstance(d, dict):
+                return d
         except Exception:
             pass
-    return "Proton-GE Latest"
+    return {}
+
+def g_int(d, key, fallback, lo=None, hi=None):
+    try:
+        v = int(d.get(key, fallback))
+    except Exception:
+        v = int(fallback)
+    if lo is not None: v = max(lo, v)
+    if hi is not None: v = min(hi, v)
+    return v
+
+def g_float(d, key, fallback, lo=None, hi=None):
+    try:
+        v = float(d.get(key, fallback))
+    except Exception:
+        v = float(fallback)
+    if lo is not None: v = max(lo, v)
+    if hi is not None: v = min(hi, v)
+    return v
+
+def valid_profiles(raw_list):
+    if not isinstance(raw_list, list):
+        return None
+    out = []; seen = set()
+    for x in raw_list:
+        s = str(x).strip()
+        if not s: continue
+        if s in (".", "..") or "/" in s or chr(92) in s or s in seen:
+            return None
+        seen.add(s); out.append(s)
+    return out or None
+
+gcfg = load_global_defaults()
 
 def parse_yml_tree(path):
     if yaml is not None:
@@ -362,12 +394,12 @@ def write_steam_settings(st, appid, api_dir, native=False):
     else: open(os.path.join(st, "configs.overlay.ini"), "w").write(chr(10).join(["[overlay::general]", "enable_experimental_overlay=0"]) + chr(10))
 
 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
-    print("Usage: split-add <lutris-slug|file> [--slug name] [--players 2] [--appid ID] [--runner wine|linux] [--proton name|path] [--goldberg dll|steamclient|none] [--gb-variant regular|experimental] [--eos auto|dll|none] [--eos-appid ID] [--600p] [--horizontal] [--no-overlay|--overlay] [--netns|--no-netns] [--isolate-dbus] [--expose-wayland] [--reset-ids] [--no-register]")
+    print("Usage: split-add <lutris-slug|file> [--slug name] [--players 2] [--appid ID] [--runner wine|linux] [--proton name|path] [--goldberg dll|steamclient|none] [--gb-variant regular|experimental] [--eos auto|dll|none] [--eos-appid ID] [--600p] [--horizontal] [--no-overlay|--overlay] [--netns|--no-netns] [--isolate-dbus] [--expose-wayland] [--reset-ids] [--register|--no-register]")
     sys.exit(1)
 
 target = sys.argv[1]; opts = sys.argv[2:]; slug = None; players = None; appid = None; runner_opt = None; proton_opt = None
 gb_mode = "dll"; gb_explicit = False; gb_variant = None; eos_mode = "auto"; eos_explicit = False; eos_appid_opt = None
-lowres = None; vert = None; reset_ids = False; do_reg = True; no_overlay_opt = False; force_overlay_opt = False; netns_opt = None; iso_dbus_opt = None; exp_wl_opt = None; i = 0
+lowres = None; vert = None; reset_ids = False; reg_opt = None; no_overlay_opt = False; force_overlay_opt = False; netns_opt = None; iso_dbus_opt = None; exp_wl_opt = None; i = 0
 while i < len(opts):
     a = opts[i]
     if a == "--slug" and i + 1 < len(opts): slug = opts[i + 1]; i += 2
@@ -410,7 +442,8 @@ while i < len(opts):
     elif a == "--expose-wayland": exp_wl_opt = True; i += 1
     elif a == "--no-expose-wayland": exp_wl_opt = False; i += 1
     elif a == "--reset-ids": reset_ids = True; i += 1
-    elif a == "--no-register": do_reg = False; i += 1
+    elif a == "--no-register": reg_opt = False; i += 1
+    elif a == "--register": reg_opt = True; i += 1
     else: i += 1
 
 if not slug:
@@ -493,7 +526,19 @@ sys_dirs = {"/", "/bin", "/sbin", "/usr", "/usr/bin", "/usr/sbin", "/usr/local/b
 in_sys_dir = abs_root in sys_dirs
 apps_dir_u = os.path.abspath(os.path.expanduser("~/Applications"))
 shared_app_dir = (not has_wdir) and (in_sys_dir or abs_root == apps_dir_u or exe_abs.lower().endswith(".appimage"))
-no_overlay = no_overlay_opt or ((not force_overlay_opt) and (bool(prev_cfg.get("no_overlay", False)) or in_sys_dir or (not has_wdir and (abs_root == apps_dir_u or exe_abs.lower().endswith(".appimage")))))
+g_no_ovl = str(gcfg.get("default_no_overlay_mode", "auto")).lower()
+if no_overlay_opt:
+    no_overlay = True
+elif in_sys_dir:
+    no_overlay = True
+elif force_overlay_opt:
+    no_overlay = False
+elif "no_overlay" in prev_cfg:
+    no_overlay = bool(prev_cfg["no_overlay"])
+elif g_no_ovl in ("true", "false"):
+    no_overlay = (g_no_ovl == "true")
+else:
+    no_overlay = (not has_wdir and (abs_root == apps_dir_u or exe_abs.lower().endswith(".appimage")))
 want_64 = (arch == "x64")
 
 if shared_app_dir:
@@ -518,15 +563,23 @@ elif api_dll:
 else: is64 = want_64
 
 eos_dir, eos_dll = eos_hits[0] if eos_hits else (None, None)
+g_eos_def = str(gcfg.get("default_eos_mode", "auto")).lower()
 if eos_mode == "auto":
     if not eos_explicit and "eos_mode" in prev_cfg: eos_mode = prev_cfg["eos_mode"]
+    elif not eos_explicit and g_eos_def == "none": eos_mode = "none"
     else: eos_mode = "dll" if eos_dll else "none"
+if not gb_explicit:
+    g_gb_def = str(gcfg.get("default_goldberg_mode", "auto")).lower()
+    if "goldberg_mode" in prev_cfg: gb_mode = prev_cfg["goldberg_mode"]
+    elif g_gb_def == "none": gb_mode = "none"
+    elif g_gb_def == "steamclient": gb_mode = "steamclient" if api_dll else "none"
+    else: gb_mode = "dll" if api_dll else "none"
 if no_overlay and (gb_mode == "dll" or eos_mode == "dll"):
     print("[split-add] WARN: Overlay DLLs are not applied when no_overlay=True. Use --overlay or --goldberg steamclient if needed.")
-if not gb_explicit:
-    if "goldberg_mode" in prev_cfg: gb_mode = prev_cfg["goldberg_mode"]
-    elif not api_dll: gb_mode = "none"
-if not gb_variant: gb_variant = prev_cfg.get("goldberg_variant") or ("regular" if native else "experimental")
+if not gb_variant:
+    g_var_def = str(gcfg.get("default_goldberg_variant_linux", "regular") if native else gcfg.get("default_goldberg_variant_win", "experimental")).lower()
+    if g_var_def not in ("regular", "experimental"): g_var_def = "regular" if native else "experimental"
+    gb_variant = prev_cfg.get("goldberg_variant") or g_var_def
 gb_linux_dir = os.path.join(gb_root, "releaselinux", gb_variant)
 if not os.path.isdir(gb_linux_dir):
     alt_v = "experimental" if gb_variant == "regular" else "regular"
@@ -545,6 +598,11 @@ for lroot in (os.path.expanduser("~/.config/lutris"), os.path.expanduser("~/.loc
             if is_run and isinstance(lt.get("wine"), dict):
                 runner_wsec.update(lt.get("wine", {}))
 env_d = {}; skip_env = {"WINEPREFIX", "PROTONPATH", "MANGOHUD", "MANGOHUD_CONFIG", "ENABLE_VKBASALT", "PROTON_USE_WOW64", "PROTON_ENABLE_WAYLAND"}
+g_def_env = gcfg.get("default_env", {})
+if isinstance(g_def_env, dict):
+    for ek, ev in g_def_env.items():
+        eks = str(ek).strip()
+        if eks and eks not in skip_env and not eks.startswith("STEAM_"): env_d[eks] = str(ev)
 inh_skip = skip_env | {"MESA_LOADER_DRIVER_OVERRIDE", "GALLIUM_DRIVER", "LD_PRELOAD", "MANGOHUD_DLSYM", "ENABLE_GAMESCOPE_WSI", "GAMEID"}
 for ek, ev in inh_env.items():
     if ek not in inh_skip and not ek.startswith("STEAM_"): env_d[ek] = ev
@@ -561,10 +619,12 @@ if isinstance(base_env, dict):
 all_env_raw = dict(inh_env)
 if isinstance(base_env, dict):
     for ek, ev in base_env.items(): all_env_raw[str(ek)] = str(ev)
-lutris_vkbasalt = (all_env_raw["ENABLE_VKBASALT"] == "1") if "ENABLE_VKBASALT" in all_env_raw else True
-lutris_wow64 = (all_env_raw["PROTON_USE_WOW64"] == "1") if "PROTON_USE_WOW64" in all_env_raw else True
+vk_def = str(gcfg.get("default_vkbasalt", "auto")).lower()
+w64_def = str(gcfg.get("default_wow64", "auto")).lower()
+lutris_vkbasalt = (all_env_raw["ENABLE_VKBASALT"] == "1") if "ENABLE_VKBASALT" in all_env_raw else (vk_def == "true" if vk_def in ("true", "false") else True)
+lutris_wow64 = (all_env_raw["PROTON_USE_WOW64"] == "1") if "PROTON_USE_WOW64" in all_env_raw else (w64_def == "true" if w64_def in ("true", "false") else True)
 game_wsec = (tree.get("wine", {}) if (not direct_exe and isinstance(tree, dict) and isinstance(tree.get("wine"), dict)) else {})
-def_proton = load_default_proton()
+def_proton = str(gcfg.get("default_proton") or "").strip() if "default_proton" in gcfg else "Proton-GE Latest"
 proton_ver = os.path.expanduser(str(proton_opt or game_wsec.get("version") or prev_cfg.get("proton") or def_proton or runner_wsec.get("version") or "Proton-GE Latest"))
 if native: env_d.pop("WINEDLLOVERRIDES", None)
 
@@ -628,7 +688,7 @@ else:
             if nv: env_d["WINEDLLOVERRIDES"] = nv
             else: env_d.pop("WINEDLLOVERRIDES", None)
 
-profiles = prev_cfg.get("profiles") or ["Player1", "Player2", "Player3", "Player4"]
+profiles = prev_cfg.get("profiles") or valid_profiles(gcfg.get("default_profiles")) or ["Player1", "Player2", "Player3", "Player4"]
 eos_info = None
 if eos_mode == "dll":
     if native:
@@ -697,7 +757,21 @@ else:
 prev_args = prev_cfg.get("args", "")
 if extra_args and prev_args and extra_args != prev_args:
     print(f"[split-add] WARN: Lutris args ({extra_args}) override previous args ({prev_args}).")
-_eff_netns = (netns_opt if netns_opt is not None else bool(prev_cfg.get("netns", gb_mode != "none" or eos_mode != "none")))
+g_net_def = str(gcfg.get("default_netns_mode", "auto")).lower()
+if netns_opt is not None:
+    _eff_netns = netns_opt
+elif "netns" in prev_cfg:
+    _eff_netns = bool(prev_cfg["netns"])
+elif g_net_def in ("true", "false"):
+    _eff_netns = (g_net_def == "true")
+else:
+    _eff_netns = (gb_mode != "none" or eos_mode != "none")
+if reg_opt is not None:
+    do_reg = reg_opt
+elif "no_register" in prev_cfg:
+    do_reg = not bool(prev_cfg["no_register"])
+else:
+    do_reg = bool(gcfg.get("default_auto_register", True))
 if (not _eff_netns) and gb_mode != "none": print("[split-add] WARN: netns=False with Goldberg enabled; disable_lan_only=1 may allow external traffic.")
 cfg = dict(prev_cfg)
 cfg.update({
@@ -705,24 +779,39 @@ cfg.update({
     "exe": rel_exe, "gameroot": gameroot,
     "seed_prefix": ("" if native else seed_pfx),
     "proton": ("" if native else proton_ver),
-    "players": players if players is not None else int(prev_cfg.get("players", 2)),
+    "players": players if players is not None else g_int(prev_cfg, "players", g_int(gcfg, "default_players", 2, 1, 4), 1, 4),
     "profiles": profiles,
-    "vertical_2p": vert if vert is not None else bool(prev_cfg.get("vertical_2p", True)),
-    "lowres_600p": lowres if lowres is not None else bool(prev_cfg.get("lowres_600p", False)),
-    "stretch_wide": bool(prev_cfg.get("stretch_wide", False)),
+    "vertical_2p": vert if vert is not None else bool(prev_cfg.get("vertical_2p", gcfg.get("default_vertical_2p", True))),
+    "single_monitor_split": bool(prev_cfg.get("single_monitor_split", gcfg.get("default_single_monitor_split", False))),
+    "force_16_9": bool(prev_cfg.get("force_16_9", gcfg.get("default_force_16_9", False))),
+    "render_w": g_int(prev_cfg, "render_w", g_int(gcfg, "default_render_w", 1280, 320, 7680), 320, 7680),
+    "render_h": g_int(prev_cfg, "render_h", g_int(gcfg, "default_render_h", 720, 240, 4320), 240, 4320),
+    "lowres_600p": lowres if lowres is not None else bool(prev_cfg.get("lowres_600p", gcfg.get("default_lowres_600p", False))),
+    "stretch_wide": bool(prev_cfg.get("stretch_wide", gcfg.get("default_stretch_wide", False))),
     "wow64": (False if native else (bool(prev_cfg["wow64"]) if "wow64" in prev_cfg else lutris_wow64)),
-    "sony_xinput": (False if native else bool(prev_cfg.get("sony_xinput", True))),
-    "grab_cursor": bool(prev_cfg.get("grab_cursor", False)),
-    "isolate_tmp": bool(prev_cfg.get("isolate_tmp", False)),
-    "isolate_dbus": (iso_dbus_opt if iso_dbus_opt is not None else bool(prev_cfg.get("isolate_dbus", False))),
-    "expose_wayland": (exp_wl_opt if exp_wl_opt is not None else bool(prev_cfg.get("expose_wayland", False))),
-    "netns": (netns_opt if netns_opt is not None else bool(prev_cfg.get("netns", gb_mode != "none" or eos_mode != "none"))),
-    "fps_limit": int(prev_cfg.get("fps_limit", 60)), "vkbasalt": (bool(prev_cfg["vkbasalt"]) if "vkbasalt" in prev_cfg else lutris_vkbasalt), "mangohud_af": int(prev_cfg.get("mangohud_af", 16)),
+    "sony_xinput": (False if native else bool(prev_cfg.get("sony_xinput", gcfg.get("default_sony_xinput", True)))),
+    "grab_cursor": bool(prev_cfg.get("grab_cursor", gcfg.get("default_grab_cursor", False))),
+    "pause_between_starts": g_float(prev_cfg, "pause_between_starts", g_float(gcfg, "default_pause_between_starts", 1.0, 0.0, 15.0), 0.0, 15.0),
+    "isolate_tmp": bool(prev_cfg.get("isolate_tmp", gcfg.get("default_isolate_tmp", False))),
+    "isolate_dbus": (iso_dbus_opt if iso_dbus_opt is not None else bool(prev_cfg.get("isolate_dbus", gcfg.get("default_isolate_dbus", False)))),
+    "expose_wayland": (exp_wl_opt if exp_wl_opt is not None else bool(prev_cfg.get("expose_wayland", gcfg.get("default_expose_wayland", False)))),
+    "isolate_dev": bool(prev_cfg.get("isolate_dev", gcfg.get("default_isolate_dev", False))),
+    "netns": _eff_netns,
+    "fps_limit": g_int(prev_cfg, "fps_limit", g_int(gcfg, "default_fps_limit", 60, 0, 360), 0, 360),
+    "vkbasalt": (bool(prev_cfg["vkbasalt"]) if "vkbasalt" in prev_cfg else lutris_vkbasalt),
+    "mangohud_af": g_int(prev_cfg, "mangohud_af", g_int(gcfg, "default_mangohud_af", 16, 0, 16), 0, 16),
     "steam_appid": appid, "goldberg_mode": gb_mode, "eos_mode": eos_mode, "no_register": (not do_reg),
     "goldberg_win_dir": os.path.join(gb_root, "steamclient_experimental"),
     "goldberg_linux_dir": gb_linux_dir, "goldberg_variant": gb_variant,
     "args": extra_args or prev_cfg.get("args", ""), "env": env_d,
 })
+eff_scaler = str(prev_cfg.get("scaler") or gcfg.get("default_scaler") or "").strip()
+if eff_scaler:
+    cfg["scaler"] = eff_scaler
+if "hidraw" in prev_cfg:
+    cfg["hidraw"] = prev_cfg["hidraw"]
+elif str(gcfg.get("default_hidraw", "auto")).lower() in ("true", "false"):
+    cfg["hidraw"] = (str(gcfg.get("default_hidraw")).lower() == "true")
 os.makedirs(os.path.join(base, "games"), exist_ok=True)
 open(cfg_out, "w").write(json.dumps(cfg, indent=2) + chr(10))
 print(f"[split-add] {gname} -> {cfg_out} (native={native}, arch={arch}, AppID={appid}, Goldberg={gb_mode}, EOS={eos_mode})")

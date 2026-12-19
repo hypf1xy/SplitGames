@@ -3,12 +3,12 @@ from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, Qt, QTimer, QU
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 )
-import core, theme, widgets, editor, manager, gamepad
+import core, theme, widgets, editor, manager, gamepad, settings
 
 class MainWindow(QMainWindow):
     def __init__(self, smoke_mode=False):
@@ -32,6 +32,7 @@ class MainWindow(QMainWindow):
         self._cards = {}
         self._grid_cols = 0
         self._tray_notified = False
+        self._syncing_toggles = False
         self.tray = None
         self.setWindowTitle("SplitGames")
         self.setWindowIcon(widgets.make_app_icon())
@@ -93,6 +94,7 @@ class MainWindow(QMainWindow):
             "Add && Remove",
             "Controllers && Profiles",
             "System && Maintenance",
+            "Global Settings",
         )
         for idx, text in enumerate(nav_items):
             b = QPushButton(text); b.setObjectName("NavBtn")
@@ -102,11 +104,13 @@ class MainWindow(QMainWindow):
         sl.addStretch(1)
         self.cb_hide_launch = QCheckBox("Hide to tray on launch")
         self.cb_hide_launch.setChecked(bool(self.ui_cfg.get("hide_on_launch", False)))
+        self.cb_hide_launch.toggled.connect(lambda _v: self._on_sidebar_toggle())
         self.cb_tray_close = QCheckBox("Minimize to tray on close")
         self.cb_tray_close.setChecked(bool(self.ui_cfg.get("minimize_on_close", True)))
+        self.cb_tray_close.toggled.connect(lambda _v: self._on_sidebar_toggle())
         self.cb_pad_nav = QCheckBox("Gamepad UI navigation")
         self.cb_pad_nav.setChecked(bool(self.ui_cfg.get("pad_nav", False)))
-        self.cb_pad_nav.toggled.connect(lambda _v: self._sync_gamepad_mon())
+        self.cb_pad_nav.toggled.connect(lambda _v: self._on_sidebar_toggle())
         sl.addWidget(self.cb_hide_launch); sl.addWidget(self.cb_tray_close); sl.addWidget(self.cb_pad_nav)
         ver_lbl = QLabel("v1.0 · PySide6"); ver_lbl.setObjectName("SubLbl"); ver_lbl.setContentsMargins(4, 6, 0, 0)
         sl.addWidget(ver_lbl)
@@ -123,6 +127,9 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.manager_page)
         self.stack.addWidget(self._build_pads_page())
         self.stack.addWidget(self._build_system_page())
+        self.settings_page = settings.GlobalSettingsPage(self.ui_cfg)
+        self.settings_page.settingsSaved.connect(self._on_settings_saved)
+        self.stack.addWidget(self.settings_page)
         body.addWidget(self.stack, 1)
         v.addLayout(body, 1)
 
@@ -260,19 +267,7 @@ class MainWindow(QMainWindow):
             nl = QLabel(lbl); nl.setObjectName("SubLbl")
             vl = QLabel("..."); vl.setStyleSheet("font-size:15px; font-weight:700; color:#f2f5fb; background:transparent;")
             fl.addWidget(nl); fl.addWidget(vl); self.sys_grid.addWidget(fr, i // 3, i % 3); self.sys_cards[k] = vl
-        v.addLayout(self.sys_grid)
-        v.addWidget(self._sec_lbl("DEFAULT PROTON (NEW GAMES)"))
-        pr_row = QHBoxLayout(); pr_row.setSpacing(8)
-        self.cb_def_proton = QComboBox(); self.cb_def_proton.setEditable(True)
-        self.cb_def_proton.addItems(core.list_proton_runners())
-        self.cb_def_proton.setEditText(str(self.ui_cfg.get("default_proton", "Proton-GE Latest")))
-        self.cb_def_proton.setToolTip("Used by split-add when the game has no Lutris Wine version. Leave empty to fall back to Lutris runners/wine.yml.")
-        b_dp_br = QPushButton("Browse..."); b_dp_br.clicked.connect(self._pick_default_proton)
-        b_dp_sv = QPushButton("Save"); b_dp_sv.setObjectName("PrimaryBtn"); b_dp_sv.setFixedHeight(32); b_dp_sv.clicked.connect(self._save_default_proton)
-        b_dp_rs = QPushButton("Reset"); b_dp_rs.clicked.connect(self._reset_default_proton)
-        pr_row.addWidget(self.cb_def_proton, 1); pr_row.addWidget(b_dp_br); pr_row.addWidget(b_dp_sv); pr_row.addWidget(b_dp_rs)
-        v.addLayout(pr_row)
-        v.addWidget(self._sec_lbl("MAINTENANCE"))
+        v.addLayout(self.sys_grid); v.addWidget(self._sec_lbl("MAINTENANCE"))
         ar1 = QHBoxLayout(); ar1.setSpacing(8)
         b_upd = QPushButton("Health Check && Update Context"); b_upd.clicked.connect(lambda: self._start_cli("split-update", [os.path.join(core.BIN_DIR, "split-update")], open_log=True))
         b_syn = QPushButton("Refresh Shortcuts (--sync)"); b_syn.clicked.connect(lambda: self._start_cli("split-update --sync", [os.path.join(core.BIN_DIR, "split-update"), "--sync"], open_log=True))
@@ -317,12 +312,18 @@ class MainWindow(QMainWindow):
     def _force_quit(self): self._quitting = True; self.close()
 
     def switch_page(self, idx):
+        cur_idx = self.stack.currentIndex()
+        if cur_idx == 1 and idx != 1 and self.ui_cfg.get("warn_unsaved_nav", True) and self.editor_page.has_unsaved_changes():
+            ans = QMessageBox.question(self, "Unsaved Changes", "Discard unsaved changes for " + self.editor_page._slug + "?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         self.stack.setCurrentIndex(idx)
         for i, b in enumerate(self.nav_btns):
             b.setProperty("active", "true" if i == idx else "false")
             b.style().unpolish(b); b.style().polish(b)
         if idx == 1 and self.selected_slug and self.editor_page._slug != self.selected_slug: self.editor_page.load_game(self.selected_slug)
         if idx == 4: self._refresh_relay_stats()
+        if idx == 5: self.settings_page.refresh_runners()
         self._sync_gamepad_mon()
 
     def _edit_selected(self):
@@ -384,7 +385,7 @@ class MainWindow(QMainWindow):
             vert = bool(g.get("vertical_2p", True)); self.btn_vert.setChecked(vert); self.btn_horiz.setChecked(not vert)
             self.cb_force_split.setChecked(bool(g.get("single_monitor_split", False)))
             self.cb_force_split.setEnabled(len(self.monitors) >= 2)
-            self.cb_gamescope.setChecked(True); self.cb_netns.setChecked(bool(g.get("netns", False)))
+            self.cb_gamescope.setChecked(bool(self.ui_cfg.get("default_use_gamescope", True))); self.cb_netns.setChecked(bool(g.get("netns", False)))
             cfg_pads = g.get("pads")
             if isinstance(cfg_pads, list) and cfg_pads: self._pad_order = [int(x) for x in cfg_pads]
             else: self._pad_order = list(range(max(4, len(self.pads))))
@@ -447,11 +448,8 @@ class MainWindow(QMainWindow):
             self.pad_map_lbl.setText("-"); self.btn_launch.setEnabled(False); self.btn_stop.setEnabled(False)
             self.preview.set_layout_data([], "")
         self._refresh_status(); self._refresh_pads_table(); self._refresh_profiles_table()
-        if hasattr(self, "cb_def_proton"):
-            cur_dp = self.cb_def_proton.currentText()
-            self.cb_def_proton.clear()
-            self.cb_def_proton.addItems(core.list_proton_runners())
-            self.cb_def_proton.setEditText(cur_dp)
+        if hasattr(self, "settings_page"):
+            self.settings_page.refresh_runners()
         self.editor_page.refresh_games(self.games, self.selected_slug, self.sessions)
         self.manager_page.refresh_all(self.games)
         self._set_status("Status refreshed.")
@@ -600,25 +598,34 @@ class MainWindow(QMainWindow):
         row = self.prof_table.currentRow(); profs = core.get_profiles_info()
         if 0 <= row < len(profs): self._open_path(profs[row]["path"])
         elif profs: self._open_path(profs[0]["path"])
-    def _pick_default_proton(self):
-        start = os.path.expanduser(self.cb_def_proton.currentText().strip())
-        if not os.path.isdir(start):
-            start = core.RUNNERS_WINE_DIR if os.path.isdir(core.RUNNERS_WINE_DIR) else core.HOME
-        dp = QFileDialog.getExistingDirectory(self, "Select Custom Proton Folder", start, QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog)
-        if dp:
-            self.cb_def_proton.setEditText(dp)
-            if not os.path.isfile(os.path.join(dp, "proton")) and not os.path.isfile(os.path.join(dp, "bin", "wine")):
-                QMessageBox.warning(self, "Check Proton Folder", "No 'proton' or 'bin/wine' found in the selected folder. Make sure this is a valid Proton/Wine directory.")
+    def _on_sidebar_toggle(self):
+        if self._syncing_toggles:
+            return
+        self.ui_cfg["hide_on_launch"] = self.cb_hide_launch.isChecked()
+        self.ui_cfg["minimize_on_close"] = self.cb_tray_close.isChecked()
+        self.ui_cfg["pad_nav"] = self.cb_pad_nav.isChecked()
+        if hasattr(self, "settings_page"):
+            self._syncing_toggles = True
+            self.settings_page.sync_live_toggles(self.cb_hide_launch.isChecked(), self.cb_tray_close.isChecked(), self.cb_pad_nav.isChecked())
+            self._syncing_toggles = False
+        self._sync_gamepad_mon()
 
-    def _save_default_proton(self):
-        val = self.cb_def_proton.currentText().strip()
-        self.ui_cfg["default_proton"] = val
-        core.save_ui_cfg(self.ui_cfg)
-        self._set_status("Default Proton saved: " + (val or "(Lutris fallback)"))
-
-    def _reset_default_proton(self):
-        self.cb_def_proton.setEditText("Proton-GE Latest")
-        self._save_default_proton()
+    def _on_settings_saved(self, new_cfg):
+        old_w = int(self.ui_cfg.get("width", 1280))
+        old_h = int(self.ui_cfg.get("height", 820))
+        self.ui_cfg = dict(new_cfg)
+        self._syncing_toggles = True
+        self.cb_hide_launch.setChecked(bool(self.ui_cfg.get("hide_on_launch", False)))
+        self.cb_tray_close.setChecked(bool(self.ui_cfg.get("minimize_on_close", True)))
+        self.cb_pad_nav.setChecked(bool(self.ui_cfg.get("pad_nav", False)))
+        self._syncing_toggles = False
+        self.manager_page.set_prune_keep(self.ui_cfg.get("prune_backups_keep", 2))
+        new_w = int(self.ui_cfg.get("width", old_w))
+        new_h = int(self.ui_cfg.get("height", old_h))
+        if (new_w, new_h) != (old_w, old_h) and not self.isMaximized():
+            self.resize(new_w, new_h)
+        self._sync_gamepad_mon()
+        self._set_status("Global settings saved (~/.config/split-gui/ui.json).")
 
     def _copy_sudo_cmd(self): txt = "split-update --sudo"; QApplication.clipboard().setText(txt); self._set_status("Copied: " + txt)
     def _set_status(self, txt): self.status_lbl.setText(txt)
@@ -665,8 +672,6 @@ class MainWindow(QMainWindow):
         self.ui_cfg["hide_on_launch"] = self.cb_hide_launch.isChecked()
         self.ui_cfg["minimize_on_close"] = self.cb_tray_close.isChecked()
         if self.isVisible(): self.ui_cfg["log_open"] = self.log_drawer.isVisible(); self.ui_cfg["pad_nav"] = self.cb_pad_nav.isChecked()
-        if hasattr(self, "cb_def_proton"):
-            self.ui_cfg["default_proton"] = self.cb_def_proton.currentText().strip()
         core.save_ui_cfg(self.ui_cfg)
 
     def closeEvent(self, event):
