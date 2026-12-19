@@ -24,9 +24,9 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck
+          sudo apt-get install -y --no-install-recommends shellcheck linux-libc-dev
           python -m pip install --upgrade pip
-          python -m pip install ruff ty pytest PySide6-Essentials
+          python -m pip install ruff ty pytest PySide6-Essentials PyYAML types-PyYAML evdev
 
       - name: Ruff
         run: ruff check --select E9,F,B bin/* gui/*.py system/sbin/split-netexec system/sbin/split-lan-relay tests/test_smoke.py
