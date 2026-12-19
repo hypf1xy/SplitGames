@@ -8,6 +8,19 @@ def resolve_goldberg_root():
     if os.path.isdir(lg): return lg
     return os.path.expanduser("~/.local/share/split-screen/goldberg")
 
+def load_default_proton():
+    cfg_p = os.path.expanduser("~/.config/split-gui/ui.json")
+    if os.path.isfile(cfg_p):
+        try:
+            d = json.load(open(cfg_p, encoding="utf-8"))
+            if isinstance(d, dict):
+                val = str(d.get("default_proton", "")).strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+    return "Proton-GE Latest"
+
 def is_reaper_pid(pid, target_slug):
     try:
         raw = open(f"/proc/{pid}/cmdline", "rb").read()
@@ -495,8 +508,9 @@ if any(x >= len(pads) for x in _nn_p): print("  [WARN] Disconnected controller i
 prof_names = cfg.get("profiles", ["Player1", "Player2", "Player3", "Player4"])
 proton_path = ""
 if not native:
-    proton_name = cfg.get("proton", "Proton-CachyOS Latest-x86_64_v3") or "Proton-CachyOS Latest-x86_64_v3"
-    proton_path = proton_name if os.path.isabs(proton_name) else os.path.expanduser(f"~/.local/share/lutris/runners/wine/{proton_name}")
+    proton_name = str(cfg.get("proton") or "").strip() or load_default_proton()
+    proton_exp = os.path.expanduser(proton_name)
+    proton_path = proton_exp if os.path.isabs(proton_exp) else os.path.expanduser(f"~/.local/share/lutris/runners/wine/{proton_exp}")
     if not os.path.isdir(proton_path):
         wine_root = os.path.expanduser("~/.local/share/lutris/runners/wine")
         cands = [os.path.join(wine_root, x) for x in ("Proton-GE Latest", "Proton-CachyOS Latest-x86_64_v3", "GDK-Proton11-17")]

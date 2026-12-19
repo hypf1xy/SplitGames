@@ -16,6 +16,17 @@ def resolve_goldberg_root():
     return os.path.expanduser("~/.local/share/split-screen/goldberg")
 gb_root = resolve_goldberg_root()
 
+def load_default_proton():
+    cfg_p = os.path.expanduser("~/.config/split-gui/ui.json")
+    if os.path.isfile(cfg_p):
+        try:
+            d = json.load(open(cfg_p, encoding="utf-8"))
+            if isinstance(d, dict) and "default_proton" in d:
+                return str(d.get("default_proton") or "").strip()
+        except Exception:
+            pass
+    return "Proton-GE Latest"
+
 def parse_yml_tree(path):
     if yaml is not None:
         try:
@@ -351,10 +362,10 @@ def write_steam_settings(st, appid, api_dir, native=False):
     else: open(os.path.join(st, "configs.overlay.ini"), "w").write(chr(10).join(["[overlay::general]", "enable_experimental_overlay=0"]) + chr(10))
 
 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
-    print("Usage: split-add <lutris-slug|file> [--slug name] [--players 2] [--appid ID] [--runner wine|linux] [--goldberg dll|steamclient|none] [--gb-variant regular|experimental] [--eos auto|dll|none] [--eos-appid ID] [--600p] [--horizontal] [--no-overlay|--overlay] [--netns|--no-netns] [--isolate-dbus] [--expose-wayland] [--reset-ids] [--no-register]")
+    print("Usage: split-add <lutris-slug|file> [--slug name] [--players 2] [--appid ID] [--runner wine|linux] [--proton name|path] [--goldberg dll|steamclient|none] [--gb-variant regular|experimental] [--eos auto|dll|none] [--eos-appid ID] [--600p] [--horizontal] [--no-overlay|--overlay] [--netns|--no-netns] [--isolate-dbus] [--expose-wayland] [--reset-ids] [--no-register]")
     sys.exit(1)
 
-target = sys.argv[1]; opts = sys.argv[2:]; slug = None; players = None; appid = None; runner_opt = None
+target = sys.argv[1]; opts = sys.argv[2:]; slug = None; players = None; appid = None; runner_opt = None; proton_opt = None
 gb_mode = "dll"; gb_explicit = False; gb_variant = None; eos_mode = "auto"; eos_explicit = False; eos_appid_opt = None
 lowres = None; vert = None; reset_ids = False; do_reg = True; no_overlay_opt = False; force_overlay_opt = False; netns_opt = None; iso_dbus_opt = None; exp_wl_opt = None; i = 0
 while i < len(opts):
@@ -377,6 +388,8 @@ while i < len(opts):
         appid = int(av); i += 1
     elif a == "--runner" and i + 1 < len(opts): runner_opt = opts[i + 1].lower(); i += 2
     elif a.startswith("--runner="): runner_opt = a.split("=", 1)[1].lower(); i += 1
+    elif a == "--proton" and i + 1 < len(opts): proton_opt = opts[i + 1].strip(); i += 2
+    elif a.startswith("--proton="): proton_opt = a.split("=", 1)[1].strip(); i += 1
     elif a == "--goldberg" and i + 1 < len(opts): gb_mode = opts[i + 1]; gb_explicit = True; i += 2
     elif a.startswith("--goldberg="): gb_mode = a.split("=", 1)[1]; gb_explicit = True; i += 1
     elif a == "--gb-variant" and i + 1 < len(opts): gb_variant = opts[i + 1].lower(); i += 2
@@ -551,7 +564,8 @@ if isinstance(base_env, dict):
 lutris_vkbasalt = (all_env_raw["ENABLE_VKBASALT"] == "1") if "ENABLE_VKBASALT" in all_env_raw else True
 lutris_wow64 = (all_env_raw["PROTON_USE_WOW64"] == "1") if "PROTON_USE_WOW64" in all_env_raw else True
 game_wsec = (tree.get("wine", {}) if (not direct_exe and isinstance(tree, dict) and isinstance(tree.get("wine"), dict)) else {})
-proton_ver = str(game_wsec.get("version") or prev_cfg.get("proton") or runner_wsec.get("version") or "Proton-CachyOS Latest-x86_64_v3")
+def_proton = load_default_proton()
+proton_ver = os.path.expanduser(str(proton_opt or game_wsec.get("version") or prev_cfg.get("proton") or def_proton or runner_wsec.get("version") or "Proton-GE Latest"))
 if native: env_d.pop("WINEDLLOVERRIDES", None)
 
 gdir = os.path.join(base, "games", slug)

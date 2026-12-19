@@ -1,7 +1,7 @@
 import json, os
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget
@@ -104,7 +104,11 @@ class GameEditorPage(QWidget):
         self.ed_verb = QLineEdit(); self.ed_verb.setPlaceholderText("waitforexitandrun")
         self.ed_args = QLineEdit(); self.ed_args.setPlaceholderText("e.g. -windowed -ResX={iw} -ResY={ih}")
         fm.addRow("", self.cb_native)
-        fm.addRow("Proton Version:", self.cb_proton)
+        prow = QHBoxLayout(); prow.setSpacing(6)
+        prow.addWidget(self.cb_proton, 1)
+        btn_pb = QPushButton("Browse..."); btn_pb.clicked.connect(self._pick_custom_proton)
+        prow.addWidget(btn_pb)
+        fm.addRow("Proton Version:", prow)
         fm.addRow("Seed Prefix:", self.ed_seed)
         fm.addRow("", self.cb_wow64)
         fm.addRow("", self.cb_sony)
@@ -399,3 +403,13 @@ class GameEditorPage(QWidget):
         self._loading_json = True
         self.json_edit.setPlainText(json.dumps(new_d, indent=2, ensure_ascii=False))
         self._loading_json = False; self._json_dirty = False
+
+    def _pick_custom_proton(self):
+        start = os.path.expanduser(self.cb_proton.currentText().strip())
+        if not os.path.isdir(start):
+            start = core.RUNNERS_WINE_DIR if os.path.isdir(core.RUNNERS_WINE_DIR) else core.HOME
+        dp = QFileDialog.getExistingDirectory(self, "Select Custom Proton Folder", start, QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog)
+        if dp:
+            self.cb_proton.setEditText(dp)
+            if not os.path.isfile(os.path.join(dp, "proton")) and not os.path.isfile(os.path.join(dp, "bin", "wine")):
+                QMessageBox.warning(self, "Check Proton Folder", "No 'proton' or 'bin/wine' found in the selected folder. Make sure this is a valid Proton/Wine directory.")

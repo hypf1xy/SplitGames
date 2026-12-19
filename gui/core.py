@@ -65,7 +65,15 @@ def save_game_json(slug, data):
     return path
 
 def load_ui_cfg():
-    def_cfg = {"width": 1280, "height": 820, "hide_on_launch": False, "minimize_on_close": True, "log_open": False}
+    def_cfg = {
+        "width": 1280,
+        "height": 820,
+        "hide_on_launch": False,
+        "minimize_on_close": True,
+        "log_open": False,
+        "pad_nav": False,
+        "default_proton": "Proton-GE Latest",
+    }
     if os.path.isfile(GUI_CFG_PATH):
         try:
             d = json.load(open(GUI_CFG_PATH, encoding="utf-8"))
@@ -117,7 +125,7 @@ def list_lutris_games():
 def list_proton_runners():
     if not os.path.isdir(RUNNERS_WINE_DIR): return []
     dirs = [d for d in os.listdir(RUNNERS_WINE_DIR) if os.path.isdir(os.path.join(RUNNERS_WINE_DIR, d))]
-    dirs.sort(key=lambda x: (0 if "proton-cachyos" in x.lower() else (1 if "proton-ge" in x.lower() else (2 if "proton" in x.lower() else 3)), x.lower()))
+    dirs.sort(key=lambda x: (0 if "proton-ge" in x.lower() else (1 if "proton-cachyos" in x.lower() else (2 if "proton" in x.lower() else 3)), x.lower()))
     return dirs
 
 def dir_size(path):

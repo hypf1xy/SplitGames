@@ -3,7 +3,7 @@ from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, Qt, QTimer, QU
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
@@ -260,7 +260,19 @@ class MainWindow(QMainWindow):
             nl = QLabel(lbl); nl.setObjectName("SubLbl")
             vl = QLabel("..."); vl.setStyleSheet("font-size:15px; font-weight:700; color:#f2f5fb; background:transparent;")
             fl.addWidget(nl); fl.addWidget(vl); self.sys_grid.addWidget(fr, i // 3, i % 3); self.sys_cards[k] = vl
-        v.addLayout(self.sys_grid); v.addWidget(self._sec_lbl("MAINTENANCE"))
+        v.addLayout(self.sys_grid)
+        v.addWidget(self._sec_lbl("DEFAULT PROTON (NEW GAMES)"))
+        pr_row = QHBoxLayout(); pr_row.setSpacing(8)
+        self.cb_def_proton = QComboBox(); self.cb_def_proton.setEditable(True)
+        self.cb_def_proton.addItems(core.list_proton_runners())
+        self.cb_def_proton.setEditText(str(self.ui_cfg.get("default_proton", "Proton-GE Latest")))
+        self.cb_def_proton.setToolTip("Used by split-add when the game has no Lutris Wine version. Leave empty to fall back to Lutris runners/wine.yml.")
+        b_dp_br = QPushButton("Browse..."); b_dp_br.clicked.connect(self._pick_default_proton)
+        b_dp_sv = QPushButton("Save"); b_dp_sv.setObjectName("PrimaryBtn"); b_dp_sv.setFixedHeight(32); b_dp_sv.clicked.connect(self._save_default_proton)
+        b_dp_rs = QPushButton("Reset"); b_dp_rs.clicked.connect(self._reset_default_proton)
+        pr_row.addWidget(self.cb_def_proton, 1); pr_row.addWidget(b_dp_br); pr_row.addWidget(b_dp_sv); pr_row.addWidget(b_dp_rs)
+        v.addLayout(pr_row)
+        v.addWidget(self._sec_lbl("MAINTENANCE"))
         ar1 = QHBoxLayout(); ar1.setSpacing(8)
         b_upd = QPushButton("Health Check && Update Context"); b_upd.clicked.connect(lambda: self._start_cli("split-update", [os.path.join(core.BIN_DIR, "split-update")], open_log=True))
         b_syn = QPushButton("Refresh Shortcuts (--sync)"); b_syn.clicked.connect(lambda: self._start_cli("split-update --sync", [os.path.join(core.BIN_DIR, "split-update"), "--sync"], open_log=True))
@@ -435,6 +447,11 @@ class MainWindow(QMainWindow):
             self.pad_map_lbl.setText("-"); self.btn_launch.setEnabled(False); self.btn_stop.setEnabled(False)
             self.preview.set_layout_data([], "")
         self._refresh_status(); self._refresh_pads_table(); self._refresh_profiles_table()
+        if hasattr(self, "cb_def_proton"):
+            cur_dp = self.cb_def_proton.currentText()
+            self.cb_def_proton.clear()
+            self.cb_def_proton.addItems(core.list_proton_runners())
+            self.cb_def_proton.setEditText(cur_dp)
         self.editor_page.refresh_games(self.games, self.selected_slug, self.sessions)
         self.manager_page.refresh_all(self.games)
         self._set_status("Status refreshed.")
@@ -583,6 +600,26 @@ class MainWindow(QMainWindow):
         row = self.prof_table.currentRow(); profs = core.get_profiles_info()
         if 0 <= row < len(profs): self._open_path(profs[row]["path"])
         elif profs: self._open_path(profs[0]["path"])
+    def _pick_default_proton(self):
+        start = os.path.expanduser(self.cb_def_proton.currentText().strip())
+        if not os.path.isdir(start):
+            start = core.RUNNERS_WINE_DIR if os.path.isdir(core.RUNNERS_WINE_DIR) else core.HOME
+        dp = QFileDialog.getExistingDirectory(self, "Select Custom Proton Folder", start, QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog)
+        if dp:
+            self.cb_def_proton.setEditText(dp)
+            if not os.path.isfile(os.path.join(dp, "proton")) and not os.path.isfile(os.path.join(dp, "bin", "wine")):
+                QMessageBox.warning(self, "Check Proton Folder", "No 'proton' or 'bin/wine' found in the selected folder. Make sure this is a valid Proton/Wine directory.")
+
+    def _save_default_proton(self):
+        val = self.cb_def_proton.currentText().strip()
+        self.ui_cfg["default_proton"] = val
+        core.save_ui_cfg(self.ui_cfg)
+        self._set_status("Default Proton saved: " + (val or "(Lutris fallback)"))
+
+    def _reset_default_proton(self):
+        self.cb_def_proton.setEditText("Proton-GE Latest")
+        self._save_default_proton()
+
     def _copy_sudo_cmd(self): txt = "split-update --sudo"; QApplication.clipboard().setText(txt); self._set_status("Copied: " + txt)
     def _set_status(self, txt): self.status_lbl.setText(txt)
 
@@ -628,6 +665,8 @@ class MainWindow(QMainWindow):
         self.ui_cfg["hide_on_launch"] = self.cb_hide_launch.isChecked()
         self.ui_cfg["minimize_on_close"] = self.cb_tray_close.isChecked()
         if self.isVisible(): self.ui_cfg["log_open"] = self.log_drawer.isVisible(); self.ui_cfg["pad_nav"] = self.cb_pad_nav.isChecked()
+        if hasattr(self, "cb_def_proton"):
+            self.ui_cfg["default_proton"] = self.cb_def_proton.currentText().strip()
         core.save_ui_cfg(self.ui_cfg)
 
     def closeEvent(self, event):
@@ -719,6 +758,7 @@ def run_app():
     app = QApplication(sys.argv)
     app.setApplicationName("SplitGames")
     app.setDesktopFileName("split-gui")
+    app.setWindowIcon(widgets.make_app_icon())
     srv_name = os.path.join(core.XDG_RT, "split-gui.sock") if os.path.isdir(core.XDG_RT) else ("split-gui-" + str(os.getuid()))
     probe = QLocalSocket(); probe.connectToServer(srv_name)
     if probe.waitForConnected(200):
