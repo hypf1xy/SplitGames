@@ -3,16 +3,16 @@ import glob, json, os, re, shutil, signal, subprocess, sys, time
 
 args = sys.argv[1:]
 if "-h" in args or "--help" in args:
-    print("Kullanim: split-stop [oyun-slug]")
+    print("Usage: split-stop [game-slug]")
     sys.exit(0)
 if any(a.startswith("-") for a in args) or len(args) > 1:
-    print("HATA: Gecersiz arguman. Kullanim: split-stop [oyun-slug]")
+    print("ERROR: Invalid argument. Usage: split-stop [game-slug]")
     sys.exit(1)
 
 slug = args[0] if len(args) == 1 else None
 if slug is not None:
     if not slug or slug.startswith(".") or ".." in slug or not re.match("^[A-Za-z0-9._-]+$", slug):
-        print(f"HATA: Gecersiz oyun slug: {slug}")
+        print(f"ERROR: Invalid game slug: {slug}")
         sys.exit(1)
 
 rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
@@ -27,7 +27,7 @@ if slug:
     target_tmp = os.path.join(tmp_base, slug)
     target_real = os.path.realpath(target_tmp)
     if os.path.commonpath([target_real, tmp_real]) != tmp_real or target_real == tmp_real:
-        print(f"HATA: Temizleme yolu sinir disinda: {target_real}")
+        print(f"ERROR: Cleanup path outside allowed directory: {target_real}")
         sys.exit(1)
 else:
     target_tmp = tmp_base
@@ -105,7 +105,7 @@ def find_pids(include_wineserver=True):
         except Exception as e:
             errs += 1
             if debug: sys.stderr.write(f"[split-stop debug] find_pids: {e}" + chr(10))
-    if debug and errs: sys.stderr.write(f"[split-stop debug] atlanan hata sayisi={errs}" + chr(10))
+    if debug and errs: sys.stderr.write(f"[split-stop debug] skipped errors={errs}" + chr(10))
     return sorted(targets)
 
 def find_fuse_pids():
@@ -137,7 +137,7 @@ def has_other_live_split():
 
 pids = find_pids(False)
 if pids:
-    print(f"[split-stop] Surecler kapatiliyor: {pids}")
+    print(f"[split-stop] Stopping processes: {pids}")
     for pid in pids:
         try: os.kill(pid, signal.SIGTERM)
         except Exception: pass
@@ -271,9 +271,9 @@ for st_dir in glob.glob(tmp_glob) + glob.glob(rt_glob) + glob.glob(cc_glob):
         except Exception: pass
 
 if rem_mounts or rem_fuse:
-    print(f"[split-stop] HATA: Acik mount/fuse kaldi: mounts={rem_mounts} fuse={rem_fuse}")
+    print(f"[split-stop] ERROR: Leftover mount/fuse detected: mounts={rem_mounts} fuse={rem_fuse}")
     sys.exit(1)
 if used_lazy:
-    print("[split-stop] UYARI: Lazy unmount kullanildi; baglanti dusuruldu ancak arka plan cikisi suruyor olabilir.")
+    print("[split-stop] WARN: Used lazy unmount; background teardown may still be finishing.")
 else:
-    print("[split-stop] Temizlik tamam.")
+    print("[split-stop] Cleanup complete.")

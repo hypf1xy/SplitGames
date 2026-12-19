@@ -51,7 +51,7 @@ saw_match = False
 saw_pids = False
 args = sys.argv[1:]
 if "-h" in args or "--help" in args:
-    print("Kullanim: split-tile [--players N] [--vertical|--horizontal] [--split] [--pids P1,P2] [--match NAME] | swap | --unload")
+    print("Usage: split-tile [--players N] [--vertical|--horizontal] [--split] [--pids P1,P2] [--match NAME] | swap | --unload")
     sys.exit(0)
 i = 0
 while i < len(args):
@@ -96,7 +96,7 @@ if do_swap and not (saw_players or saw_layout or saw_split or saw_match or saw_p
 elif do_swap:
     swap_offset = 1
 if do_swap and not (saw_players or saw_layout or saw_split or saw_match or saw_pids) and not os.path.isfile(state_path):
-    sys.stderr.write("[split-tile] HATA: tile_state.json yok; diger pencereleri (ornek: harici pencere) etkilememek icin swap iptal edildi." + chr(10))
+    sys.stderr.write("[split-tile] ERROR: tile_state.json missing; swap aborted to avoid affecting unrelated windows." + chr(10))
     sys.exit(1)
 
 mons = []
@@ -232,4 +232,4 @@ if r:
     if sid >= 0:
         kwin_cmd(f"/Scripting/Script{sid}", "org.kde.kwin.Script.run")
     else:
-        sys.stderr.write(f"[split-tile] KWin loadScript hatasi: {r.stdout.strip()} {r.stderr.strip()}" + chr(10))
+        sys.stderr.write(f"[split-tile] KWin loadScript error: {r.stdout.strip()} {r.stderr.strip()}" + chr(10))

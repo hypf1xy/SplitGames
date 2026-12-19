@@ -5,6 +5,7 @@
 Lightweight local split-screen game launcher and PySide6 manager for Linux.
 Play 1–4 player co-op on one PC without duplicating game installs.
 
+[![CI](https://github.com/hypf1xy/SplitGames/actions/workflows/ci.yml/badge.svg)](https://github.com/hypf1xy/SplitGames/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/hypf1xy/SplitGames)](https://github.com/hypf1xy/SplitGames/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20KDE%20Plasma%206-informational)
@@ -62,9 +63,10 @@ Optional tools: `python-yaml` (faster Lutris YAML parsing), `ruff`, `ty`, `shell
 ```bash
 git clone https://github.com/hypf1xy/SplitGames.git
 cd SplitGames
-mkdir -p ~/.local/bin ~/.local/share/split-screen/gui
+mkdir -p ~/.local/bin ~/.local/share/split-screen/gui ~/.local/share/applications
 install -m 755 bin/* ~/.local/bin/
 install -m 644 gui/*.py ~/.local/share/split-screen/gui/
+install -m 644 desktop/split-gui.desktop ~/.local/share/applications/
 ```
 
 Make sure `~/.local/bin` is in your `PATH`.
@@ -225,7 +227,7 @@ To update, pull the repository and re-run the `install` commands from Installati
 ```bash
 split-stop
 rm -f ~/.local/bin/split-{add,gui,register,remove,run,stop,tile,update,upgrade,wrap}
-rm -rf ~/.local/share/split-screen/gui ~/.config/split-gui
+rm -rf ~/.local/share/split-screen/gui ~/.config/split-gui ~/.local/share/applications/split-gui.desktop
 # Optional virtual LAN service:
 sudo systemctl disable --now split-lan-relay.service split-net.service
 sudo rm -f /usr/local/sbin/split-{lan-relay,net-diag,net-setup,netexec}

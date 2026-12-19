@@ -24,7 +24,7 @@ def warn_low_ram(players, native):
         avail_gb = avail_kb / (1024.0 * 1024.0)
         need_gb = (1.5 if native else 3.0) * players
         if avail_gb < need_gb or (players >= 3 and avail_gb < 8.0):
-            print(f"  [UYARI] Bos RAM dusuk ({avail_gb:.1f} GiB). {players} oyuncu OOM/swap riski tasiyabilir.")
+            print(f"  [WARN] Low free RAM ({avail_gb:.1f} GiB). {players} players may hit OOM/swap.")
     except Exception: pass
 
 base = os.path.expanduser("~/.local/share/split-screen")
@@ -278,12 +278,12 @@ if len(sys.argv) >= 5 and sys.argv[1] == "--reaper":
     sys.exit(0)
 
 if len(sys.argv) < 2:
-    print("Kullanim: split-run <oyun-slug> [--players N] [--vertical] [--horizontal] [--split] [--no-gamescope] [--swap-pads] [--pads 0,1] [--stop]")
+    print("Usage: split-run <game-slug> [--players N] [--vertical] [--horizontal] [--split] [--no-gamescope] [--swap-pads] [--pads 0,1] [--stop]")
     sys.exit(1)
 
 slug = sys.argv[1]
 if not slug or slug.startswith((".", "-")) or not re.match("^[A-Za-z0-9._-]+$", slug):
-    print(f"HATA: Gecersiz oyun slug: {slug}")
+    print(f"ERROR: Invalid game slug: {slug}")
     sys.exit(1)
 opts = sys.argv[2:]
 if "--stop" in opts:
@@ -291,7 +291,7 @@ if "--stop" in opts:
 
 cfg_path = os.path.join(base, "games", f"{slug}.json")
 if not os.path.exists(cfg_path):
-    print(f"HATA: {cfg_path} bulunamadi.")
+    print(f"ERROR: {cfg_path} not found.")
     sys.exit(1)
 cfg = json.load(open(cfg_path))
 gameroot = cfg["gameroot"]
@@ -300,8 +300,8 @@ exe_name = os.path.basename(rel_exe)
 exe_orig = os.path.join(gameroot, rel_exe)
 exe_check = next((xp for xp in (exe_orig, os.path.join(base, "games", slug, "overlay", rel_exe), os.path.join(base, "games", slug, "overlay_p1", rel_exe)) if os.path.isfile(xp)), "")
 if not exe_check:
-    print(f"HATA: Oyun dosyasi bulunamadi: {exe_orig}")
-    print(f"Not: Oyun guncellendiyse/adi degistiyse once Lutris ayarini kontrol edip split-add {slug} calistirin.")
+    print(f"ERROR: Game executable not found: {exe_orig}")
+    print(f"Note: If the game moved or updated, check Lutris and rerun: split-add {slug}")
     sys.exit(1)
 
 players = int(cfg.get("players", 2))
@@ -316,11 +316,11 @@ while i < len(opts):
     a = opts[i]
     if a == "--players" and i + 1 < len(opts):
         pv = opts[i + 1]
-        if not pv.isdigit() or not (1 <= int(pv) <= 4): print("HATA: --players 1..4 arasinda olmali: " + pv); sys.exit(1)
+        if not pv.isdigit() or not (1 <= int(pv) <= 4): print("ERROR: --players must be 1..4: " + pv); sys.exit(1)
         players = int(pv); i += 2
     elif a.startswith("--players="):
         pv = a.split("=", 1)[1]
-        if not pv.isdigit() or not (1 <= int(pv) <= 4): print("HATA: --players 1..4 arasinda olmali: " + pv); sys.exit(1)
+        if not pv.isdigit() or not (1 <= int(pv) <= 4): print("ERROR: --players must be 1..4: " + pv); sys.exit(1)
         players = int(pv); i += 1
     elif a == "--vertical":
         vertical_2p = True; i += 1
@@ -353,17 +353,17 @@ while i < len(opts):
 
 if pads_arg:
     try: [int(x.strip()) for x in pads_arg.split(",") if x.strip()]
-    except ValueError: print(f"HATA: Gecersiz --pads degeri: {pads_arg}"); sys.exit(1)
+    except ValueError: print(f"ERROR: Invalid --pads value: {pads_arg}"); sys.exit(1)
 for _pn in cfg.get("profiles", ["Player1", "Player2", "Player3", "Player4"]):
     _ps = str(_pn)
     if not _ps or _ps in (".", "..") or "/" in _ps or chr(92) in _ps:
-        print(f"HATA: Gecersiz profil adi: {_ps}"); sys.exit(1)
+        print(f"ERROR: Invalid profile name: {_ps}"); sys.exit(1)
 lock_fp = os.path.join(sdir, f"{slug}.lock")
 lock_f = open(lock_fp, "a+")
 try:
     fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
-    print(f"HATA: {slug} icin zaten bir baslatma/durdurma islemi suruyor.")
+    print(f"ERROR: A launch/stop operation is already running for {slug}.")
     sys.exit(1)
 
 sid = str(time.time_ns())
@@ -447,7 +447,7 @@ if not pads_arg and cfg_pads:
     else: pads_arg = str(cfg_pads)
 if pads_arg:
     try: raw_sel = [int(x.strip()) for x in pads_arg.split(",") if x.strip()]
-    except ValueError: print(f"HATA: Gecersiz --pads degeri: {pads_arg}"); sys.exit(1)
+    except ValueError: print(f"ERROR: Invalid --pads value: {pads_arg}"); sys.exit(1)
     if swap_pads and len(raw_sel) >= 2: raw_sel[0], raw_sel[1] = raw_sel[1], raw_sel[0]
     used = {x for x in raw_sel if x >= 0}
     pad_sel = []
@@ -465,8 +465,8 @@ else:
     pad_sel = list(range(players))
 
 _nn_p = [x for x in pad_sel[:players] if x >= 0]
-if len(set(_nn_p)) < len(_nn_p): print("  [UYARI] Ayni kol birden fazla oyuncuya atandi: " + str(pad_sel[:players]))
-if any(x >= len(pads) for x in _nn_p): print("  [UYARI] Bagli olmayan kol indeksi secildi: " + str(pad_sel[:players]))
+if len(set(_nn_p)) < len(_nn_p): print("  [WARN] Same controller assigned to multiple players: " + str(pad_sel[:players]))
+if any(x >= len(pads) for x in _nn_p): print("  [WARN] Disconnected controller index selected: " + str(pad_sel[:players]))
 prof_names = cfg.get("profiles", ["Player1", "Player2", "Player3", "Player4"])
 proton_path = ""
 if not native:
@@ -483,7 +483,7 @@ use_netns = bool(cfg.get("netns", False)) if netns_ovr is None else netns_ovr
 g_disp = cfg.get("name", slug)
 arch_lbl = cfg.get("arch", "x64")
 mode_lbl = f"Native ({arch_lbl})" if native else f"Proton: {os.path.basename(proton_path)}"
-print(f"[split-run] {g_disp} | {players} oyuncu | {mode_lbl} | Kollar: {len(pads)}")
+print(f"[split-run] {g_disp} | {players} player(s) | {mode_lbl} | Controllers: {len(pads)}")
 warn_low_ram(players, native)
 
 cmds_to_launch = []
@@ -498,7 +498,7 @@ try:
         slot = i + 1
         gspid_f = os.path.join(sdir, f"gspid-{slug}-{slot}")
         if os.path.exists(gspid_f): os.remove(gspid_f)
-        pname = prof_names[i] if i < len(prof_names) else f"Oyuncu{slot}"
+        pname = prof_names[i] if i < len(prof_names) else f"Player{slot}"
         steamid = stable_steamid(pname)
         pad_i = pad_sel[i] if i < len(pad_sel) else i
         pad_sig = ""; pad_ev = ""
@@ -508,7 +508,7 @@ try:
             pad_ev = pe
             print(f"  P{slot} ({pname}) <- {pe} / {pj} ({pn})")
         else:
-            print(f"  P{slot} ({pname}) <- kol atanmadi")
+            print(f"  P{slot} ({pname}) <- unassigned")
 
         prof_dir = os.path.join(base, "profiles", pname)
         windata = os.path.join(prof_dir, "windata")
@@ -527,7 +527,7 @@ try:
                         try:
                             eu = json.load(open(os.path.join(r_e, fn_e), encoding="utf-8")).get("EOSEmu", {}).get("User", {}).get("UserName", "")
                             if eu and eu != pname:
-                                print(f"  [UYARI] P{slot} EOS adi ({eu}) != {pname}. Gerekirse: split-upgrade {slug}")
+                                print(f"  [WARN] P{slot} EOS username ({eu}) != {pname}. Run: split-upgrade {slug}")
                         except Exception: pass
                         break
 
@@ -545,20 +545,20 @@ try:
                 os.makedirs(os.path.dirname(pfx), exist_ok=True)
                 try:
                     if seed_pfx and os.path.isdir(seed_pfx):
-                        print(f"  P{slot} prefix klonlaniyor ({seed_pfx})...")
+                        print(f"  P{slot} cloning prefix ({seed_pfx})...")
                         subprocess.run(["cp", "-a", "--reflink=auto", seed_pfx, pfx], check=True)
                         lk = os.path.join(pfx, "pfx.lock")
                         if os.path.exists(lk): os.remove(lk)
                     else:
-                        print(f"  P{slot} temiz prefix olusturuluyor...")
+                        print(f"  P{slot} creating fresh prefix...")
                         e_init = os.environ.copy()
                         e_init["WINEPREFIX"] = pfx; e_init["PROTONPATH"] = proton_path; e_init["PROTON_VERB"] = "run"; e_init["GAMEID"] = "umu-default"
                         if cfg.get("wow64", True): e_init["PROTON_USE_WOW64"] = "1"
                         wb = subprocess.run([umu_bin, "wineboot", "-u"], env=e_init, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                         if wb.returncode != 0:
-                            print(f"  [UYARI] P{slot} wineboot cikis={wb.returncode}: {wb.stderr.strip()}")
+                            print(f"  [WARN] P{slot} wineboot exit={wb.returncode}: {wb.stderr.strip()}")
                             if not os.path.isdir(os.path.join(pfx, "drive_c")):
-                                raise RuntimeError(f"P{slot} prefix drive_c olusmadi")
+                                raise RuntimeError(f"P{slot} prefix drive_c was not created")
                 except Exception:
                     shutil.rmtree(pfx, ignore_errors=True)
                     raise
@@ -574,7 +574,7 @@ try:
                 rt_root = os.path.expanduser(f"~/.local/share/umu/{rt_dir}") if rt_dir else ""
                 rt_ok = bool(rt_dir) and os.path.isfile(os.path.join(rt_root, "mtree.txt.gz")) and (rt_dir != "steamrt4" or any(fn.startswith("steamrt4_platform_") for fn in os.listdir(rt_root)))
                 if rt_dir and not rt_ok:
-                    print(f"  [split-run] {rt_dir} runtime eksik, netns oncesi kuruluyor...")
+                    print(f"  [split-run] {rt_dir} runtime missing, initializing before netns...")
                     e_rt = os.environ.copy()
                     e_rt["WINEPREFIX"] = pfx; e_rt["PROTONPATH"] = proton_path; e_rt["PROTON_VERB"] = "run"; e_rt["GAMEID"] = "umu-default"
                     if cfg.get("wow64", True): e_rt["PROTON_USE_WOW64"] = "1"
@@ -589,7 +589,7 @@ try:
             mnt = os.path.join(base, "tmp", slug, f"game-{i}")
             wrk = os.path.join(base, "tmp", slug, f"work-{i}")
             if os.path.ismount(mnt):
-                raise RuntimeError(f"{mnt} zaten mountlu! Once split-stop calistirin.")
+                raise RuntimeError(f"{mnt} is already mounted! Run split-stop first.")
             os.makedirs(mnt, exist_ok=True); os.makedirs(wrk, exist_ok=True)
             lowers = [d for d in (p_ovl, shared_overlay, gameroot) if os.path.isdir(d)]
             lower_str = ":".join(lowers)
@@ -731,7 +731,7 @@ if use_gs:
         time.sleep(0.1)
 
 if use_gs and not gs_pids:
-    print("  [UYARI] gamescope PID alinamadi; diger pencereleri (ornek: harici pencere) etkilememek icin split-tile atlandi.")
+    print("  [WARN] Could not detect gamescope PID; skipped split-tile to avoid affecting other windows.")
 else:
     tile_cmd = [tile_bin, "--players", str(players), "--vertical" if vertical_2p else "--horizontal"]
     if force_split:
@@ -753,10 +753,10 @@ if wait_mode:
         sys.exit(0)
     signal.signal(signal.SIGTERM, on_sig)
     signal.signal(signal.SIGINT, on_sig)
-    print(f"[split-run] Calisiyor (Lutris/bekleme modu). (Log: {sdir}/{slug}.*.log)", flush=True)
+    print(f"[split-run] Running (wait mode). (Logs: {sdir}/{slug}.*.log)", flush=True)
     run_reaper(slug, exe_name, sid, use_gs, native, players, len(gs_pids))
 else:
     rf = open(os.path.join(sdir, f"{slug}.reaper.log"), "w")
     subprocess.Popen([os.path.abspath(__file__), "--reaper", slug, exe_name, sid, "1" if use_gs else "0", "1" if native else "0", str(players), str(len(gs_pids))], stdin=subprocess.DEVNULL, stdout=rf, stderr=subprocess.STDOUT, start_new_session=True)
     rf.close()
-    print(f"[split-run] Hazir! Kapatinca KWin + mount + surecler otomatik temizlenecek. (Log: {sdir}/{slug}.*.log)")
+    print(f"[split-run] Ready! KWin, mounts, and processes will clean up automatically on exit. (Logs: {sdir}/{slug}.*.log)")

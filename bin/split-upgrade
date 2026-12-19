@@ -15,7 +15,7 @@ NL = chr(10)
 
 args = sys.argv[1:]
 if "-h" in args or "--help" in args:
-    print("Kullanim: split-upgrade [oyun-slug | --all] [--force] [--net] [--goldberg <klasor_veya_arsiv>] [--appimage <dosya>] [--prune-backups [N]] [--no-context]")
+    print("Usage: split-upgrade [game-slug | --all] [--force] [--net] [--goldberg <dir_or_archive>] [--appimage <file>] [--prune-backups [N]] [--no-context]")
     sys.exit(0)
 
 force = "--force" in args; prune_keep = None
@@ -99,7 +99,7 @@ def find_nucleus_dll(dll_name, arch="x64"):
         if cands: break
     if not cands:
         for sp in skipped:
-            print(f"[split-upgrade] UYARI: Gecersiz/sifreli EOS dosyasi atlandi: {sp}")
+            print(f"[split-upgrade] WARN: Skipped invalid/encrypted EOS file: {sp}")
         return None
     def sc(p):
         l = p.lower(); d = os.path.dirname(l)
@@ -123,15 +123,15 @@ def find_gameroot_eos(root, eos_pat):
 
 def upgrade_appimage_game(slug, src_ai):
     if not os.path.isfile(src_ai):
-        print(f"HATA: AppImage bulunamadi: {src_ai}"); sys.exit(1)
+        print(f"ERROR: AppImage not found: {src_ai}"); sys.exit(1)
     cfg_p = os.path.join(base, "games", f"{slug}.json")
     if not os.path.isfile(cfg_p):
-        print(f"HATA: {cfg_p} bulunamadi."); sys.exit(1)
+        print(f"ERROR: {cfg_p} not found."); sys.exit(1)
     if is_running_or_mounted(slug):
-        print(f"HATA: {slug} su an calisiyor/mountlu. Once split-stop {slug} calistirin."); sys.exit(1)
+        print(f"ERROR: {slug} is currently running/mounted. Run split-stop {slug} first."); sys.exit(1)
     cfg = json.load(open(cfg_p, encoding="utf-8"))
     if not cfg.get("native", False):
-        print("HATA: --appimage yalnizca native Linux oyunlari icindir."); sys.exit(1)
+        print("ERROR: --appimage is only supported for native Linux games."); sys.exit(1)
     cur_gr = os.path.abspath(cfg.get("gameroot", ""))
     unsafe_gr = {os.path.abspath(os.path.expanduser("~/Applications")), os.path.abspath(os.path.expanduser("~")), os.path.abspath(base), "/", "/usr", "/opt", "/bin"}
     target_dir = os.path.join(base, "apps", slug) if (not cur_gr or cur_gr in unsafe_gr or not os.path.isdir(os.path.dirname(cur_gr))) else cur_gr
@@ -144,11 +144,11 @@ def upgrade_appimage_game(slug, src_ai):
         ex = subprocess.run([os.path.abspath(src_ai), "--appimage-extract"], cwd=stage, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         sq = os.path.join(stage, "squashfs-root")
         if ex.returncode != 0 or not os.path.isfile(os.path.join(sq, "AppRun")):
-            print("HATA: AppImage cikarilamadi:", ex.stderr.strip()); sys.exit(1)
+            print("ERROR: Failed to extract AppImage:", ex.stderr.strip()); sys.exit(1)
         if os.path.isfile(os.path.join(target_dir, "usr", "bin", ".installed")) :
             os.makedirs(os.path.join(sq, "usr", "bin"), exist_ok=True)
             open(os.path.join(sq, "usr", "bin", ".installed"), "a").close()
-            print("[split-upgrade] usr/bin/.installed isareti eklendi.")
+            print("[split-upgrade] Added usr/bin/.installed marker.")
         had_old = os.path.isdir(target_dir)
         if had_old: shutil.move(target_dir, bak)
         try:
@@ -158,18 +158,18 @@ def upgrade_appimage_game(slug, src_ai):
                 shutil.move(bak, target_dir)
             raise
         if had_old and os.path.isdir(bak):
-            print(f"[split-upgrade] Eski surum yedeklendi (geri donus icin): {bak}")
+            print(f"[split-upgrade] Backed up previous version: {bak}")
         cfg["gameroot"] = target_dir; cfg["exe"] = "AppRun"; cfg["no_overlay"] = True
         with open(cfg_p, "w", encoding="utf-8") as wf: wf.write(json.dumps(cfg, indent=2) + NL)
-        print(f"[split-upgrade] AppImage guncellendi -> {target_dir}/AppRun")
+        print(f"[split-upgrade] AppImage updated -> {target_dir}/AppRun")
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
 def upgrade_goldberg_source(src):
     if not os.path.exists(src):
-        print(f"HATA: Goldberg kaynagi bulunamadi: {src}"); sys.exit(1)
+        print(f"ERROR: Goldberg source not found: {src}"); sys.exit(1)
     if os.path.isdir(src) and os.path.realpath(src) == os.path.realpath(gb_root):
-        print("[split-upgrade] Goldberg kaynagi zaten hedef klasor."); return
+        print("[split-upgrade] Source is already the target directory."); return
     parent_dir = os.path.dirname(gb_root); ts = int(time.time())
     stage = os.path.join(parent_dir, f".gb_stage_{ts}")
     new_tmp = os.path.join(parent_dir, f".gb_new_{ts}")
@@ -192,7 +192,7 @@ def upgrade_goldberg_source(src):
             if len(dsubs) == 1: root = dsubs[0]
             else: break
         if not any(os.path.isdir(os.path.join(root, k)) for k in markers):
-            print("HATA: Gecersiz Goldberg paketi (experimental/steamclient_experimental/releaselinux/nucleus bulunamadi)."); sys.exit(1)
+            print("ERROR: Invalid Goldberg archive/directory."); sys.exit(1)
         has_win = os.path.isdir(os.path.join(root, "steamclient_experimental")) or bool(glob.glob(os.path.join(root, "experimental", "**", "*.dll"), recursive=True))
         has_lin_top = bool(glob.glob(os.path.join(root, "experimental", "**", "*.so"), recursive=True)) or bool(glob.glob(os.path.join(root, "regular", "**", "*.so"), recursive=True))
         if has_lin_top and not has_win:
@@ -202,7 +202,7 @@ def upgrade_goldberg_source(src):
                 sp = os.path.join(root, sub); dp = os.path.join(rl_dst, sub)
                 if os.path.isdir(sp): shutil.copytree(sp, dp, symlinks=True)
                 else: shutil.copy2(sp, dp)
-            print("[split-upgrade] Linux Goldberg paketi releaselinux/ altina yerlestirildi.")
+            print("[split-upgrade] Placed Linux Goldberg package under releaselinux/.")
         else:
             shutil.copytree(root, new_tmp, symlinks=True)
         if os.path.isdir(gb_root):
@@ -211,35 +211,35 @@ def upgrade_goldberg_source(src):
                 src_keep = os.path.join(gb_root, keep_d); dst_keep = os.path.join(new_tmp, keep_d)
                 if os.path.isdir(src_keep) and not os.path.exists(dst_keep):
                     shutil.copytree(src_keep, dst_keep, symlinks=True)
-                    print(f"[split-upgrade] Mevcut alt bilesen korundu: {keep_d}/")
+                    print(f"[split-upgrade] Preserved existing component: {keep_d}/")
             for kf in os.listdir(gb_root):
                 kl = kf.lower(); sp_f = os.path.join(gb_root, kf); dp_f = os.path.join(new_tmp, kf)
                 if os.path.isfile(sp_f) and not os.path.exists(dp_f) and (kl.startswith("libeossdk-") or kl.startswith("eossdk-")):
                     if is_valid_eos_bin(sp_f, kl.endswith(".so")):
-                        shutil.copy2(sp_f, dp_f); print(f"[split-upgrade] Mevcut EOS dosyasi korundu: {kf}")
+                        shutil.copy2(sp_f, dp_f); print(f"[split-upgrade] Preserved existing EOS binary: {kf}")
             old_rl = os.path.join(gb_root, "releaselinux"); new_rl = os.path.join(new_tmp, "releaselinux")
             if os.path.isdir(old_rl) and os.path.isdir(new_rl):
                 for sub in os.listdir(old_rl):
                     sr_k = os.path.join(old_rl, sub); dr_k = os.path.join(new_rl, sub)
                     if os.path.isdir(sr_k) and not os.path.exists(dr_k):
                         shutil.copytree(sr_k, dr_k, symlinks=True)
-                        print(f"[split-upgrade] Mevcut releaselinux/{sub} korundu.")
+                        print(f"[split-upgrade] Preserved existing releaselinux/{sub}.")
         has_bins = any(glob.glob(os.path.join(new_tmp, "**", pat), recursive=True) for pat in ("*.dll", "*.so"))
-        if not has_bins: raise RuntimeError("Yeni Goldberg paketinde gecerli .dll/.so bulunamadi; degisim iptal.")
+        if not has_bins: raise RuntimeError("No valid .dll/.so found in new Goldberg package; aborted.")
         bak = f"{gb_root}.bak.{ts}"; moved_bak = False
         try:
             if os.path.isdir(gb_root):
                 shutil.move(gb_root, bak); moved_bak = True
-                print(f"[split-upgrade] Eski Goldberg yedeklendi: {bak}")
+                print(f"[split-upgrade] Backed up previous Goldberg: {bak}")
             shutil.move(new_tmp, gb_root)
         except Exception:
             if moved_bak and os.path.isdir(bak) and not os.path.exists(gb_root):
                 shutil.move(bak, gb_root)
-                print("[split-upgrade] HATA sonrasi eski Goldberg geri yuklendi.")
+                print("[split-upgrade] Restored previous Goldberg after error.")
             raise
-        print(f"[split-upgrade] Goldberg guncellendi: {gb_root}")
+        print(f"[split-upgrade] Goldberg updated: {gb_root}")
         baks = sorted(glob.glob(f"{gb_root}.bak.*"))
-        if len(baks) > 2: print(f"[split-upgrade] Not: {len(baks)} adet Goldberg yedegi birikti. Eski yedekleri temizlemek icin: split-upgrade --prune-backups 2")
+        if len(baks) > 2: print(f"[split-upgrade] Note: {len(baks)} Goldberg backups present. Run: split-upgrade --prune-backups 2")
     finally:
         shutil.rmtree(stage, ignore_errors=True); shutil.rmtree(new_tmp, ignore_errors=True)
 
@@ -312,9 +312,9 @@ def upgrade_local_user_ini(path):
 def upgrade_game(slug):
     cfg_p = os.path.join(base, "games", f"{slug}.json")
     if not os.path.isfile(cfg_p):
-        print(f"UYARI: {slug}.json bulunamadi."); return False
+        print(f"WARN: {slug}.json not found."); return False
     if is_running_or_mounted(slug):
-        print(f"HATA: {slug} su an calisiyor/mountlu. Once split-stop {slug} calistirin."); return False
+        print(f"ERROR: {slug} is currently running/mounted. Run split-stop {slug} first."); return False
     cfg = json.load(open(cfg_p, encoding="utf-8"))
     gdir = os.path.join(base, "games", slug)
     ovl = os.path.join(gdir, "overlay")
@@ -392,12 +392,12 @@ def upgrade_game(slug):
             ref_sl = 1 if 1 in slot_files else min(slot_files.keys())
             ref_rel, ref_fp = slot_files[ref_sl][0]
             try: ref_cfg = json.load(open(ref_fp, encoding="utf-8"))
-            except Exception as e: print(f"UYARI: {ref_fp} okunamadi: {e}"); ref_cfg = None
+            except Exception as e: print(f"WARN: Could not read {ref_fp}: {e}"); ref_cfg = None
             if isinstance(ref_cfg, dict):
                 profs = cfg.get("profiles", ["Player1", "Player2", "Player3", "Player4"])
                 used_ep = set(); used_pu = set(); name_sync = False
                 for sl, items in slot_files.items():
-                    pname_s = profs[sl - 1] if sl - 1 < len(profs) else f"Oyuncu{sl}"
+                    pname_s = profs[sl - 1] if sl - 1 < len(profs) else f"Player{sl}"
                     for _, fp in items:
                         try:
                             nc = json.load(open(fp, encoding="utf-8"))
@@ -423,7 +423,7 @@ def upgrade_game(slug):
                 ref_pu = ref_cfg.get("EOSEmu", {}).get("User", {}).get("ProductUserId", "")
                 for sl in (1, 2, 3, 4):
                     if sl in slot_files: continue
-                    pname = profs[sl - 1] if sl - 1 < len(profs) else f"Oyuncu{sl}"
+                    pname = profs[sl - 1] if sl - 1 < len(profs) else f"Player{sl}"
                     ep_id = next_hex_id(ref_ep, sl, used_ep, f"{slug}-epic"); used_ep.add(ep_id)
                     pu_id = next_hex_id(ref_pu, sl, used_pu, f"{slug}-puid"); used_pu.add(pu_id)
                     for rel_f, _ in slot_files[ref_sl]:
@@ -455,20 +455,20 @@ def upgrade_game(slug):
     _desk_ok = os.path.isfile(os.path.join(home, ".local/share/applications", f"split-{slug}.desktop"))
     if (not cfg.get("no_register", False)) and (_desk_ok or force or explicit):
         rr = subprocess.run([os.path.join(bdir, "split-register"), slug], capture_output=True, text=True)
-        if rr.returncode != 0: print(f"[split-register HATA] {slug}:", rr.stderr.strip())
-        _rn = "kisayollar yenilendi"
-    else: _rn = "kisayol atlandi (--no-register)"
-    print(f"[split-upgrade] {slug}: " + (", ".join(changes) if changes else f"guncel ({_rn})"))
+        if rr.returncode != 0: print(f"[split-register ERROR] {slug}:", rr.stderr.strip())
+        _rn = "shortcuts refreshed"
+    else: _rn = "shortcuts skipped (--no-register)"
+    print(f"[split-upgrade] {slug}: " + (", ".join(changes) if changes else f"up to date ({_rn})"))
     return True
 
 if appimage_src:
     if len(targets) != 1:
-        print("HATA: --appimage kullanirken tek bir oyun slug belirtin (or: split-upgrade my-game --appimage dosya.appimage)."); sys.exit(1)
+        print("ERROR: Specify a single game slug with --appimage (e.g. split-upgrade my-game --appimage game.appimage)."); sys.exit(1)
     upgrade_appimage_game(targets[0], appimage_src)
 if prune_keep is not None:
     baks = sorted(glob.glob(f"{gb_root}.bak.*"), reverse=True)
     for ob in baks[max(0, prune_keep):]:
-        shutil.rmtree(ob, ignore_errors=True); print(f"[split-upgrade] Eski yedek silindi: {ob}")
+        shutil.rmtree(ob, ignore_errors=True); print(f"[split-upgrade] Removed old backup: {ob}")
     seen_gr = set()
     for _jf in sorted(glob.glob(os.path.join(base, "games", "*.json"))):
         try: _d = json.load(open(_jf, encoding="utf-8"))
@@ -478,14 +478,14 @@ if prune_keep is not None:
         if _gr and _gr not in seen_gr and _gr not in ("/", "/usr", "/opt", os.path.abspath(home)):
             seen_gr.add(_gr)
             for ob in sorted(glob.glob(_gr + ".bak.*"), reverse=True)[max(0, prune_keep):]:
-                shutil.rmtree(ob, ignore_errors=True); print(f"[split-upgrade] Eski app yedegi silindi: {ob}")
+                shutil.rmtree(ob, ignore_errors=True); print(f"[split-upgrade] Removed old app backup: {ob}")
     if not gb_src and not appimage_src and not restart_net and not targets: sys.exit(0)
 if gb_src: upgrade_goldberg_source(gb_src)
 if restart_net:
     live_s = [os.path.basename(jf)[:-5] for jf in sorted(glob.glob(os.path.join(base, "games", "*.json"))) if is_running_or_mounted(os.path.basename(jf)[:-5])]
     if live_s and not force:
-        print(f"HATA: Acik oyun var ({live_s}), ag yeniden baslatilmadi. Once split-stop calistirin."); sys.exit(1)
-    print("[split-upgrade] split-net ve split-lan-relay yeniden baslatiliyor...")
+        print(f"ERROR: Active game detected ({live_s}); network not restarted. Run split-stop first."); sys.exit(1)
+    print("[split-upgrade] Restarting split-net and split-lan-relay...")
     subprocess.run(["sudo", "systemctl", "restart", "split-net.service", "split-lan-relay.service"], check=True)
 
 explicit = bool(targets)

@@ -186,18 +186,18 @@ if len(sys.argv) >= 2 and sys.argv[1] in ("--swap-order", "--set-order", "--rese
     act = sys.argv[1]
     if act == "--reset-order":
         if os.path.exists(pad_order_file): os.remove(pad_order_file)
-        print("[split-wrap] Kalici kol sirasi sifirlandi:")
+        print("[split-wrap] Persistent controller order reset:")
         print_pads(get_pads())
         sys.exit(0)
     cur = get_pads()
     if len(cur) < 2:
-        print("HATA: Siralanacak en az 2 bagli kol gerekli.")
+        print("ERROR: At least 2 connected controllers are required to reorder.")
         sys.exit(1)
     if act == "--swap-order":
         new_pads = [cur[1], cur[0]] + cur[2:]
     else:
         if len(sys.argv) < 3:
-            print("Kullanim: split-wrap --set-order 1,0"); sys.exit(1)
+            print("Usage: split-wrap --set-order 1,0"); sys.exit(1)
         idxs = [int(x.strip()) for x in sys.argv[2].split(",") if x.strip().isdigit()]
         seen_i = []; new_pads = []
         for ix in idxs:
@@ -207,7 +207,7 @@ if len(sys.argv) >= 2 and sys.argv[1] in ("--swap-order", "--set-order", "--rese
             if ix not in seen_i: new_pads.append(pd)
     os.makedirs(os.path.dirname(pad_order_file), exist_ok=True)
     open(pad_order_file, "w", encoding="utf-8").write(json.dumps([pd["sig"] for pd in new_pads], indent=2) + chr(10))
-    print(f"[split-wrap] Kalici kol sirasi kaydedildi ({pad_order_file}):")
+    print(f"[split-wrap] Persistent controller order saved ({pad_order_file}):")
     print_pads(get_pads())
     sys.exit(0)
 
@@ -304,7 +304,7 @@ def run_inner(slot, cmd, inst):
         slot_rt = f"/tmp/split-rt-{os.getuid()}-{g_lbl}-{slot}"
         if os.path.islink(slot_rt): os.unlink(slot_rt)
         os.makedirs(slot_rt, mode=0o700, exist_ok=True)
-        if os.lstat(slot_rt).st_uid != os.getuid(): raise RuntimeError(f"Guvenlik: {slot_rt} kullaniciya ait degil")
+        if os.lstat(slot_rt).st_uid != os.getuid(): raise RuntimeError(f"Security: {slot_rt} is not owned by current user")
         os.chmod(slot_rt, 0o700)
         bwrap_args += ["--bind", slot_rt, real_rt]
         os.environ["XDG_RUNTIME_DIR"] = real_rt
@@ -333,12 +333,12 @@ def run_inner(slot, cmd, inst):
         if 0 <= pad_idx < len(pads):
             keep = pads[pad_idx]
             k_ev, k_js, k_nm = keep["event"], keep["js"], keep["name"]
-            sys.stderr.write(f"[split-wrap] Oyuncu {slot} -> {k_ev} / {k_js} ({k_nm})" + chr(10))
+            sys.stderr.write(f"[split-wrap] Player {slot} -> {k_ev} / {k_js} ({k_nm})" + chr(10))
             keep_devs.add(k_ev)
             keep_devs.update(k_js)
             keep_hidraws.update(keep["hidraws"])
         else:
-            sys.stderr.write(f"[split-wrap] Oyuncu {slot} -> tum kollar gizlendi" + chr(10))
+            sys.stderr.write(f"[split-wrap] Player {slot} -> all controllers hidden" + chr(10))
         for i, pd in enumerate(pads):
             if i == pad_idx:
                 continue
@@ -431,7 +431,7 @@ def run_inner(slot, cmd, inst):
             if os.path.isdir(pfx_user) and not os.path.islink(pfx_user):
                 bwrap_args += ["--bind", windata, pfx_user]
             else:
-                sys.stderr.write(f"[split-wrap] UYARI: {pfx_user} gecerli klasor degil, windata baglanamadi!" + chr(10))
+                sys.stderr.write(f"[split-wrap] WARN: {pfx_user} is not a valid directory; windata not mounted." + chr(10))
         if pfx and inst.get("goldberg_mode") == "steamclient":
             os.environ["PROTON_DISABLE_LSTEAMCLIENT"] = "1"
             cur_ov = os.environ.get("WINEDLLOVERRIDES", "")
@@ -516,7 +516,7 @@ gp = shutil.which("game-performance")
 inh = shutil.which("systemd-inhibit")
 if gp and (shutil.which("powerprofilesctl") or shutil.which("tlpctl")):
     os.environ["GAME_PERFORMANCE_SCREENSAVER_ON"] = "1"
-    prefix = ([inh, "--what=idle:sleep", "--who=split-screen", "--why=Split-Screen oyunu calisiyor"] if inh else []) + [gp]
+    prefix = ([inh, "--what=idle:sleep", "--who=split-screen", "--why=Split-Screen game running"] if inh else []) + [gp]
 else:
     prefix = []
 

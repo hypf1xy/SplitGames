@@ -16,7 +16,7 @@ NL = chr(10); bt = chr(96)
 
 args = sys.argv[1:]
 if "-h" in args or "--help" in args:
-    print("Kullanim: split-update [oyun-slug] [--sync] [--sudo] [--no-context] [--quiet] [--full]")
+    print("Usage: split-update [game-slug] [--sync] [--sudo] [--no-context] [--quiet] [--full]")
     sys.exit(0)
 
 do_sync = "--sync" in args
@@ -39,7 +39,7 @@ def run_cmd(cmd, keep_tty_err=False):
         r = subprocess.run(cmd, capture_output=True, text=True)
         return (r.stdout or r.stderr or "").rstrip(NL), r.returncode
     except Exception as e:
-        return "HATA: " + str(e), 1
+        return "ERROR: " + str(e), 1
 
 def sha16(p):
     h = hashlib.sha256()
@@ -52,27 +52,28 @@ def sha16(p):
 
 scripts = ("split-run", "split-wrap", "split-tile", "split-stop", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui")
 bad_scripts = []
+opt_missing = []
 for nm in scripts:
     sp = os.path.join(bdir, nm)
     if os.path.isfile(sp):
         try: compile(open(sp, encoding="utf-8").read(), sp, "exec")
         except Exception as e: bad_scripts.append((nm, str(e)))
-    else: bad_scripts.append((nm, "dosya eksik"))
+    else: bad_scripts.append((nm, "file missing"))
 for sys_sp in ("/usr/local/sbin/split-netexec", "/usr/local/sbin/split-lan-relay"):
-    if not os.path.isfile(sys_sp): bad_scripts.append((sys_sp, "dosya eksik"))
-    elif not os.access(sys_sp, os.R_OK): bad_scripts.append((sys_sp, "okunamadi"))
+    if not os.path.isfile(sys_sp): opt_missing.append(sys_sp)
+    elif not os.access(sys_sp, os.R_OK): bad_scripts.append((sys_sp, "unreadable"))
     else:
         try: ast.parse(open(sys_sp, encoding="utf-8").read(), filename=sys_sp)
         except Exception as e: bad_scripts.append((sys_sp, str(e)))
 setup_sp = "/usr/local/sbin/split-net-setup"
-if not os.path.isfile(setup_sp): bad_scripts.append((setup_sp, "dosya eksik"))
+if not os.path.isfile(setup_sp): opt_missing.append(setup_sp)
 else:
     _, rc_bs = run_cmd(["bash", "-n", setup_sp])
-    if rc_bs != 0: bad_scripts.append((setup_sp, "bash -n hatasi"))
+    if rc_bs != 0: bad_scripts.append((setup_sp, "bash -n error"))
 gs_wrap = os.path.join(bdir, "gamescope")
 if os.path.isfile(gs_wrap):
     _, rc_bg = run_cmd(["bash", "-n", gs_wrap])
-    if rc_bg != 0: bad_scripts.append(("gamescope(wrapper)", "bash -n hatasi"))
+    if rc_bg != 0: bad_scripts.append(("gamescope(wrapper)", "bash -n error"))
 gui_files = sorted(glob.glob(os.path.join(base, "gui", "*.py")))
 for gp in gui_files:
     try: compile(open(gp, encoding="utf-8").read(), gp, "exec")
@@ -87,10 +88,11 @@ for tname, tcmd in (
     ("ty", ["ty", "check", "--output-format=concise"] + py_targets),
     ("shellcheck", ["shellcheck", "-S", "warning"] + sh_targets),
 ):
-    if not shutil.which(tname): static_res[tname] = "yok"; continue
+    if tname == "shellcheck" and not sh_targets: static_res[tname] = "skipped"; continue
+    if not shutil.which(tname): static_res[tname] = "missing"; continue
     t_out, t_rc = run_cmd(tcmd)
     if t_rc == 0: static_res[tname] = "OK"
-    else: static_res[tname] = "HATA"; bad_scripts.append((tname, t_out[:400]))
+    else: static_res[tname] = "ERROR"; bad_scripts.append((tname, t_out[:400]))
 
 s_net, _ = run_cmd(["systemctl", "is-active", "split-net.service"])
 s_rel, _ = run_cmd(["systemctl", "is-active", "split-lan-relay.service"])
@@ -103,20 +105,22 @@ except Exception: pads_list = []
 
 gb_root_u = resolve_goldberg_root()
 if not quiet:
-    print("[split-update] Sistem kontrolu:")
-    t_tot = len(scripts) + len(gui_files) + 3
-    print("  Sozdizimi (" + str(len(scripts)) + " bin + " + str(len(gui_files)) + " gui + 3 sistem):", "GECTI (" + str(t_tot) + "/" + str(t_tot) + "; yalnizca sozdizimi)" if not bad_scripts else "HATA: " + str(bad_scripts))
-    print("  Statik analiz:", " | ".join(f"{k}={v}" for k, v in static_res.items()))
-    print("  Servisler (systemd): split-net=" + s_net + " | split-lan-relay=" + s_rel)
-    if s_net != "active" or s_rel != "active": print("  [UYARI] Ag servislerinden biri aktif degil!")
+    print("[split-update] System check:")
+    t_sys = 3 - len(opt_missing)
+    t_tot = len(scripts) + len(gui_files) + t_sys
+    print("  Syntax (" + str(len(scripts)) + " bin + " + str(len(gui_files)) + " gui + " + str(t_sys) + " system):", "PASSED (" + str(t_tot) + "/" + str(t_tot) + "; syntax only)" if not bad_scripts else "ERROR: " + str(bad_scripts))
+    print("  Static analysis:", " | ".join(f"{k}={v}" for k, v in static_res.items()))
+    if opt_missing: print("  Optional netns scripts not installed:", ", ".join(opt_missing))
+    print("  Services (systemd): split-net=" + s_net + " | split-lan-relay=" + s_rel)
+    if not opt_missing and (s_net != "active" or s_rel != "active"): print("  [WARN] One of the virtual LAN services is inactive.")
     gb_ok = os.path.isdir(os.path.join(gb_root_u, "nucleus"))
     gb_lin_ok = os.path.isfile(os.path.join(gb_root_u, "releaselinux/regular/x64/libsteam_api.so"))
     umu_ok = os.path.isfile(os.path.expanduser("~/.local/share/lutris/runtime/umu/umu-run")) or bool(shutil.which("umu-run"))
-    print("  Bilesenler: Goldberg/nucleus=" + str(gb_ok) + " | releaselinux=" + str(gb_lin_ok) + " | umu-run=" + str(umu_ok) + " | gamescope=" + str(os.path.isfile("/usr/bin/gamescope")) + " | fuse-overlayfs=" + str(bool(shutil.which("fuse-overlayfs"))))
-    print("  Kollar (" + str(len(pads_list)) + "):", ", ".join(p["name"] for p in pads_list) if pads_list else "algilanmadi")
+    print("  Components: Goldberg/nucleus=" + str(gb_ok) + " | releaselinux=" + str(gb_lin_ok) + " | umu-run=" + str(umu_ok) + " | gamescope=" + str(os.path.isfile("/usr/bin/gamescope")) + " | fuse-overlayfs=" + str(bool(shutil.which("fuse-overlayfs"))))
+    print("  Controllers (" + str(len(pads_list)) + "):", ", ".join(p["name"] for p in pads_list) if pads_list else "none detected")
 
 if bad_scripts:
-    print("[HATA] Bozuk betikler var, islem durduruldu:", bad_scripts)
+    print("[ERROR] Broken scripts found, aborting:", bad_scripts)
     sys.exit(1)
 
 game_jsons = sorted(glob.glob(os.path.join(base, "games", "*.json")))
@@ -158,19 +162,19 @@ if not net_live:
     cached = None
     if os.path.isfile(md_path):
         prev_md = open(md_path, encoding="utf-8", errors="ignore").read()
-        for h_t in ("### Ag, UFW, NAT & Sudoers Canli Durumu", "### Ag, UFW, NAT & Sudoers Durumu"):
+        for h_t in ("### Network, UFW, NAT & Sudoers Live State", "### Ag, UFW, NAT & Sudoers Durumu"):
             hdr = h_t + NL + bt*3 + "text" + NL
             hs = prev_md.find(hdr)
             if hs >= 0:
                 he = prev_md.find(NL + bt*3, hs + len(hdr))
                 if he > hs: cached = prev_md[hs + len(hdr):he]; break
     if cached:
-        if "--- ESKI ONBELLEK ---" in cached: cached = cached.split("--- ESKI ONBELLEK ---", 1)[1].lstrip(NL)
-        net_out = "[ESKI ONBELLEK CIKTISI - CANLI ALINAMADI (" + time.strftime("%Y-%m-%d %H:%M:%S") + "); canli icin: split-update --sudo]" + NL + "--- YETKISIZ ANLIK KOPRU ---" + NL + unpriv + NL + "--- ESKI ONBELLEK ---" + NL + cached
+        if "--- PREVIOUS CACHE ---" in cached: cached = cached.split("--- PREVIOUS CACHE ---", 1)[1].lstrip(NL)
+        net_out = "[STALE CACHE - NOT LIVE (" + time.strftime("%Y-%m-%d %H:%M:%S") + "); for live data: split-update --sudo]" + NL + "--- UNPRIVILEGED BRIDGE SNAPSHOT ---" + NL + unpriv + NL + "--- PREVIOUS CACHE ---" + NL + cached
     else:
-        net_out = "[CANLI PRIVILEGED AG CIKTISI ALINAMADI - split-update --sudo calistirin]" + NL + unpriv
+        net_out = "[PRIVILEGED NETWORK DATA UNAVAILABLE - run split-update --sudo]" + NL + unpriv
 
-pads_str = pads_raw if pads_ok else "[] (split-wrap --list alinamadi)"
+pads_str = pads_raw if pads_ok else "[] (failed to run split-wrap --list)"
 
 game_names = []
 for jf in game_jsons:
@@ -203,11 +207,11 @@ out = [
 ] + (game_names or ["- (none)"]) + [
     "",
     "## System Snapshot",
-    "### Systemd Servisleri", bt*3 + "text", svc_out, bt*3, "",
-    "### Kollar & Monitor (" + bt + "kscreen-doctor -o" + bt + ")", bt*3 + "text", ks_out, bt*3, "",
-    "### ~/.local/bin Listesi", bt*3 + "text", bin_out, bt*3, "",
-    "### Ag, UFW, NAT & Sudoers Canli Durumu", bt*3 + "text", net_out, bt*3, "",
-    "### Lutris Veritabani (" + bt + "pga.db" + bt + ") Kayitlari", bt*3 + "text", pga_out, bt*3, "",
+    "### Systemd Services", bt*3 + "text", svc_out, bt*3, "",
+    "### Controllers & Display (" + bt + "kscreen-doctor -o" + bt + ")", bt*3 + "text", ks_out, bt*3, "",
+    "### ~/.local/bin Listing", bt*3 + "text", bin_out, bt*3, "",
+    "### Network, UFW, NAT & Sudoers Live State", bt*3 + "text", net_out, bt*3, "",
+    "### Lutris Database (" + bt + "pga.db" + bt + ") Kayitlari", bt*3 + "text", pga_out, bt*3, "",
     ("# PC Uzerindeki Tum Canli Dosyalar" if full_ctx else "# Ozet Kod Durumu ve Oyun Ayarlari"),
     "",
 ]
@@ -226,7 +230,7 @@ git_info = ""
 if os.path.isdir(git_dir) and shutil.which("git"):
     g_log, g_rc = run_cmd(["git", "--git-dir=" + git_dir, "--work-tree=" + home, "log", "-n", "5", "--oneline", "--decorate"])
     g_st, _ = run_cmd(["git", "--git-dir=" + git_dir, "--work-tree=" + home, "status", "-s"])
-    if g_rc == 0: git_info = g_log + (NL + "Degisiklikler:" + NL + g_st if g_st else NL + "Calisma agaci temiz.")
+    if g_rc == 0: git_info = g_log + (NL + "Changes:" + NL + g_st if g_st else NL + "Working tree clean.")
 if full_ctx:
     for nm in scripts: add_file(nm, os.path.join(bdir, nm), "python")
     for gp in gui_files: add_file("split-gui/" + os.path.basename(gp), gp, "python")
@@ -287,10 +291,10 @@ if full_ctx:
                     out.append("")
 
 else:
-    out.append("*(Kisa baglam modu: kaynak kodlar, bos .ini dosyalari ve tekrarlanan EOS JSON kopyalari haric tutuldu. Tek bir dosya/hata icin yalnizca o dosyayi veya splitgit diff ciktisini yapistir. Tam dokum: split-update --full)*")
+    out.append("*(Short context mode: source code, empty .ini files, and duplicate EOS JSONs omitted. Share only the relevant file or git diff for a bug. Full dump: split-update --full)*")
     out.append("")
-    out.append("## Statik Analiz ve Git Durumu")
-    out.append("Statik analiz: " + " | ".join(f"{k}={v}" for k, v in static_res.items()))
+    out.append("## Static Analysis & Git Status")
+    out.append("Static analysis: " + " | ".join(f"{k}={v}" for k, v in static_res.items()))
     if git_info:
         out.append(bt*3 + "text")
         out.append(git_info)
@@ -300,4 +304,4 @@ else:
         sg = os.path.basename(jf)[:-5]
         add_file("Split Oyun JSON - " + sg, jf, "json")
 open(md_path, "w", encoding="utf-8").write(NL.join(out))
-print(f"[split-update] Baglam dosyasi guncellendi: {md_path} ({os.path.getsize(md_path)} bytes)")
+print(f"[split-update] Context file updated: {md_path} ({os.path.getsize(md_path)} bytes)")

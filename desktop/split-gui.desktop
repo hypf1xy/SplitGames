@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SplitGames
+Comment=Local split-screen game launcher and manager
+Exec=split-gui
+Icon=input-gaming
+Terminal=false
+StartupNotify=true
+StartupWMClass=split-gui
+Categories=Game;Utility;

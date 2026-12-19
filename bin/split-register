@@ -2,18 +2,18 @@
 import glob, json, os, re, shlex, shutil, sqlite3, subprocess, sys, time
 
 if len(sys.argv) < 2:
-    print("Kullanim: split-register <oyun-slug> [--no-desktop]")
+    print("Usage: split-register <game-slug> [--no-desktop]")
     sys.exit(1)
 
 slug = sys.argv[1]
 if not slug or slug.startswith((".", "-")) or not re.match("^[A-Za-z0-9._-]+$", slug):
-    print(f"HATA: Gecersiz oyun slug: {slug}")
+    print(f"ERROR: Invalid game slug: {slug}")
     sys.exit(1)
 no_desktop = "--no-desktop" in sys.argv[2:]
 base = os.path.expanduser("~/.local/share/split-screen")
 cfg_path = os.path.join(base, "games", f"{slug}.json")
 if not os.path.exists(cfg_path):
-    print(f"HATA: {cfg_path} bulunamadi.")
+    print(f"ERROR: {cfg_path} not found.")
     sys.exit(1)
 cfg = json.load(open(cfg_path))
 gname = cfg.get("name", slug)
@@ -78,7 +78,7 @@ desk_lines = [
     "[Desktop Entry]",
     "Type=Application",
     f"Name={title}",
-    "Comment=Bolunmus Ekran (split-run)",
+    "Comment=Split-Screen (split-run)",
     f"Exec={run_bin} {q_slug}",
     f"Icon={icon}",
     "Terminal=false",
@@ -87,39 +87,39 @@ desk_lines = [
     "Actions=P3;Horiz;Vert;SwapPads;TileSwap;Stop;",
     "",
     "[Desktop Action P3]",
-    "Name=3 Oyuncu (--players 3)",
+    "Name=3 Players (--players 3)",
     f"Exec={run_bin} {q_slug} --players 3",
     "Icon=input-gaming",
     "",
     "[Desktop Action Horiz]",
-    "Name=Ust / Alt Bol (--horizontal)",
+    "Name=Top / Bottom (--horizontal)",
     f"Exec={run_bin} {q_slug} --horizontal",
     "Icon=view-split-top-bottom",
     "",
     "[Desktop Action Vert]",
-    "Name=Yan Yana Bol (--vertical)",
+    "Name=Side by Side (--vertical)",
     f"Exec={run_bin} {q_slug} --vertical",
     "Icon=view-split-left-right",
     "",
     "[Desktop Action SwapPads]",
-    "Name=Kollari Degistir (--swap-pads)",
+    "Name=Swap Controllers (--swap-pads)",
     f"Exec={run_bin} {q_slug} --swap-pads",
     "Icon=input-gaming",
     "",
     "[Desktop Action TileSwap]",
-    "Name=Ekranlari Degistir (swap)",
+    "Name=Swap Screens (swap)",
     f"Exec={tile_bin} swap",
     "Icon=view-split-left-right",
     "",
     "[Desktop Action Stop]",
-    "Name=Durdur ve Temizle (--stop)",
+    "Name=Stop & Clean (--stop)",
     f"Exec={run_bin} {q_slug} --stop",
     "Icon=process-stop",
 ]
 open(desk_path, "w").write(chr(10).join(desk_lines) + chr(10))
 if shutil.which("update-desktop-database"):
     subprocess.run(["update-desktop-database", apps_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-print(f"[split-register] Lutris ID={gid} ({yml_path}) + {desk_path} hazir.")
+print(f"[split-register] Lutris ID={gid} ({yml_path}) + {desk_path} ready.")
 
 if not no_desktop:
     try:
@@ -132,4 +132,4 @@ if not no_desktop:
         mdesk = os.path.join(ddir, f"{title}.desktop")
         shutil.copy2(desk_path, mdesk)
         os.chmod(mdesk, 0o755)
-        print(f"[split-register] Masaustu kisayolu: {mdesk}")
+        print(f"[split-register] Desktop shortcut: {mdesk}")
