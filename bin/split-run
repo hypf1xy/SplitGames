@@ -62,7 +62,9 @@ if not os.path.exists(umu_bin):
     umu_bin = shutil.which("umu-run") or "umu-run"
 
 def esc_ovl(p):
-    return p.replace(chr(92), chr(92) * 2).replace(":", chr(92) + ":").replace(",", chr(92) + ",")
+    for _ in (1, 2):
+        p = p.replace(chr(92), chr(92) * 2).replace(":", chr(92) + ":").replace(",", chr(92) + ",")
+    return p
 
 def to_win_path(p):
     return "Z:" + os.path.abspath(p).replace("/", chr(92))

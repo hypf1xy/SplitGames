@@ -100,3 +100,5 @@ def test_fmt_args_replaces_placeholders(iw, ih, ow, oh, slot):
 def test_esc_ovl_no_unescaped_delims(p):
     esc = RUN_FNS["esc_ovl"](p)
     assert re.search(r"(?<!\\)(?:\\\\)*[: ,]", esc.replace(" ", "a")) is None
+    once = re.sub(chr(92)*2 + "(.)", chr(92) + "1", esc)
+    assert re.sub(chr(92)*2 + "(.)", chr(92) + "1", once) == p
