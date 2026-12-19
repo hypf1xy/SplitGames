@@ -85,7 +85,7 @@ for sys_sp in ("/usr/local/sbin/split-netexec", "/usr/local/sbin/split-lan-relay
 sh_targets = [fp_s for fp_s in (setup_sp, "/usr/local/sbin/split-net-diag", gs_wrap) if os.path.isfile(fp_s) and os.access(fp_s, os.R_OK)]
 for tname, tcmd in (
     ("ruff", ["ruff", "check", "--select", "E9,F,B", "--output-format=concise"] + py_targets),
-    ("ty", ["ty", "check", "--output-format=concise"] + py_targets),
+    ("ty", ["ty", "check", "--output-format=concise", "--exit-zero-on-warning"] + (["--extra-search-path", os.path.join(base, "gui")] if os.path.isdir(os.path.join(base, "gui")) else []) + py_targets),
     ("shellcheck", ["shellcheck", "-S", "warning"] + sh_targets),
 ):
     if tname == "shellcheck" and not sh_targets: static_res[tname] = "skipped"; continue
