@@ -14,6 +14,10 @@ Play 1–4 player co-op on one PC without duplicating game installs.
 
 > **Notice:** SplitGames contains only open-source launcher scripts and a desktop GUI. No games, save files, copyrighted assets, or third-party emulator binaries are included. Bring your own legally obtained games.
 
+<p align="center">
+  <img src="docs/split-gui.png" alt="SplitGames PySide6 desktop manager showing the game library, screen layout preview, and launch controls" width="900">
+</p>
+
 ---
 
 ## What It Does
