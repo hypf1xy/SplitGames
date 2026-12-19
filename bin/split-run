@@ -61,6 +61,9 @@ umu_bin = os.path.expanduser("~/.local/share/lutris/runtime/umu/umu-run")
 if not os.path.exists(umu_bin):
     umu_bin = shutil.which("umu-run") or "umu-run"
 
+def esc_ovl(p):
+    return p.replace(chr(92), chr(92) * 2).replace(":", chr(92) + ":").replace(",", chr(92) + ",")
+
 def to_win_path(p):
     return "Z:" + os.path.abspath(p).replace("/", chr(92))
 
@@ -635,8 +638,8 @@ try:
                 raise RuntimeError(f"{mnt} is already mounted! Run split-stop first.")
             os.makedirs(mnt, exist_ok=True); os.makedirs(wrk, exist_ok=True)
             lowers = [d for d in (p_ovl, shared_overlay, gameroot) if os.path.isdir(d)]
-            lower_str = ":".join(lowers)
-            subprocess.run(["fuse-overlayfs", "-o", f"lowerdir={lower_str}", "-o", f"upperdir={upperdir}", "-o", f"workdir={wrk}", mnt], check=True)
+            lower_str = ":".join(esc_ovl(d) for d in lowers)
+            subprocess.run(["fuse-overlayfs", "-o", f"lowerdir={lower_str}", "-o", f"upperdir={esc_ovl(upperdir)}", "-o", f"workdir={esc_ovl(wrk)}", mnt], check=True)
             exe_mnt = os.path.join(mnt, rel_exe)
             cwd_mnt = os.path.dirname(exe_mnt)
 

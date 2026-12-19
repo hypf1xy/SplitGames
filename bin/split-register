@@ -131,5 +131,5 @@ if not no_desktop:
     if os.path.isdir(ddir):
         mdesk = os.path.join(ddir, f"{title}.desktop")
         shutil.copy2(desk_path, mdesk)
-        os.chmod(mdesk, 0o755)
+        os.chmod(mdesk, 0o744)
         print(f"[split-register] Desktop shortcut: {mdesk}")
