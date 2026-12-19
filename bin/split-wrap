@@ -422,6 +422,13 @@ def run_inner(slot, cmd, inst):
                 os.environ["TMPDIR"] = slot_tmp
         cwd_p = inst.get("cwd", "")
         if cwd_p and os.path.isdir(cwd_p):
+            if linux_home and os.path.isdir(linux_home):
+                lh_abs = os.path.realpath(linux_home)
+                cw_abs = os.path.realpath(cwd_p)
+                if cw_abs == lh_abs:
+                    cwd_p = real_home
+                elif cw_abs.startswith(lh_abs + os.sep):
+                    cwd_p = os.path.join(real_home, os.path.relpath(cw_abs, lh_abs))
             bwrap_args += ["--chdir", cwd_p]
     else:
         pfx = inst.get("prefix") or os.environ.get("WINEPREFIX")
