@@ -361,12 +361,121 @@ def write_configs_main(dst, orig_main):
             for rk, rv in kv.items(): out.append(f"{rk}={rv}")
     open(dst, "w", encoding="utf-8").write(chr(10).join(out) + chr(10))
 
-def write_steam_settings(st, appid, api_dir, native=False):
+STEAM_IFACE_RE = re.compile(
+    r"^(?:Steam(?:Client|GameServer|GameServerStats|User|Friends|Utils|MatchMaking|MatchMakingServers|UserStats|GameStats|Apps|Networking|NetworkingSockets|NetworkingUtils|NetworkingMessages|RemoteStorage|Screenshots|HTTP|UnifiedMessages|Controller|UGC|AppList|Music|MusicRemote|HTMLSurface|Inventory|Video|MasterServerUpdater|Input|Parties|ParentalSettings|RemotePlay|Timeline)[A-Za-z0-9_]*[0-9]{3}|STEAM[A-Z_]+_INTERFACE_VERSION[0-9]{3})$"
+)
+
+def extract_steam_interfaces(bin_path):
+    try:
+        raw = open(bin_path, "rb").read()
+    except OSError:
+        return []
+    found = set()
+    for m in re.findall(rb"[ -~]{8,80}", raw):
+        try:
+            s = m.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if STEAM_IFACE_RE.match(s):
+            found.add(s)
+    return sorted(found)
+
+def find_steam_roots():
+    cands = [
+        os.path.expanduser("~/.local/share/Steam"),
+        os.path.expanduser("~/.steam/steam"),
+        os.path.expanduser("~/.steam/root"),
+    ]
+    roots = []
+    seen = set()
+    def _add(p):
+        if not p or not os.path.isdir(p):
+            return
+        rp = os.path.realpath(p)
+        if rp not in seen:
+            seen.add(rp)
+            roots.append(p)
+    for c in cands:
+        _add(c)
+    for r in list(roots):
+        vdf = os.path.join(r, "steamapps", "libraryfolders.vdf")
+        if not os.path.isfile(vdf):
+            continue
+        try:
+            txt = open(vdf, encoding="utf-8", errors="ignore").read()
+            for mp in re.findall(r'"path"\s+"([^"]+)"', txt):
+                _add(mp.replace(chr(92) * 2, chr(92)))
+        except OSError:
+            pass
+    return roots
+
+def find_steam_install_dir(steam_appid, steam_roots=None):
+    aid = str(steam_appid).strip()
+    if not aid.isdigit():
+        return ""
+    roots = find_steam_roots() if steam_roots is None else steam_roots
+    for r in roots:
+        acf = os.path.join(r, "steamapps", f"appmanifest_{aid}.acf")
+        if not os.path.isfile(acf):
+            continue
+        try:
+            txt = open(acf, encoding="utf-8", errors="ignore").read()
+            m = re.search(r'"installdir"\s+"([^"]+)"', txt)
+            if m:
+                idir = os.path.join(r, "steamapps", "common", m.group(1))
+                if os.path.isdir(idir):
+                    return idir
+        except OSError:
+            pass
+    return ""
+
+def pick_steam_exe(install_dir):
+    bad_toks = ("server", "svends", "dedicated", "crash", "setup", "uninstall", "unins", "redist", "vc_redist")
+    cands = []
+    try:
+        entries = sorted(os.listdir(install_dir))
+    except OSError:
+        return "", []
+    for fn in entries:
+        low = fn.lower()
+        fp = os.path.join(install_dir, fn)
+        if not os.path.isfile(fp) or any(bt in low for bt in bad_toks):
+            continue
+        if low.endswith(".sh"):
+            cands.append(fp)
+        elif low.endswith(".exe"):
+            cands.append(fp)
+        elif os.access(fp, os.X_OK):
+            try:
+                if open(fp, "rb").read(4) == bytes([0x7F]) + b"ELF":
+                    cands.append(fp)
+            except OSError:
+                pass
+    sh_c = [c for c in cands if c.lower().endswith(".sh")]
+    if len(sh_c) == 1:
+        return sh_c[0], cands
+    if len(cands) == 1:
+        return cands[0], cands
+    return "", cands
+
+def write_steam_settings(st, appid, api_dir, native=False, api_dll=None):
     os.makedirs(st, exist_ok=True)
     orig_st = os.path.join(api_dir, "steam_settings") if api_dir else ""
+    iface_dst = os.path.join(st, "steam_interfaces.txt")
+    iface_copied = False
     if api_dir:
         for cif in (os.path.join(orig_st, "steam_interfaces.txt"), os.path.join(api_dir, "steam_interfaces.txt")):
-            if os.path.isfile(cif): shutil.copy2(cif, os.path.join(st, "steam_interfaces.txt")); break
+            if os.path.isfile(cif):
+                shutil.copy2(cif, iface_dst)
+                iface_copied = True
+                break
+        if not iface_copied and api_dll:
+            api_bin = os.path.join(api_dir, api_dll)
+            if os.path.isfile(api_bin):
+                ifaces = extract_steam_interfaces(api_bin)
+                if ifaces:
+                    open(iface_dst, "w", encoding="utf-8").write(chr(10).join(ifaces) + chr(10))
+                    print(f"[split-add] Generated steam_interfaces.txt ({len(ifaces)} interfaces) from {api_dll}")
         skip_st = {"steam_interfaces.txt", "configs.main.ini", "configs.user.ini", "configs.app.ini", "configs.overlay.ini", "custom_broadcasts.txt", "steam_appid.txt", "auto_accept_invite.txt", "auto_send_invite.txt", "local_save.txt", "force_account_name.txt", "force_steamid.txt", "disable_networking.txt", "offline.txt"}
         if os.path.isdir(orig_st):
             for ent in os.listdir(orig_st):
@@ -394,10 +503,10 @@ def write_steam_settings(st, appid, api_dir, native=False):
     else: open(os.path.join(st, "configs.overlay.ini"), "w").write(chr(10).join(["[overlay::general]", "enable_experimental_overlay=0"]) + chr(10))
 
 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
-    print("Usage: split-add <lutris-slug|file> [--slug name] [--players 2] [--appid ID] [--runner wine|linux] [--proton name|path] [--goldberg dll|steamclient|none] [--gb-variant regular|experimental] [--eos auto|dll|none] [--eos-appid ID] [--600p] [--horizontal] [--no-overlay|--overlay] [--netns|--no-netns] [--isolate-dbus] [--expose-wayland] [--reset-ids] [--register|--no-register]")
+    print("Usage: split-add <lutris-slug|file> [--slug name] [--players 2] [--appid ID] [--runner wine|linux] [--proton name|path] [--steam-runtime auto|none|scout|soldier|sniper|4] [--goldberg dll|steamclient|none] [--gb-variant regular|experimental] [--eos auto|dll|none] [--eos-appid ID] [--600p] [--horizontal] [--no-overlay|--overlay] [--netns|--no-netns] [--isolate-dbus] [--expose-wayland] [--reset-ids] [--register|--no-register]")
     sys.exit(1)
 
-target = sys.argv[1]; opts = sys.argv[2:]; slug = None; players = None; appid = None; runner_opt = None; proton_opt = None
+target = sys.argv[1]; opts = sys.argv[2:]; slug = None; players = None; appid = None; runner_opt = None; proton_opt = None; srt_opt = None
 gb_mode = "dll"; gb_explicit = False; gb_variant = None; eos_mode = "auto"; eos_explicit = False; eos_appid_opt = None
 lowres = None; vert = None; reset_ids = False; reg_opt = None; no_overlay_opt = False; force_overlay_opt = False; netns_opt = None; iso_dbus_opt = None; exp_wl_opt = None; i = 0
 while i < len(opts):
@@ -422,6 +531,8 @@ while i < len(opts):
     elif a.startswith("--runner="): runner_opt = a.split("=", 1)[1].lower(); i += 1
     elif a == "--proton" and i + 1 < len(opts): proton_opt = opts[i + 1].strip(); i += 2
     elif a.startswith("--proton="): proton_opt = a.split("=", 1)[1].strip(); i += 1
+    elif a == "--steam-runtime" and i + 1 < len(opts): srt_opt = opts[i + 1].strip().lower(); i += 2
+    elif a.startswith("--steam-runtime="): srt_opt = a.split("=", 1)[1].strip().lower(); i += 1
     elif a == "--goldberg" and i + 1 < len(opts): gb_mode = opts[i + 1]; gb_explicit = True; i += 2
     elif a.startswith("--goldberg="): gb_mode = a.split("=", 1)[1]; gb_explicit = True; i += 1
     elif a == "--gb-variant" and i + 1 < len(opts): gb_variant = opts[i + 1].lower(); i += 2
@@ -488,6 +599,21 @@ else:
     exe_abs = str(gsec.get("exe", "")); has_wdir = bool(gsec.get("working_dir"))
     gameroot = str(gsec.get("working_dir") or os.path.dirname(exe_abs))
     seed_pfx = str(gsec.get("prefix", "")); extra_args = str(gsec.get("args", ""))
+    steam_yaml_aid = str(gsec.get("appid", "")).strip()
+    if (db_runner == "steam" or steam_yaml_aid) and not exe_abs:
+        if appid is None and steam_yaml_aid.isdigit():
+            appid = int(steam_yaml_aid)
+        s_idir = find_steam_install_dir(steam_yaml_aid)
+        if not s_idir:
+            print(f"ERROR: Lutris 'steam' runner (AppID={steam_yaml_aid or '?'}) is not auto-resolvable. Use 'Select File' to pick the game executable inside your Steam library.")
+            sys.exit(1)
+        picked_exe, all_cands = pick_steam_exe(s_idir)
+        if not picked_exe:
+            hint = ", ".join(os.path.basename(x) for x in all_cands[:6]) if all_cands else "none"
+            print(f"ERROR: Could not pick a single executable in {s_idir} (candidates: {hint}). Use 'Select File' to pick the exact executable.")
+            sys.exit(1)
+        print(f"[split-add] Resolved Steam AppID {steam_yaml_aid} -> {picked_exe}")
+        exe_abs = picked_exe; gameroot = s_idir; has_wdir = True
 if not exe_abs or not os.path.isfile(exe_abs) or not os.path.isdir(gameroot):
     print(f"ERROR: Game executable or directory not found: {exe_abs} / {gameroot}"); sys.exit(1)
 gameroot = resolve_gameroot(gameroot, exe_abs); abs_exe, abs_root = os.path.abspath(exe_abs), os.path.abspath(gameroot)
@@ -642,7 +768,7 @@ if gb_mode == "dll":
             st = os.path.join(ovl_target, "steam_settings"); os.makedirs(ovl_target, exist_ok=True)
             if os.path.isfile(src_so): shutil.copy2(src_so, os.path.join(ovl_target, h_dll))
             else: print(f"[split-add] WARN: {src_so} not found.")
-            write_steam_settings(st, appid, h_dir, native=True)
+            write_steam_settings(st, appid, h_dir, native=True, api_dll=h_dll)
     else:
         dll_targets = api_hits if api_hits else [(None, "steam_api64.dll" if is64 else "steam_api.dll")]
         ovr_names = set()
@@ -655,12 +781,12 @@ if gb_mode == "dll":
             st = os.path.join(ovl_target, "steam_settings"); os.makedirs(ovl_target, exist_ok=True)
             if os.path.isfile(src_dll): shutil.copy2(src_dll, os.path.join(ovl_target, h_dll))
             else: print(f"[split-add] WARN: {src_dll} not found.")
-            write_steam_settings(st, appid, h_dir, native=False)
+            write_steam_settings(st, appid, h_dir, native=False, api_dll=h_dll)
             ovr_names.add(h_dll[:-4])
         for onm in sorted(ovr_names):
             env_d["WINEDLLOVERRIDES"] = add_dll_override(env_d.get("WINEDLLOVERRIDES", ""), onm)
 elif gb_mode == "steamclient":
-    write_steam_settings(os.path.join(gdir, "goldberg_data", "steam_settings"), appid, api_dir, native=native)
+    write_steam_settings(os.path.join(gdir, "goldberg_data", "steam_settings"), appid, api_dir, native=native, api_dll=api_dll)
     for onm in ("steam_api64", "steam_api"):
         if "WINEDLLOVERRIDES" in env_d:
             nv = remove_dll_override(env_d["WINEDLLOVERRIDES"], onm)
@@ -803,6 +929,11 @@ cfg.update({
     "steam_appid": appid, "goldberg_mode": gb_mode, "eos_mode": eos_mode, "no_register": (not do_reg),
     "goldberg_win_dir": os.path.join(gb_root, "steamclient_experimental"),
     "goldberg_linux_dir": gb_linux_dir, "goldberg_variant": gb_variant,
+    "steam_runtime": (
+        (srt_opt if srt_opt in ("auto", "none", "scout", "soldier", "sniper", "4") else "auto")
+        if srt_opt is not None
+        else (str(prev_cfg.get("steam_runtime") or gcfg.get("default_steam_runtime") or "auto").lower() if native else "none")
+    ),
     "args": extra_args or prev_cfg.get("args", ""), "env": env_d,
 })
 eff_scaler = str(prev_cfg.get("scaler") or gcfg.get("default_scaler") or "").strip()
@@ -814,6 +945,6 @@ elif str(gcfg.get("default_hidraw", "auto")).lower() in ("true", "false"):
     cfg["hidraw"] = (str(gcfg.get("default_hidraw")).lower() == "true")
 os.makedirs(os.path.join(base, "games"), exist_ok=True)
 open(cfg_out, "w").write(json.dumps(cfg, indent=2) + chr(10))
-print(f"[split-add] {gname} -> {cfg_out} (native={native}, arch={arch}, AppID={appid}, Goldberg={gb_mode}, EOS={eos_mode})")
+print(f"[split-add] {gname} -> {cfg_out} (native={native}, arch={arch}, AppID={appid}, Goldberg={gb_mode}, EOS={eos_mode}, SteamRT={cfg.get('steam_runtime', 'none')})")
 if eos_info: print(f"  EOS: {eos_info}")
 if do_reg: subprocess.run([os.path.expanduser("~/.local/bin/split-register"), slug])

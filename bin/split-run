@@ -21,6 +21,62 @@ def load_default_proton():
             pass
     return "Proton-GE Latest"
 
+def find_steam_roots():
+    cands = [
+        os.path.expanduser("~/.local/share/Steam"),
+        os.path.expanduser("~/.steam/steam"),
+        os.path.expanduser("~/.steam/root"),
+    ]
+    roots = []; seen = set()
+    def _add(p):
+        if not p or not os.path.isdir(p): return
+        rp = os.path.realpath(p)
+        if rp not in seen: seen.add(rp); roots.append(p)
+    for c in cands: _add(c)
+    for r in list(roots):
+        vdf = os.path.join(r, "steamapps", "libraryfolders.vdf")
+        if not os.path.isfile(vdf): continue
+        try:
+            txt = open(vdf, encoding="utf-8", errors="ignore").read()
+            for mp in re.findall(r'"path"\s+"([^"]+)"', txt):
+                _add(mp.replace(chr(92) * 2, chr(92)))
+        except OSError: pass
+    return roots
+
+def resolve_steam_runtime(mode, gameroot, arch="x64", steam_roots=None):
+    m = str(mode or "auto").strip().lower()
+    if m == "none": return [], [], "none"
+    gr_low = str(gameroot or "").replace(chr(92), "/").lower()
+    if m == "auto":
+        if "/steamapps/common/" not in gr_low: return [], [], "none"
+        order = ("scout", "soldier", "sniper", "4") if arch == "x86" else ("sniper", "soldier", "scout", "4")
+    elif m in ("scout", "soldier", "sniper", "4"):
+        order = (m,)
+    else:
+        return [], [], "none"
+    roots = find_steam_roots() if steam_roots is None else steam_roots
+    def _find_entry(folder, script_nm):
+        for r in roots:
+            d = os.path.join(r, "steamapps", "common", folder)
+            ep = os.path.join(d, script_nm)
+            if os.path.isfile(ep): return d, ep
+        return "", ""
+    for kind in order:
+        if kind == "scout":
+            sol_d, sol_e = _find_entry("SteamLinuxRuntime_soldier", "_v2-entry-point")
+            sct_d, sct_e = _find_entry("SteamLinuxRuntime", "scout-on-soldier-entry-point-v2")
+            if sol_d and sct_d: return [sol_d, sct_d], [sol_e, "--verb=run", "--", sct_e, "--"], "scout"
+        elif kind == "soldier":
+            d, ep = _find_entry("SteamLinuxRuntime_soldier", "_v2-entry-point")
+            if d: return [d], [ep, "--verb=run", "--"], "soldier"
+        elif kind == "sniper":
+            d, ep = _find_entry("SteamLinuxRuntime_sniper", "_v2-entry-point")
+            if d: return [d], [ep, "--verb=run", "--"], "sniper"
+        elif kind == "4":
+            d, ep = _find_entry("SteamLinuxRuntime_4", "_v2-entry-point")
+            if d: return [d], [ep, "--verb=run", "--"], "4"
+    return [], [], "none"
+
 def is_reaper_pid(pid, target_slug):
     try:
         raw = open(f"/proc/{pid}/cmdline", "rb").read()
@@ -526,7 +582,8 @@ if not native:
 use_netns = bool(cfg.get("netns", False)) if netns_ovr is None else netns_ovr
 g_disp = cfg.get("name", slug)
 arch_lbl = cfg.get("arch", "x64")
-mode_lbl = f"Native ({arch_lbl})" if native else f"Proton: {os.path.basename(proton_path)}"
+srt_dirs, srt_prefix, srt_lbl = resolve_steam_runtime(cfg.get("steam_runtime", "auto"), gameroot, arch_lbl) if native else ([], [], "none")
+mode_lbl = (f"Native ({arch_lbl}, SteamRT: {srt_lbl})" if srt_lbl != "none" else f"Native ({arch_lbl})") if native else f"Proton: {os.path.basename(proton_path)}"
 print(f"[split-run] {g_disp} | {players} player(s) | {mode_lbl} | Controllers: {len(pads)}")
 warn_low_ram(players, native)
 
@@ -724,6 +781,22 @@ try:
                     h_ro.append(gameroot)
             if sc_ld_dir and os.path.isdir(sc_ld_dir) and sc_ld_dir not in h_ro:
                 h_ro.append(sc_ld_dir)
+            use_srt_here = bool(srt_prefix) and not launch_exe.lower().endswith(".appimage")
+            if use_srt_here:
+                for sd in srt_dirs:
+                    if sd not in h_ro: h_ro.append(sd)
+                pv_rw = [p for p in [mnt, gse_dir if gb_mode != "none" else ""] + h_rw if p and os.path.isdir(p) and ":" not in p]
+                if pv_rw:
+                    prev_pvrw = [x for x in env_d.get("PRESSURE_VESSEL_FILESYSTEMS_RW", "").split(":") if x]
+                    for p in pv_rw:
+                        if p not in prev_pvrw: prev_pvrw.append(p)
+                    env_d["PRESSURE_VESSEL_FILESYSTEMS_RW"] = ":".join(prev_pvrw)
+                pv_ro = [p for p in h_ro if p and p not in srt_dirs and os.path.exists(p) and ":" not in p]
+                if pv_ro:
+                    prev_pvro = [x for x in env_d.get("PRESSURE_VESSEL_FILESYSTEMS_RO", "").split(":") if x]
+                    for p in pv_ro:
+                        if p not in prev_pvro: prev_pvro.append(p)
+                    env_d["PRESSURE_VESSEL_FILESYSTEMS_RO"] = ":".join(prev_pvro)
 
         inst_cfg = {
             "slot": slot, "pad_idx": pad_i, "pad_sig": pad_sig, "pad_event": pad_ev,
@@ -746,7 +819,10 @@ try:
         open(os.path.join(sdir, f"inst-{slug}-{slot}.json"), "w").write(json.dumps(inst_cfg))
         child_env = os.environ.copy()
         child_env["SPLIT_GAME"] = slug
-        base_cmd = [wrap_bin, str(slot), launch_exe] + launch_args if native else [wrap_bin, str(slot), umu_bin, launch_exe] + launch_args
+        if native:
+            base_cmd = [wrap_bin, str(slot)] + (srt_prefix if (srt_prefix and not launch_exe.lower().endswith(".appimage")) else []) + [launch_exe] + launch_args
+        else:
+            base_cmd = [wrap_bin, str(slot), umu_bin, launch_exe] + launch_args
         cmds_to_launch.append((slot, cwd_mnt, child_env, base_cmd))
 except Exception:
     subprocess.run([stop_bin, slug], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

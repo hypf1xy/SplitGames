@@ -80,6 +80,7 @@ class GlobalSettingsPage(QWidget):
         self.cb_eos = QComboBox(); self.cb_eos.addItems(["auto", "dll", "none"])
         self.cb_netns = QComboBox(); self.cb_netns.addItems(["auto", "true", "false"])
         self.cb_ovl_mode = QComboBox(); self.cb_ovl_mode.addItems(["auto", "true", "false"])
+        self.cb_srt = QComboBox(); self.cb_srt.addItems(["auto", "none", "scout", "soldier", "sniper", "4"])
         self.cb_iso_tmp = QCheckBox("Isolate /tmp (isolate_tmp)")
         self.cb_iso_dbus = QCheckBox("Isolate D-Bus session (isolate_dbus)")
         self.cb_exp_wl = QCheckBox("Expose Wayland socket (expose_wayland)")
@@ -110,6 +111,7 @@ class GlobalSettingsPage(QWidget):
         fm.addRow("EOS Mode:", self.cb_eos)
         fm.addRow("Virtual LAN / netns:", self.cb_netns)
         fm.addRow("Disable Overlay (no_overlay):", self.cb_ovl_mode)
+        fm.addRow("Steam Linux Runtime (native Steam):", self.cb_srt)
         fm.addRow("", self.cb_iso_tmp)
         fm.addRow("", self.cb_iso_dbus)
         fm.addRow("", self.cb_exp_wl)
@@ -207,6 +209,7 @@ class GlobalSettingsPage(QWidget):
         self._set_combo(self.cb_eos, str(d.get("default_eos_mode", "auto")).lower(), "auto")
         self._set_combo(self.cb_netns, str(d.get("default_netns_mode", "auto")).lower(), "auto")
         self._set_combo(self.cb_ovl_mode, str(d.get("default_no_overlay_mode", "auto")).lower(), "auto")
+        self._set_combo(self.cb_srt, str(d.get("default_steam_runtime", "auto")).lower(), "auto")
         self.cb_iso_tmp.setChecked(bool(d.get("default_isolate_tmp", False)))
         self.cb_iso_dbus.setChecked(bool(d.get("default_isolate_dbus", False)))
         self.cb_exp_wl.setChecked(bool(d.get("default_expose_wayland", False)))
@@ -320,6 +323,7 @@ class GlobalSettingsPage(QWidget):
             "default_expose_wayland": self.cb_exp_wl.isChecked(),
             "default_isolate_dev": self.cb_iso_dev.isChecked(),
             "default_no_overlay_mode": self.cb_ovl_mode.currentText(),
+            "default_steam_runtime": self.cb_srt.currentText(),
             "default_env": env_out,
         })
         try:

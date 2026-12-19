@@ -105,6 +105,7 @@ DEFAULT_UI_CFG: dict[str, Any] = {
     "default_expose_wayland": False,
     "default_isolate_dev": False,
     "default_no_overlay_mode": "auto",
+    "default_steam_runtime": "auto",
     "default_env": {},
 }
 
