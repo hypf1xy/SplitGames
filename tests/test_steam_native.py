@@ -24,10 +24,14 @@ RUN = _load(os.path.join(BIN, "split-run"), ("resolve_steam_runtime",))
 
 def test_extract_steam_interfaces(tmp_path):
     blob = tmp_path / "libsteam_api.so"
-    blob.write_bytes(b"\x00SteamClient017\x00noise_SteamFake999\x00SteamUser020\x00STEAMAPPS_INTERFACE_VERSION008\x00SteamUtils009\x00")
+    blob.write_bytes(b"\x00SteamClient017\x00noise_SteamFake999\x00SteamUser020\x00STEAMAPPS_INTERFACE_VERSION008\x00STEAMHTMLSURFACE_INTERFACE_VERSION_005\x00STEAMINVENTORY_INTERFACE_V003\x00STEAMTIMELINE_INTERFACE_V004\x00SteamMatchGameSearch001\x00SteamUtils009\x00")
     assert ADD["extract_steam_interfaces"](str(blob)) == [
         "STEAMAPPS_INTERFACE_VERSION008",
+        "STEAMHTMLSURFACE_INTERFACE_VERSION_005",
+        "STEAMINVENTORY_INTERFACE_V003",
+        "STEAMTIMELINE_INTERFACE_V004",
         "SteamClient017",
+        "SteamMatchGameSearch001",
         "SteamUser020",
         "SteamUtils009",
     ]

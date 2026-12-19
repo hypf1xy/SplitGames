@@ -362,7 +362,7 @@ def write_configs_main(dst, orig_main):
     open(dst, "w", encoding="utf-8").write(chr(10).join(out) + chr(10))
 
 STEAM_IFACE_RE = re.compile(
-    r"^(?:Steam(?:Client|GameServer|GameServerStats|User|Friends|Utils|MatchMaking|MatchMakingServers|UserStats|GameStats|Apps|Networking|NetworkingSockets|NetworkingUtils|NetworkingMessages|RemoteStorage|Screenshots|HTTP|UnifiedMessages|Controller|UGC|AppList|Music|MusicRemote|HTMLSurface|Inventory|Video|MasterServerUpdater|Input|Parties|ParentalSettings|RemotePlay|Timeline)[A-Za-z0-9_]*[0-9]{3}|STEAM[A-Z_]+_INTERFACE_VERSION[0-9]{3})$"
+    r"^(?:Steam(?:Client|GameServer|GameServerStats|User|Friends|Utils|MatchMaking|MatchMakingServers|MatchGameSearch|GameSearch|UserStats|GameStats|Apps|Networking|RemoteStorage|Screenshots|HTTP|UnifiedMessages|Controller|UGC|AppList|Music|MusicRemote|HTMLSurface|Inventory|Video|TV|MasterServerUpdater|Input|Parties|ParentalSettings|RemotePlay|Timeline)[A-Za-z0-9_]*[0-9]{3}|STEAM[A-Z0-9_]+_INTERFACE_V(?:ERSION)?_?[0-9]{3})$"
 )
 
 def extract_steam_interfaces(bin_path):
