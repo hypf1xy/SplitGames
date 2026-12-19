@@ -89,6 +89,25 @@ def _write_ini_atomic(path, txt):
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
+def read_existing_steamid(paths):
+    for p in paths:
+        if not os.path.isfile(p): continue
+        try:
+            sec = ""
+            with open(p, encoding="utf-8-sig", errors="ignore") as f:
+                for ln in f:
+                    st = ln.strip()
+                    if st.startswith("[") and st.endswith("]"):
+                        sec = st.lower(); continue
+                    if sec == "[user::general]" and not st.startswith(("#", ";")) and "=" in st:
+                        k, v = st.split("=", 1)
+                        if k.strip().lower() == "account_steamid":
+                            cv = v.strip()
+                            if len(cv) == 17 and cv.isdigit() and cv.startswith("7656119"):
+                                return int(cv)
+        except Exception: pass
+    return None
+
 def sync_user_ini(path, pname, steamid):
     if not os.path.isfile(path):
         _write_ini_atomic(path, chr(10).join(["[user::general]", f"account_name={pname}", f"account_steamid={steamid}", "language=english", "ip_country=US"]) + chr(10))
@@ -110,7 +129,13 @@ def sync_user_ini(path, pname, steamid):
                 if not set_nm: out.append(f"account_name={pname}"); set_nm = True
                 continue
             if low_c.startswith("account_steamid="):
-                if not set_id: out.append(f"account_steamid={steamid}"); set_id = True
+                if not set_id:
+                    keep_id = ""
+                    if not st.startswith(("#", ";")) and "=" in st:
+                        cur_v = st.split("=", 1)[1].strip()
+                        if len(cur_v) == 17 and cur_v.isdigit() and cur_v.startswith("7656119"):
+                            keep_id = cur_v
+                    out.append(f"account_steamid={keep_id or steamid}"); set_id = True
                 continue
         out.append(ln)
     if sec == "[user::general]":
@@ -517,7 +542,11 @@ try:
         upperdir = os.path.join(prof_dir, "gamesaves", slug)
         os.makedirs(os.path.join(gse_dir, "settings"), exist_ok=True)
         os.makedirs(upperdir, exist_ok=True)
-        sync_user_ini(os.path.join(gse_dir, "settings", "configs.user.ini"), pname, steamid)
+        _gse_ini = os.path.join(gse_dir, "settings", "configs.user.ini")
+        _lin_ini = os.path.join(linux_home, ".local/share/GSE Saves/settings/configs.user.ini")
+        _win_ini = os.path.join(windata, "AppData/Roaming/GSE Saves/settings/configs.user.ini")
+        steamid = read_existing_steamid((_gse_ini, _win_ini, _lin_ini)) or steamid
+        sync_user_ini(_gse_ini, pname, steamid)
 
         p_ovl = os.path.join(game_dir_cfg, f"overlay_p{slot}")
         if os.path.isdir(p_ovl):
