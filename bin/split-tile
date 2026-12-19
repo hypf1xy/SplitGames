@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+import json, os, re, shutil, subprocess, sys, time
+
+SQ = chr(39)
+rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+sdir = os.path.join(rt, "split-run")
+os.makedirs(sdir, exist_ok=True)
+js_path = os.path.join(sdir, "tile.js")
+state_path = os.path.join(sdir, "tile_state.json")
+
+def kwin_cmd(path, iface_method, *args):
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus-qt6")
+    if qdbus:
+        return subprocess.run([qdbus, "org.kde.KWin", path, iface_method, *args], capture_output=True, text=True)
+    if shutil.which("gdbus"):
+        iface, method = iface_method.rsplit(".", 1)
+        return subprocess.run(["gdbus", "call", "--session", "--dest", "org.kde.KWin", "--object-path", path, "--method", f"{iface}.{method}", *args], capture_output=True, text=True)
+    return None
+
+def kwin_is_loaded(name):
+    r = kwin_cmd("/Scripting", "org.kde.kwin.Scripting.isScriptLoaded", name)
+    return bool(r and "true" in r.stdout.lower())
+
+def kwin_unload():
+    kwin_cmd("/Scripting", "org.kde.kwin.Scripting.unloadScript", "splittile")
+    for _ in range(10):
+        if not kwin_is_loaded("splittile"):
+            break
+        time.sleep(0.03)
+
+if "--unload" in sys.argv:
+    kwin_unload()
+    for fp in (js_path, state_path):
+        if os.path.exists(fp):
+            try:
+                os.remove(fp)
+            except Exception:
+                pass
+    sys.exit(0)
+
+players = 2
+vertical = False
+force_split = False
+do_swap = False
+extra_matches = []
+target_pids = []
+saw_players = False
+saw_layout = False
+saw_split = False
+saw_match = False
+saw_pids = False
+args = sys.argv[1:]
+if "-h" in args or "--help" in args:
+    print("Kullanim: split-tile [--players N] [--vertical|--horizontal] [--split] [--pids P1,P2] [--match NAME] | swap | --unload")
+    sys.exit(0)
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--players" and i + 1 < len(args):
+        players = max(1, min(4, int(args[i + 1])))
+        saw_players = True; i += 2
+    elif a.startswith("--players="):
+        players = max(1, min(4, int(a.split("=", 1)[1])))
+        saw_players = True; i += 1
+    elif a == "--vertical":
+        vertical = True; saw_layout = True; i += 1
+    elif a == "--horizontal":
+        vertical = False; saw_layout = True; i += 1
+    elif a == "--split":
+        force_split = True; saw_split = True; i += 1
+    elif a in ("swap", "--swap"):
+        do_swap = True; i += 1
+    elif a == "--match" and i + 1 < len(args):
+        extra_matches.append(args[i + 1].lower()); saw_match = True; i += 2
+    elif a == "--pids" and i + 1 < len(args):
+        target_pids = [int(x) for x in args[i + 1].split(",") if x.strip().isdigit()]
+        saw_pids = True; i += 2
+    elif a.startswith("--pids="):
+        target_pids = [int(x) for x in a.split("=", 1)[1].split(",") if x.strip().isdigit()]
+        saw_pids = True; i += 1
+    else:
+        i += 1
+
+swap_offset = 0
+if do_swap and not (saw_players or saw_layout or saw_split or saw_match or saw_pids) and os.path.isfile(state_path):
+    try:
+        st = json.load(open(state_path))
+        players = max(1, min(4, int(st.get("players", 2))))
+        vertical = bool(st.get("vertical", False))
+        force_split = bool(st.get("force_split", False))
+        extra_matches = [str(x).lower() for x in st.get("extra_matches", [])]
+        target_pids = [int(x) for x in st.get("target_pids", [])]
+        swap_offset = int(st.get("swap_offset", 0)) + 1
+    except Exception:
+        swap_offset = 1
+elif do_swap:
+    swap_offset = 1
+if do_swap and not (saw_players or saw_layout or saw_split or saw_match or saw_pids) and not os.path.isfile(state_path):
+    sys.stderr.write("[split-tile] HATA: tile_state.json yok; diger pencereleri (ornek: harici pencere) etkilememek icin swap iptal edildi." + chr(10))
+    sys.exit(1)
+
+mons = []
+try:
+    out = subprocess.check_output(["kscreen-doctor", "-o"], text=True, stderr=subprocess.DEVNULL)
+    out = re.sub(re.escape(chr(27) + chr(91)) + "[0-9;]*m", "", out)
+    enabled = False
+    for line in out.splitlines():
+        if line.startswith("Output:"):
+            enabled = False
+        elif line.strip() == "enabled":
+            enabled = True
+        elif enabled and "Geometry:" in line:
+            m = re.search("Geometry:[ ]*(-?[0-9]+),(-?[0-9]+)[ ]+([0-9]+)x([0-9]+)", line)
+            if m:
+                mons.append(tuple(int(x) for x in m.groups()))
+except Exception:
+    pass
+
+if not mons:
+    mons = [(0, 0, 1920, 1080)]
+mons.sort(key=lambda g: g[0])
+
+if players == 2 and len(mons) >= 2 and not force_split:
+    geo = [
+        {"x": mons[0][0], "y": mons[0][1], "w": mons[0][2], "h": mons[0][3]},
+        {"x": mons[1][0], "y": mons[1][1], "w": mons[1][2], "h": mons[1][3]},
+    ]
+else:
+    mx, my, mw, mh = mons[0]
+    hw, hh = mw // 2, mh // 2
+    if players == 1:
+        geo = [{"x": mx, "y": my, "w": mw, "h": mh}]
+    elif players == 2 and vertical:
+        geo = [{"x": mx, "y": my, "w": hw, "h": mh}, {"x": mx + hw, "y": my, "w": mw - hw, "h": mh}]
+    elif players == 2:
+        geo = [{"x": mx, "y": my, "w": mw, "h": hh}, {"x": mx, "y": my + hh, "w": mw, "h": mh - hh}]
+    elif players == 3:
+        geo = [{"x": mx, "y": my + hh, "w": hw, "h": mh - hh}, {"x": mx + hw, "y": my + hh, "w": mw - hw, "h": mh - hh}, {"x": mx, "y": my, "w": mw, "h": hh}]
+    else:
+        geo = [{"x": mx, "y": my, "w": hw, "h": hh}, {"x": mx + hw, "y": my, "w": mw - hw, "h": hh}, {"x": mx, "y": my + hh, "w": hw, "h": mh - hh}, {"x": mx + hw, "y": my + hh, "w": mw - hw, "h": mh - hh}]
+
+off = (swap_offset % len(geo)) if len(geo) >= 2 else 0
+if off:
+    geo = geo[off:] + geo[:off]
+open(state_path, "w").write(json.dumps({"players": players, "vertical": vertical, "force_split": force_split, "extra_matches": extra_matches, "target_pids": target_pids, "swap_offset": off}) + chr(10))
+
+js_lines = [
+    "(function() {",
+    "  var geo = " + json.dumps(geo) + ";",
+    "  var extra = " + json.dumps(extra_matches) + ";",
+    "  var targetPids = " + json.dumps(target_pids) + ";",
+    "  function isTarget(w) {",
+    "    if (!w || w.deleted || w.desktopWindow || w.popupWindow) return false;",
+    "    var rc = (w.resourceClass || " + SQ + SQ + ").toLowerCase();",
+    "    var rn = (w.resourceName || " + SQ + SQ + ").toLowerCase();",
+    "    var s = (rc + " + SQ + " " + SQ + " + rn + " + SQ + " " + SQ + " + (w.caption || " + SQ + SQ + ")).toLowerCase();",
+    "    if (s.indexOf(" + SQ + "crashreport" + SQ + ") >= 0 || s.indexOf(" + SQ + "crashhandler" + SQ + ") >= 0) return false;",
+    "    if (targetPids.length > 0) {",
+    "      if (targetPids.indexOf(w.pid) < 0) return false;",
+    "      return (rc === " + SQ + "gamescope" + SQ + " || rc === " + SQ + "gamescope-kbm" + SQ + " || rn === " + SQ + "gamescope" + SQ + " || w.normalWindow !== false);",
+    "    }",
+    "    if (extra.length === 0 && (rc === " + SQ + "gamescope" + SQ + " || rc === " + SQ + "gamescope-kbm" + SQ + " || rn === " + SQ + "gamescope" + SQ + ")) return true;",
+    "    if (w.normalWindow === false) return false;",
+    "    if (rc === " + SQ + "lutris" + SQ + " || rc === " + SQ + "konsole" + SQ + " || rc === " + SQ + "yakuake" + SQ + " || rc === " + SQ + "alacritty" + SQ + " || rc === " + SQ + "kitty" + SQ + " || rc === " + SQ + "wezterm" + SQ + " || rc === " + SQ + "ghostty" + SQ + " || rc === " + SQ + "dolphin" + SQ + " || rc === " + SQ + "firefox" + SQ + " || rc === " + SQ + "brave-browser" + SQ + " || rc === " + SQ + "chromium" + SQ + " || rc === " + SQ + "kate" + SQ + " || rc === " + SQ + "code" + SQ + " || rc === " + SQ + "plasmashell" + SQ + " || rc === " + SQ + "krunner" + SQ + " || rc === " + SQ + "systemsettings" + SQ + " || rc === " + SQ + "kdialog" + SQ + " || rc === " + SQ + "zenity" + SQ + " || rc === " + SQ + "steam" + SQ + ") return false;",
+    "    for (var k = 0; k < extra.length; k++) { if (s.indexOf(extra[k]) >= 0) return true; }",
+    "    return false;",
+    "  }",
+    "  var initFocusDone = false;",
+    "  var tiling = false;",
+    "  var watched = {};",
+    "  var retries = {};",
+    "  function tileAll() {",
+    "    if (tiling) return;",
+    "    tiling = true;",
+    "    try {",
+    "    var list = (workspace.windowList ? workspace.windowList() : workspace.clientList());",
+    "    var wins = list.filter(isTarget);",
+    "    wins.sort(function(a, b) {",
+    "      var ia = targetPids.indexOf(a.pid), ib = targetPids.indexOf(b.pid);",
+    "      if (ia >= 0 && ib >= 0 && ia !== ib) return ia - ib;",
+    "      return ((a.pid || 0) - (b.pid || 0)) || ((" + SQ + SQ + " + a.internalId) < (" + SQ + SQ + " + b.internalId) ? -1 : 1);",
+    "    });",
+    "    if (!initFocusDone && wins.length > 0) {",
+    "      initFocusDone = true;",
+    "      if (!isTarget(workspace.activeWindow)) { try { workspace.activeWindow = wins[0]; } catch (e) {} }",
+    "    }",
+    "    var keepTop = isTarget(workspace.activeWindow);",
+    "    for (var i = 0; i < wins.length && i < geo.length; i++) {",
+    "      var w = wins[i], g = geo[i];",
+    "      try { w.fullScreen = false; } catch (e) {}",
+    "      try { w.setMaximize(false, false); } catch (e) {}",
+    "      try { w.noBorder = true; } catch (e) {}",
+    "      try { w.keepAbove = keepTop; } catch (e) {}",
+    "      var wid = " + SQ + SQ + " + (w.internalId || i);",
+    "      if (!watched[wid] && w.frameGeometryChanged) {",
+    "        watched[wid] = true;",
+    "        try { w.frameGeometryChanged.connect(function() { if (!tiling) scheduleTile(); }); } catch (e) {}",
+    "      }",
+    "      try {",
+    "        var fg = w.frameGeometry;",
+    "        if (!fg || Math.abs(fg.x - g.x) > 1 || Math.abs(fg.y - g.y) > 1 || Math.abs(fg.width - g.w) > 1 || Math.abs(fg.height - g.h) > 1) {",
+    "          if ((retries[wid] || 0) < 5) { retries[wid] = (retries[wid] || 0) + 1; w.frameGeometry = {x: g.x, y: g.y, width: g.w, height: g.h}; }",
+    "        } else { retries[wid] = 0; }",
+    "      } catch (e) {}",
+    "    }",
+    "    } finally { tiling = false; }",
+    "  }",
+    "  var timer = new QTimer();",
+    "  timer.interval = 100;",
+    "  timer.singleShot = true;",
+    "  timer.timeout.connect(tileAll);",
+    "  var retryTimer = new QTimer();",
+    "  retryTimer.interval = 600;",
+    "  retryTimer.singleShot = true;",
+    "  retryTimer.timeout.connect(tileAll);",
+    "  function scheduleTile() { timer.start(); retryTimer.start(); }",
+    "  function resetAndTile() { retries = {}; scheduleTile(); }",
+    "  if (workspace.windowAdded) workspace.windowAdded.connect(resetAndTile);",
+    "  if (workspace.windowRemoved) workspace.windowRemoved.connect(scheduleTile);",
+    "  if (workspace.windowActivated) workspace.windowActivated.connect(resetAndTile);",
+    "  tileAll();",
+    "})();",
+]
+open(js_path, "w").write(chr(10).join(js_lines) + chr(10))
+
+kwin_unload()
+r = kwin_cmd("/Scripting", "org.kde.kwin.Scripting.loadScript", js_path, "splittile")
+if r:
+    raw_out = re.sub("int32|uint32", "", r.stdout.strip())
+    m = re.search("-?[0-9]+", raw_out)
+    sid = int(m.group(0)) if m else -1
+    if sid >= 0:
+        kwin_cmd(f"/Scripting/Script{sid}", "org.kde.kwin.Script.run")
+    else:
+        sys.stderr.write(f"[split-tile] KWin loadScript hatasi: {r.stdout.strip()} {r.stderr.strip()}" + chr(10))

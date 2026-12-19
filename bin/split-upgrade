@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+import copy, glob, hashlib, json, os, shutil, struct, subprocess, sys, time
+
+home = os.path.expanduser("~")
+bdir = os.path.join(home, ".local/bin")
+base = os.path.join(home, ".local/share/split-screen")
+def resolve_goldberg_root():
+    eg = os.environ.get("SPLIT_GOLDBERG_DIR", "").strip()
+    if eg and os.path.isdir(eg): return eg
+    lg = os.path.expanduser("~/.local/share/split-screen/goldberg")
+    if os.path.isdir(lg): return lg
+    return os.path.expanduser("~/.local/share/split-screen/goldberg")
+gb_root = resolve_goldberg_root()
+NL = chr(10)
+
+args = sys.argv[1:]
+if "-h" in args or "--help" in args:
+    print("Kullanim: split-upgrade [oyun-slug | --all] [--force] [--net] [--goldberg <klasor_veya_arsiv>] [--appimage <dosya>] [--prune-backups [N]] [--no-context]")
+    sys.exit(0)
+
+force = "--force" in args; prune_keep = None
+restart_net = "--net" in args
+no_ctx = "--no-context" in args
+gb_src = None
+appimage_src = None
+targets = []
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--goldberg" and i + 1 < len(args): gb_src = os.path.expanduser(args[i + 1]); i += 2
+    elif a.startswith("--goldberg="): gb_src = os.path.expanduser(a.split("=", 1)[1]); i += 1
+    elif a == "--appimage" and i + 1 < len(args): appimage_src = os.path.expanduser(args[i + 1]); i += 2
+    elif a.startswith("--appimage="): appimage_src = os.path.expanduser(a.split("=", 1)[1]); i += 1
+    elif a == "--prune-backups":
+        if i + 1 < len(args) and args[i + 1].isdigit(): prune_keep = int(args[i + 1]); i += 2
+        else: prune_keep = 2; i += 1
+    elif a.startswith("--prune-backups="):
+        val = a.split("=", 1)[1]; prune_keep = int(val) if val.isdigit() else 2; i += 1
+    elif a in ("--all", "--force", "--net", "--no-context"): i += 1
+    elif not a.startswith("-"):
+        if a.endswith("-split-screen") and not os.path.exists(os.path.join(base, "games", f"{a}.json")): a = a[:-13]
+        targets.append(a); i += 1
+    else: i += 1
+
+def file_sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while True:
+            b = f.read(1048576)
+            if not b: break
+            h.update(b)
+    return h.hexdigest()
+
+def is_running_or_mounted(slug):
+    pref = os.path.join(base, "tmp", slug) + os.sep
+    try:
+        for ln in open("/proc/mounts"):
+            ps = ln.split()
+            if len(ps) >= 2 and ps[1].replace(chr(92) + "040", " ").startswith(pref): return True
+    except Exception: pass
+    for ep in glob.glob("/proc/[0-9]*/environ"):
+        try:
+            kv = open(ep, "rb").read().decode("utf-8", "ignore").split(chr(0))
+            if "SPLIT_SESSION=1" in kv and f"SPLIT_GAME={slug}" in kv: return True
+        except Exception: pass
+    return False
+
+def detect_elf_arch(p):
+    try:
+        hdr = open(p, "rb").read(20)
+        if hdr[:4] == bytes([0x7F]) + b"ELF" and len(hdr) >= 20:
+            mach = struct.unpack(("<" if hdr[5] == 1 else ">") + "H", hdr[18:20])[0]
+            if mach == 0xB7: return "ARM64"
+            if mach == 0x03 or hdr[4] == 1: return "x86"
+    except Exception: pass
+    return "x64"
+
+def is_valid_eos_bin(path, is_linux):
+    try:
+        with open(path, "rb") as f: hdr = f.read(4)
+        return hdr[:4] == (bytes([0x7F]) + b"ELF") if is_linux else hdr[:2] == b"MZ"
+    except Exception: return False
+
+def find_nucleus_dll(dll_name, arch="x64"):
+    nuc = os.path.join(gb_root, "nucleus")
+    roots = [nuc, gb_root] if os.path.isdir(nuc) else [gb_root]
+    low_t = dll_name.lower(); is_lin = low_t.endswith(".so"); is64 = ("win64" in low_t) or ("linux" in low_t and arch == "x64"); is_arm = ("arm64" in low_t) or (arch == "ARM64")
+    cands = []; skipped = []
+    for sr in roots:
+        if not os.path.isdir(sr): continue
+        for r, ds, fs in os.walk(sr):
+            if sr == gb_root:
+                ds[:] = [d for d in ds if d != "nucleus" and ".bak." not in d]
+            for fn in fs:
+                if fn.lower() == low_t:
+                    fp = os.path.join(r, fn)
+                    if is_valid_eos_bin(fp, is_lin): cands.append(fp)
+                    else: skipped.append(fp)
+        if cands: break
+    if not cands:
+        for sp in skipped:
+            print(f"[split-upgrade] UYARI: Gecersiz/sifreli EOS dosyasi atlandi: {sp}")
+        return None
+    def sc(p):
+        l = p.lower(); d = os.path.dirname(l)
+        arch_ok = (0 if ("arm64" in d or "aarch64" in d) else 1) if is_arm else (0 if ((is64 and "64" in d) or ((not is64) and ("32" in d or "86" in d))) else 1)
+        return (1 if "debug" in l else 0, 0 if "release" in l else 1, arch_ok, len(p))
+    return min(cands, key=sc)
+
+def find_gameroot_eos(root, eos_pat):
+    bad_segs = {"server", "redist", "tools", "sdk", "_commonredist", "__installer"}
+    hits = []
+    for r, dirs, files in os.walk(root):
+        rel = os.path.relpath(r, root)
+        if rel != "." and rel.count(os.sep) >= 9: dirs[:] = []; continue
+        if set(rel.lower().split(os.sep)) & bad_segs: continue
+        for fn in files:
+            low = fn.lower()
+            if eos_pat == "libEOSSDK-Linux*-Shipping.so":
+                if low.startswith("libeossdk-linux") and low.endswith("-shipping.so"): hits.append(os.path.relpath(os.path.join(r, fn), root))
+            elif low.startswith("eossdk-win") and low.endswith("-shipping.dll"): hits.append(os.path.relpath(os.path.join(r, fn), root))
+    return hits
+
+def upgrade_appimage_game(slug, src_ai):
+    if not os.path.isfile(src_ai):
+        print(f"HATA: AppImage bulunamadi: {src_ai}"); sys.exit(1)
+    cfg_p = os.path.join(base, "games", f"{slug}.json")
+    if not os.path.isfile(cfg_p):
+        print(f"HATA: {cfg_p} bulunamadi."); sys.exit(1)
+    if is_running_or_mounted(slug):
+        print(f"HATA: {slug} su an calisiyor/mountlu. Once split-stop {slug} calistirin."); sys.exit(1)
+    cfg = json.load(open(cfg_p, encoding="utf-8"))
+    if not cfg.get("native", False):
+        print("HATA: --appimage yalnizca native Linux oyunlari icindir."); sys.exit(1)
+    cur_gr = os.path.abspath(cfg.get("gameroot", ""))
+    unsafe_gr = {os.path.abspath(os.path.expanduser("~/Applications")), os.path.abspath(os.path.expanduser("~")), os.path.abspath(base), "/", "/usr", "/opt", "/bin"}
+    target_dir = os.path.join(base, "apps", slug) if (not cur_gr or cur_gr in unsafe_gr or not os.path.isdir(os.path.dirname(cur_gr))) else cur_gr
+    parent_dir = os.path.dirname(target_dir); os.makedirs(parent_dir, exist_ok=True)
+    ts = int(time.time()); stage = os.path.join(parent_dir, f".ai_stage_{ts}"); bak = f"{target_dir}.bak.{ts}"
+    shutil.rmtree(stage, ignore_errors=True); os.makedirs(stage, exist_ok=True)
+    try:
+        if not os.access(src_ai, os.X_OK):
+            os.chmod(src_ai, os.stat(src_ai).st_mode | 0o111)
+        ex = subprocess.run([os.path.abspath(src_ai), "--appimage-extract"], cwd=stage, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        sq = os.path.join(stage, "squashfs-root")
+        if ex.returncode != 0 or not os.path.isfile(os.path.join(sq, "AppRun")):
+            print("HATA: AppImage cikarilamadi:", ex.stderr.strip()); sys.exit(1)
+        if os.path.isfile(os.path.join(target_dir, "usr", "bin", ".installed")) :
+            os.makedirs(os.path.join(sq, "usr", "bin"), exist_ok=True)
+            open(os.path.join(sq, "usr", "bin", ".installed"), "a").close()
+            print("[split-upgrade] usr/bin/.installed isareti eklendi.")
+        had_old = os.path.isdir(target_dir)
+        if had_old: shutil.move(target_dir, bak)
+        try:
+            shutil.move(sq, target_dir)
+        except Exception:
+            if had_old and os.path.isdir(bak) and not os.path.exists(target_dir):
+                shutil.move(bak, target_dir)
+            raise
+        if had_old and os.path.isdir(bak):
+            print(f"[split-upgrade] Eski surum yedeklendi (geri donus icin): {bak}")
+        cfg["gameroot"] = target_dir; cfg["exe"] = "AppRun"; cfg["no_overlay"] = True
+        with open(cfg_p, "w", encoding="utf-8") as wf: wf.write(json.dumps(cfg, indent=2) + NL)
+        print(f"[split-upgrade] AppImage guncellendi -> {target_dir}/AppRun")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+def upgrade_goldberg_source(src):
+    if not os.path.exists(src):
+        print(f"HATA: Goldberg kaynagi bulunamadi: {src}"); sys.exit(1)
+    if os.path.isdir(src) and os.path.realpath(src) == os.path.realpath(gb_root):
+        print("[split-upgrade] Goldberg kaynagi zaten hedef klasor."); return
+    parent_dir = os.path.dirname(gb_root); ts = int(time.time())
+    stage = os.path.join(parent_dir, f".gb_stage_{ts}")
+    new_tmp = os.path.join(parent_dir, f".gb_new_{ts}")
+    shutil.rmtree(stage, ignore_errors=True); shutil.rmtree(new_tmp, ignore_errors=True)
+    os.makedirs(stage, exist_ok=True)
+    try:
+        if os.path.isdir(src): root = src
+        else:
+            is_tar = src.lower().endswith((".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tar"))
+            if is_tar and shutil.which("bsdtar"): subprocess.run(["bsdtar", "-xf", src, "-C", stage], check=True)
+            elif is_tar and shutil.which("tar"): subprocess.run(["tar", "-xf", src, "-C", stage], check=True)
+            elif shutil.which("7z") and not is_tar: subprocess.run(["7z", "x", "-y", f"-o{stage}", src], check=True)
+            elif shutil.which("bsdtar"): subprocess.run(["bsdtar", "-xf", src, "-C", stage], check=True)
+            else: shutil.unpack_archive(src, stage)
+            root = stage
+        markers = ("experimental", "regular", "steamclient_experimental", "releaselinux", "nucleus")
+        for _ in range(4):
+            if any(os.path.isdir(os.path.join(root, k)) for k in markers): break
+            dsubs = [os.path.join(root, x) for x in os.listdir(root) if os.path.isdir(os.path.join(root, x)) and not x.startswith(".")]
+            if len(dsubs) == 1: root = dsubs[0]
+            else: break
+        if not any(os.path.isdir(os.path.join(root, k)) for k in markers):
+            print("HATA: Gecersiz Goldberg paketi (experimental/steamclient_experimental/releaselinux/nucleus bulunamadi)."); sys.exit(1)
+        has_win = os.path.isdir(os.path.join(root, "steamclient_experimental")) or bool(glob.glob(os.path.join(root, "experimental", "**", "*.dll"), recursive=True))
+        has_lin_top = bool(glob.glob(os.path.join(root, "experimental", "**", "*.so"), recursive=True)) or bool(glob.glob(os.path.join(root, "regular", "**", "*.so"), recursive=True))
+        if has_lin_top and not has_win:
+            rl_dst = os.path.join(new_tmp, "releaselinux")
+            os.makedirs(rl_dst, exist_ok=True)
+            for sub in os.listdir(root):
+                sp = os.path.join(root, sub); dp = os.path.join(rl_dst, sub)
+                if os.path.isdir(sp): shutil.copytree(sp, dp, symlinks=True)
+                else: shutil.copy2(sp, dp)
+            print("[split-upgrade] Linux Goldberg paketi releaselinux/ altina yerlestirildi.")
+        else:
+            shutil.copytree(root, new_tmp, symlinks=True)
+        if os.path.isdir(gb_root):
+            keep_list = ("nucleus", "tools", "releaselinux") if has_win else ("nucleus", "tools", "releaselinux", "experimental", "regular", "steamclient_experimental")
+            for keep_d in keep_list:
+                src_keep = os.path.join(gb_root, keep_d); dst_keep = os.path.join(new_tmp, keep_d)
+                if os.path.isdir(src_keep) and not os.path.exists(dst_keep):
+                    shutil.copytree(src_keep, dst_keep, symlinks=True)
+                    print(f"[split-upgrade] Mevcut alt bilesen korundu: {keep_d}/")
+            for kf in os.listdir(gb_root):
+                kl = kf.lower(); sp_f = os.path.join(gb_root, kf); dp_f = os.path.join(new_tmp, kf)
+                if os.path.isfile(sp_f) and not os.path.exists(dp_f) and (kl.startswith("libeossdk-") or kl.startswith("eossdk-")):
+                    if is_valid_eos_bin(sp_f, kl.endswith(".so")):
+                        shutil.copy2(sp_f, dp_f); print(f"[split-upgrade] Mevcut EOS dosyasi korundu: {kf}")
+            old_rl = os.path.join(gb_root, "releaselinux"); new_rl = os.path.join(new_tmp, "releaselinux")
+            if os.path.isdir(old_rl) and os.path.isdir(new_rl):
+                for sub in os.listdir(old_rl):
+                    sr_k = os.path.join(old_rl, sub); dr_k = os.path.join(new_rl, sub)
+                    if os.path.isdir(sr_k) and not os.path.exists(dr_k):
+                        shutil.copytree(sr_k, dr_k, symlinks=True)
+                        print(f"[split-upgrade] Mevcut releaselinux/{sub} korundu.")
+        has_bins = any(glob.glob(os.path.join(new_tmp, "**", pat), recursive=True) for pat in ("*.dll", "*.so"))
+        if not has_bins: raise RuntimeError("Yeni Goldberg paketinde gecerli .dll/.so bulunamadi; degisim iptal.")
+        bak = f"{gb_root}.bak.{ts}"; moved_bak = False
+        try:
+            if os.path.isdir(gb_root):
+                shutil.move(gb_root, bak); moved_bak = True
+                print(f"[split-upgrade] Eski Goldberg yedeklendi: {bak}")
+            shutil.move(new_tmp, gb_root)
+        except Exception:
+            if moved_bak and os.path.isdir(bak) and not os.path.exists(gb_root):
+                shutil.move(bak, gb_root)
+                print("[split-upgrade] HATA sonrasi eski Goldberg geri yuklendi.")
+            raise
+        print(f"[split-upgrade] Goldberg guncellendi: {gb_root}")
+        baks = sorted(glob.glob(f"{gb_root}.bak.*"))
+        if len(baks) > 2: print(f"[split-upgrade] Not: {len(baks)} adet Goldberg yedegi birikti. Eski yedekleri temizlemek icin: split-upgrade --prune-backups 2")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True); shutil.rmtree(new_tmp, ignore_errors=True)
+
+def next_hex_id(base_id, slot, used, salt):
+    b = (base_id or "").strip().lower()
+    if len(b) == 32 and all(c in "0123456789abcdef" for c in b):
+        cand = b[:-1] + hex(slot)[2:]
+        if cand not in used: return cand
+    pref = "0002" if b.startswith("0002") else ""
+    h = hashlib.sha256(f"{salt}:{slot}".encode("utf-8")).hexdigest()
+    cand = (pref + h)[:32]
+    while cand in used:
+        h = hashlib.sha256((cand + "x").encode("utf-8")).hexdigest()
+        cand = (pref + h)[:32]
+    return cand
+
+def upgrade_configs_main(path):
+    if not os.path.isfile(path): return False
+    req = {
+        "[main::general]": {"new_app_ticket": "1", "gc_token": "1"},
+        "[main::connectivity]": {"disable_lan_only": "1", "disable_networking": "0", "listen_port": "47584", "offline": "0"},
+    }
+    lines = open(path, encoding="utf-8-sig", errors="ignore").read().splitlines()
+    out = []; cur_sec = ""; seen_keys = {s: set() for s in req}; seen_secs = set(); changed = False
+    for ln in lines:
+        st = ln.strip()
+        if st.startswith("[") and st.endswith("]"):
+            if cur_sec in req:
+                for rk, rv in req[cur_sec].items():
+                    if rk not in seen_keys[cur_sec]: out.append(f"{rk}={rv}"); seen_keys[cur_sec].add(rk); changed = True
+            cur_sec = st.lower(); seen_secs.add(cur_sec); out.append(ln); continue
+        if cur_sec in req and st and not st.startswith(("#", ";")) and "=" in st:
+            k, v = [x.strip() for x in st.split("=", 1)]; kl = k.lower()
+            if kl in req[cur_sec]:
+                rv = req[cur_sec][kl]
+                if kl not in seen_keys[cur_sec]:
+                    if v != rv: out.append(f"{kl}={rv}"); changed = True
+                    else: out.append(ln)
+                    seen_keys[cur_sec].add(kl)
+                else: changed = True
+                continue
+        out.append(ln)
+    if cur_sec in req:
+        for rk, rv in req[cur_sec].items():
+            if rk not in seen_keys[cur_sec]: out.append(f"{rk}={rv}"); seen_keys[cur_sec].add(rk); changed = True
+    for s_name, kv in req.items():
+        if s_name not in seen_secs:
+            out.append(""); out.append(s_name)
+            for rk, rv in kv.items(): out.append(f"{rk}={rv}")
+            changed = True
+    if changed:
+        with open(path, "w", encoding="utf-8") as f: f.write(NL.join(out) + NL)
+    return changed
+
+def upgrade_local_user_ini(path):
+    if not os.path.isfile(path): return False
+    lines = open(path, encoding="utf-8-sig", errors="ignore").read().splitlines()
+    out = []; changed = False
+    for ln in lines:
+        st = ln.strip()
+        if st and not st.startswith(("#", ";")) and "=" in st:
+            kl = st.split("=", 1)[0].strip().lower()
+            if kl in ("language", "ip_country"):
+                out.append("#" + st); changed = True; continue
+        out.append(ln)
+    if changed:
+        with open(path, "w", encoding="utf-8") as f: f.write(NL.join(out) + NL)
+    return changed
+
+def upgrade_game(slug):
+    cfg_p = os.path.join(base, "games", f"{slug}.json")
+    if not os.path.isfile(cfg_p):
+        print(f"UYARI: {slug}.json bulunamadi."); return False
+    if is_running_or_mounted(slug):
+        print(f"HATA: {slug} su an calisiyor/mountlu. Once split-stop {slug} calistirin."); return False
+    cfg = json.load(open(cfg_p, encoding="utf-8"))
+    gdir = os.path.join(base, "games", slug)
+    ovl = os.path.join(gdir, "overlay")
+    gameroot = cfg.get("gameroot", "")
+    changes = []
+
+    _gw_want = os.path.join(gb_root, "steamclient_experimental")
+    if "goldberg_win_dir" not in cfg or bool(gb_src) or not os.path.isdir(str(cfg.get("goldberg_win_dir", ""))):
+        if cfg.get("goldberg_win_dir") != _gw_want: cfg["goldberg_win_dir"] = _gw_want; changes.append("goldberg_win_dir")
+    _gl_want = os.path.join(gb_root, "releaselinux", cfg.get("goldberg_variant", "regular"))
+    if os.path.isdir(_gl_want) and (bool(gb_src) or not os.path.isdir(str(cfg.get("goldberg_linux_dir", "")))):
+        if cfg.get("goldberg_linux_dir") != _gl_want: cfg["goldberg_linux_dir"] = _gl_want; changes.append("goldberg_linux_dir")
+    ov_str = str(cfg.get("env", {}).get("WINEDLLOVERRIDES", "")).lower()
+    has_eos_ovl = bool(glob.glob(os.path.join(gdir, "overlay_p*", "**", "NemirtingasEpicEmu.json"), recursive=True))
+    if "eos_mode" not in cfg:
+        em_val = "dll" if ("eossdk" in ov_str or has_eos_ovl) else "none"
+        cfg["eos_mode"] = em_val
+        changes.append(f"+eos_mode={em_val}")
+
+    is_native = bool(cfg.get("native", False))
+    gb_ld = cfg.get("goldberg_linux_dir") or os.path.join(gb_root, "releaselinux", cfg.get("goldberg_variant", "regular"))
+    gb_mode = cfg.get("goldberg_mode", "none")
+    if gb_mode == "dll":
+        if is_native:
+            for sop in glob.glob(os.path.join(ovl, "**", "libsteam_api*.so"), recursive=True):
+                dn = os.path.basename(sop); sa = detect_elf_arch(sop)
+                src_so = os.path.join(gb_ld, sa, "libsteam_api.so")
+                if os.path.isfile(src_so) and file_sha256(src_so) != file_sha256(sop):
+                    shutil.copy2(src_so, sop); changes.append(f"SO:{dn}")
+        else:
+            for dllp in glob.glob(os.path.join(ovl, "**", "steam_api*.dll"), recursive=True):
+                dn = os.path.basename(dllp); is64 = ("64" in dn)
+                wv = "regular" if (cfg.get("goldberg_variant") == "regular" and os.path.isdir(os.path.join(gb_root, "regular"))) else "experimental"
+                src_dll = os.path.join(gb_root, wv, "x64" if is64 else "x86", dn)
+                if os.path.isfile(src_dll) and file_sha256(src_dll) != file_sha256(dllp):
+                    shutil.copy2(src_dll, dllp); changes.append(f"DLL:{dn}")
+        for mp in glob.glob(os.path.join(ovl, "**", "steam_settings", "configs.main.ini"), recursive=True):
+            if upgrade_configs_main(mp): changes.append("configs.main.ini")
+        if force:
+            for up in glob.glob(os.path.join(ovl, "**", "steam_settings", "configs.user.ini"), recursive=True):
+                if upgrade_local_user_ini(up): changes.append("configs.user.ini")
+    elif gb_mode == "steamclient":
+        if upgrade_configs_main(os.path.join(gdir, "goldberg_data", "steam_settings", "configs.main.ini")): changes.append("configs.main.ini")
+        if force and upgrade_local_user_ini(os.path.join(gdir, "goldberg_data", "steam_settings", "configs.user.ini")): changes.append("configs.user.ini")
+        if is_native:
+            for scp in glob.glob(os.path.join(gdir, "goldberg_steamclient", "*", "steamclient.so")):
+                sa = os.path.basename(os.path.dirname(scp))
+                src_sc = os.path.join(gb_ld, sa, "steamclient.so")
+                if os.path.isfile(src_sc) and file_sha256(src_sc) != file_sha256(scp):
+                    shutil.copy2(src_sc, scp); changes.append(f"SC:{sa}")
+
+    if cfg.get("eos_mode") == "dll":
+        eos_pat = "libEOSSDK-Linux*-Shipping.so" if is_native else "EOSSDK-Win*-Shipping.dll"
+        eos_rels = [os.path.relpath(ep, ovl) for ep in glob.glob(os.path.join(ovl, "**", eos_pat), recursive=True)]
+        if (force or bool(gb_src) or os.path.isdir(ovl)) and gameroot and os.path.isdir(gameroot):
+            for gr_rel in find_gameroot_eos(gameroot, eos_pat):
+                if gr_rel not in eos_rels: eos_rels.append(gr_rel)
+        for rel_e in eos_rels:
+            edll = os.path.join(ovl, rel_e); dn = os.path.basename(rel_e)
+            src_e = find_nucleus_dll(dn, cfg.get("arch", "x64"))
+            if src_e:
+                orig_e = os.path.join(gameroot, rel_e) if gameroot else ""
+                if orig_e and os.path.isfile(orig_e) and file_sha256(orig_e) == file_sha256(src_e):
+                    if os.path.isfile(edll): os.remove(edll); changes.append(f"EOS-dedup:{dn}")
+                elif (not os.path.isfile(edll)) or file_sha256(src_e) != file_sha256(edll):
+                    os.makedirs(os.path.dirname(edll), exist_ok=True)
+                    shutil.copy2(src_e, edll); changes.append(f"EOS:{dn}")
+
+        slot_files = {}
+        for sl in (1, 2, 3, 4):
+            pdir = os.path.join(gdir, f"overlay_p{sl}")
+            for nf in glob.glob(os.path.join(pdir, "**", "NemirtingasEpicEmu.json"), recursive=True):
+                slot_files.setdefault(sl, []).append((os.path.relpath(nf, pdir), nf))
+        if slot_files:
+            ref_sl = 1 if 1 in slot_files else min(slot_files.keys())
+            ref_rel, ref_fp = slot_files[ref_sl][0]
+            try: ref_cfg = json.load(open(ref_fp, encoding="utf-8"))
+            except Exception as e: print(f"UYARI: {ref_fp} okunamadi: {e}"); ref_cfg = None
+            if isinstance(ref_cfg, dict):
+                profs = cfg.get("profiles", ["Player1", "Player2", "Player3", "Player4"])
+                used_ep = set(); used_pu = set(); name_sync = False
+                for sl, items in slot_files.items():
+                    pname_s = profs[sl - 1] if sl - 1 < len(profs) else f"Oyuncu{sl}"
+                    for _, fp in items:
+                        try:
+                            nc = json.load(open(fp, encoding="utf-8"))
+                            u = nc.setdefault("EOSEmu", {}).setdefault("User", {})
+                            if u.get("EpicId"): used_ep.add(u["EpicId"].lower())
+                            if u.get("ProductUserId"): used_pu.add(u["ProductUserId"].lower())
+                            need_w = False
+                            if u.get("UserName") != pname_s:
+                                u["UserName"] = pname_s; need_w = True; name_sync = True
+                            if force:
+                                app_e = nc.setdefault("EOSEmu", {}).setdefault("Application", {})
+                                app_e["LogLevel"] = "off"; app_e["DisableOnlineNetworking"] = False
+                                net = nc.setdefault("Network", {}); net["IceServers"] = []
+                                net.setdefault("Plugins", {}).setdefault("Broadcast", {})["Enabled"] = True
+                                net["Plugins"].setdefault("WebSocket", {})["SignalingServers"] = []
+                                need_w = True
+                            if need_w:
+                                with open(fp, "w", encoding="utf-8") as wf: wf.write(json.dumps(nc, indent=2) + NL)
+                        except Exception: pass
+                if name_sync: changes.append("EOS-name-sync")
+                if force: changes.append("EOS-net-sync")
+                ref_ep = ref_cfg.get("EOSEmu", {}).get("User", {}).get("EpicId", "")
+                ref_pu = ref_cfg.get("EOSEmu", {}).get("User", {}).get("ProductUserId", "")
+                for sl in (1, 2, 3, 4):
+                    if sl in slot_files: continue
+                    pname = profs[sl - 1] if sl - 1 < len(profs) else f"Oyuncu{sl}"
+                    ep_id = next_hex_id(ref_ep, sl, used_ep, f"{slug}-epic"); used_ep.add(ep_id)
+                    pu_id = next_hex_id(ref_pu, sl, used_pu, f"{slug}-puid"); used_pu.add(pu_id)
+                    for rel_f, _ in slot_files[ref_sl]:
+                        nc = copy.deepcopy(ref_cfg)
+                        app_e = nc.setdefault("EOSEmu", {}).setdefault("Application", {})
+                        app_e["LogLevel"] = "off"; app_e["DisableOnlineNetworking"] = False
+                        usr = nc["EOSEmu"].setdefault("User", {})
+                        usr["UserName"] = pname; usr["EpicId"] = ep_id; usr["ProductUserId"] = pu_id
+                        net = nc.setdefault("Network", {}); net["IceServers"] = []
+                        net.setdefault("Plugins", {}).setdefault("Broadcast", {})["Enabled"] = True
+                        net["Plugins"].setdefault("WebSocket", {})["SignalingServers"] = []
+                        dst = os.path.join(gdir, f"overlay_p{sl}", rel_f)
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        with open(dst, "w", encoding="utf-8") as wf: wf.write(json.dumps(nc, indent=2) + NL)
+                    changes.append(f"+overlay_p{sl}({pname})")
+
+    for pfx in ([] if is_native else sorted(glob.glob(os.path.join(base, "prefixes", slug, "p*")))):
+        if not os.path.isdir(pfx): continue
+        u_root = os.path.join(pfx, "drive_c", "users")
+        su = os.path.join(u_root, "steamuser")
+        if os.path.islink(su):
+            os.remove(su); changes.append(f"-symlink({os.path.basename(pfx)})")
+        if os.path.isdir(u_root) and not os.path.isdir(su):
+            os.makedirs(su, exist_ok=True); changes.append(f"+steamuser({os.path.basename(pfx)})")
+        lk = os.path.join(pfx, "pfx.lock")
+        if os.path.isfile(lk): os.remove(lk); changes.append("-pfx.lock")
+
+    with open(cfg_p, "w", encoding="utf-8") as wf: wf.write(json.dumps(cfg, indent=2) + NL)
+    _desk_ok = os.path.isfile(os.path.join(home, ".local/share/applications", f"split-{slug}.desktop"))
+    if (not cfg.get("no_register", False)) and (_desk_ok or force or explicit):
+        rr = subprocess.run([os.path.join(bdir, "split-register"), slug], capture_output=True, text=True)
+        if rr.returncode != 0: print(f"[split-register HATA] {slug}:", rr.stderr.strip())
+        _rn = "kisayollar yenilendi"
+    else: _rn = "kisayol atlandi (--no-register)"
+    print(f"[split-upgrade] {slug}: " + (", ".join(changes) if changes else f"guncel ({_rn})"))
+    return True
+
+if appimage_src:
+    if len(targets) != 1:
+        print("HATA: --appimage kullanirken tek bir oyun slug belirtin (or: split-upgrade my-game --appimage dosya.appimage)."); sys.exit(1)
+    upgrade_appimage_game(targets[0], appimage_src)
+if prune_keep is not None:
+    baks = sorted(glob.glob(f"{gb_root}.bak.*"), reverse=True)
+    for ob in baks[max(0, prune_keep):]:
+        shutil.rmtree(ob, ignore_errors=True); print(f"[split-upgrade] Eski yedek silindi: {ob}")
+    seen_gr = set()
+    for _jf in sorted(glob.glob(os.path.join(base, "games", "*.json"))):
+        try: _d = json.load(open(_jf, encoding="utf-8"))
+        except Exception: continue
+        if not _d.get("native", False): continue
+        _gr = os.path.abspath(str(_d.get("gameroot", "")))
+        if _gr and _gr not in seen_gr and _gr not in ("/", "/usr", "/opt", os.path.abspath(home)):
+            seen_gr.add(_gr)
+            for ob in sorted(glob.glob(_gr + ".bak.*"), reverse=True)[max(0, prune_keep):]:
+                shutil.rmtree(ob, ignore_errors=True); print(f"[split-upgrade] Eski app yedegi silindi: {ob}")
+    if not gb_src and not appimage_src and not restart_net and not targets: sys.exit(0)
+if gb_src: upgrade_goldberg_source(gb_src)
+if restart_net:
+    live_s = [os.path.basename(jf)[:-5] for jf in sorted(glob.glob(os.path.join(base, "games", "*.json"))) if is_running_or_mounted(os.path.basename(jf)[:-5])]
+    if live_s and not force:
+        print(f"HATA: Acik oyun var ({live_s}), ag yeniden baslatilmadi. Once split-stop calistirin."); sys.exit(1)
+    print("[split-upgrade] split-net ve split-lan-relay yeniden baslatiliyor...")
+    subprocess.run(["sudo", "systemctl", "restart", "split-net.service", "split-lan-relay.service"], check=True)
+
+explicit = bool(targets)
+if not targets:
+    targets = [os.path.basename(jf)[:-5] for jf in sorted(glob.glob(os.path.join(base, "games", "*.json")))]
+ok_cnt = 0; fail_cnt = 0
+for sg in targets:
+    if upgrade_game(sg): ok_cnt += 1
+    else: fail_cnt += 1
+if explicit and fail_cnt > 0: sys.exit(1)
+
+if not no_ctx and (ok_cnt > 0 or gb_src or appimage_src or restart_net or not explicit):
+    subprocess.run([os.path.join(bdir, "split-update"), "--quiet"])

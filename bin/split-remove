@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+import glob, json, os, re, shutil, sqlite3, subprocess, sys
+
+base = os.path.expanduser("~/.local/share/split-screen")
+rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+sdir = os.path.join(rt, "split-run")
+stop_bin = os.path.expanduser("~/.local/bin/split-stop")
+db_path = os.path.expanduser("~/.local/share/lutris/pga.db")
+lutris_games = os.path.expanduser("~/.local/share/lutris/games")
+apps_dir = os.path.expanduser("~/.local/share/applications")
+
+def dir_size(path):
+    if os.path.islink(path):
+        return 0
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    if not os.path.isdir(path):
+        return 0
+    total = 0
+    for r, _dirs, files in os.walk(path, followlinks=False):
+        for fn in files:
+            fp = os.path.join(r, fn)
+            if not os.path.islink(fp):
+                try:
+                    total += os.path.getsize(fp)
+                except OSError:
+                    pass
+    return total
+
+def fmt_size(b):
+    if b >= 1024**3: return f"{b / 1024**3:.2f} GiB"
+    if b >= 1024**2: return f"{b / 1024**2:.1f} MiB"
+    if b >= 1024: return f"{b / 1024:.1f} KiB"
+    return f"{b} B"
+
+def list_games():
+    slugs = set()
+    for jf in glob.glob(os.path.join(base, "games", "*.json")):
+        slugs.add(os.path.basename(jf)[:-5])
+    for pd in glob.glob(os.path.join(base, "prefixes", "*")):
+        if os.path.isdir(pd): slugs.add(os.path.basename(pd))
+    for gd in glob.glob(os.path.join(base, "games", "*")):
+        if os.path.isdir(gd): slugs.add(os.path.basename(gd))
+    if not slugs:
+        print("Kayitli split-screen oyunu yok.")
+        return
+    for sg in sorted(slugs):
+        sz = dir_size(os.path.join(base, "games", f"{sg}.json")) + dir_size(os.path.join(base, "games", sg)) + dir_size(os.path.join(base, "prefixes", sg))
+        for gs in glob.glob(os.path.join(base, "profiles", "*", "gamesaves", sg)):
+            sz += dir_size(gs)
+        print(f"  {sg} ({fmt_size(sz)})")
+
+if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+    print("Kullanim: split-remove <oyun-slug> [--delete-saves [--yes]] [--keep-saves] | split-remove --list")
+    sys.exit(0 if (len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help")) else 1)
+
+if sys.argv[1] in ("--list", "-l"):
+    list_games()
+    sys.exit(0)
+
+raw_arg = sys.argv[1].strip()
+opts_r = sys.argv[2:]
+if raw_arg.startswith("-"):
+    print(f"HATA: Gecersiz arguman: {raw_arg}"); sys.exit(1)
+delete_saves = ("--delete-saves" in opts_r) and ("--keep-saves" not in opts_r)
+assume_yes = "--yes" in opts_r
+slug = raw_arg
+if slug.endswith("-split-screen") and not os.path.exists(os.path.join(base, "games", f"{slug}.json")):
+    slug = slug[:-13]
+if not slug or slug.startswith(".") or ".." in slug or not re.match("^[A-Za-z0-9._-]+$", slug):
+    print(f"HATA: Gecersiz oyun slug: {raw_arg}")
+    sys.exit(1)
+base_real = os.path.realpath(base)
+for sub_chk in (os.path.join(base, "games", slug), os.path.join(base, "prefixes", slug), os.path.join(base, "tmp", slug)):
+    if os.path.commonpath([os.path.realpath(sub_chk), base_real]) != base_real:
+        print(f"HATA: Hedef yol sinir disinda: {sub_chk}"); sys.exit(1)
+
+if os.path.isfile(stop_bin):
+    subprocess.run([stop_bin, slug], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+tmp_slug = os.path.join(base, "tmp", slug)
+mnt_pref = tmp_slug + os.sep
+still_mnt = []
+try:
+    for ln in open("/proc/mounts"):
+        ps = ln.split()
+        if len(ps) >= 2:
+            mp = ps[1].replace(chr(92) + "040", " ")
+            if mp == tmp_slug or mp.startswith(mnt_pref):
+                still_mnt.append(mp)
+except Exception:
+    pass
+if still_mnt or os.path.ismount(tmp_slug):
+    print(f"HATA: Acik mount kaldi, silme iptal edildi: {still_mnt or tmp_slug}")
+    sys.exit(1)
+
+removed = []
+freed = 0
+
+def rm_path(tp):
+    global freed
+    if os.path.islink(tp) or os.path.isfile(tp):
+        freed += dir_size(tp)
+        os.remove(tp)
+        removed.append(tp)
+    elif os.path.isdir(tp):
+        freed += dir_size(tp)
+        shutil.rmtree(tp)
+        removed.append(tp + "/")
+
+cfg_json = os.path.join(base, "games", f"{slug}.json")
+title_desk = None
+if os.path.isfile(cfg_json):
+    try:
+        jn = json.load(open(cfg_json)).get("name")
+        if jn: title_desk = f"{jn} (Split-Screen).desktop"
+    except Exception:
+        pass
+
+lslug = f"{slug}-split-screen"
+if os.path.isfile(db_path):
+    con = sqlite3.connect(db_path, timeout=10.0)
+    rows = con.execute("SELECT id, configpath FROM games WHERE slug = ?", (lslug,)).fetchall()
+    for gid, cfgname in rows:
+        if cfgname:
+            for yml in (os.path.join(lutris_games, f"{cfgname}.yml"), os.path.join(lutris_games, f"{cfgname}.yml.bak")):
+                if os.path.exists(yml):
+                    rm_path(yml)
+        try:
+            con.execute("DELETE FROM games_categories WHERE game_id = ?", (gid,))
+        except Exception:
+            pass
+        con.execute("DELETE FROM games WHERE id = ?", (gid,))
+        removed.append(f"lutris-db:id={gid} ({lslug})")
+    con.commit()
+    con.close()
+
+for oy in glob.glob(os.path.join(lutris_games, f"{lslug}-*.yml")):
+    if re.match(f"^{re.escape(lslug)}-[0-9]+[.]yml$", os.path.basename(oy)):
+        rm_path(oy)
+
+desk_hit = False
+ddirs = {apps_dir, os.path.expanduser("~/Masaüstü"), os.path.expanduser("~/Desktop")}
+try:
+    dd = subprocess.check_output(["xdg-user-dir", "DESKTOP"], text=True, stderr=subprocess.DEVNULL).strip()
+    if dd: ddirs.add(dd)
+except Exception:
+    pass
+
+desk_cands = [os.path.join(apps_dir, f"split-{slug}.desktop")]
+exec_pat = re.compile(f"^Exec=.*split-run[ ]+{re.escape(slug)}([ ]|$)")
+for ddir in sorted(ddirs):
+    if not os.path.isdir(ddir): continue
+    desk_cands += glob.glob(os.path.join(ddir, f"net.lutris.{lslug}-*.desktop"))
+    if ddir != apps_dir:
+        desk_cands.append(os.path.join(ddir, f"split-{slug}.desktop"))
+        if title_desk: desk_cands.append(os.path.join(ddir, title_desk))
+        for df in glob.glob(os.path.join(ddir, "*.desktop")):
+            try:
+                if any(exec_pat.match(ln.strip()) for ln in open(df, errors="ignore")):
+                    desk_cands.append(df)
+            except Exception:
+                pass
+
+seen_d = set()
+for dp in desk_cands:
+    if dp in seen_d: continue
+    seen_d.add(dp)
+    if os.path.exists(dp) or os.path.islink(dp):
+        rm_path(dp)
+        desk_hit = True
+if desk_hit and shutil.which("update-desktop-database"):
+    subprocess.run(["update-desktop-database", apps_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+for tp in (
+    cfg_json,
+    os.path.join(base, "games", slug),
+    os.path.join(base, "prefixes", slug),
+    tmp_slug,
+):
+    if os.path.exists(tp) or os.path.islink(tp):
+        rm_path(tp)
+
+save_dirs = sorted(glob.glob(os.path.join(base, "profiles", "*", "gamesaves", slug)))
+if save_dirs:
+    if delete_saves:
+        confirmed = assume_yes
+        if not confirmed:
+            try:
+                ans = input(f"{slug} overlay kayitlari (gamesaves, {len(save_dirs)} klasor) kalici silinsin mi? (windata/ AppData kayitlari korunur) [e/H]: ").strip().lower()
+                confirmed = ans in ("e", "evet", "y", "yes")
+            except EOFError: confirmed = False
+        if confirmed:
+            for gs in save_dirs:
+                if os.path.commonpath([os.path.realpath(gs), base_real]) == base_real: rm_path(gs)
+        else:
+            print(f"[split-remove] Kayit silme iptal edildi; korunan kayitlar: {save_dirs}")
+    else:
+        sv_sz = sum(dir_size(gs) for gs in save_dirs)
+        print(f"[split-remove] Overlay kayitlari (gamesaves) korundu ({fmt_size(sv_sz)}). Silmek icin --delete-saves kullanin. (windata/ AppData kayitlari etkilenmez.)")
+
+if os.path.isdir(sdir):
+    inst_re = re.compile(f"^(inst|env)-{re.escape(slug)}-[0-9]+[.]json$")
+    sess_re = re.compile(f"^{re.escape(slug)}[.](session|reaper[.]pid|p[1-4][.]log|reaper[.]log)$")
+    cold_re = re.compile(f"^coldclient-{re.escape(slug)}-[0-9]+[.]ini$")
+    gspid_re = re.compile(f"^gspid-{re.escape(slug)}-[0-9]+$")
+    ct_re = re.compile(f"^(cc|tmp)-{re.escape(slug)}-[0-9]+$")
+    for fn in os.listdir(sdir):
+        fp = os.path.join(sdir, fn)
+        if os.path.isdir(fp) and not os.path.islink(fp):
+            if ct_re.match(fn): rm_path(fp)
+            continue
+        if sess_re.match(fn) or inst_re.match(fn) or cold_re.match(fn) or gspid_re.match(fn):
+            rm_path(fp)
+        elif (fn.startswith("inst-") or fn.startswith("env-")) and fn.endswith(".json"):
+            try:
+                d = json.load(open(fp))
+                if isinstance(d, dict) and (d.get("SPLIT_GAME") == slug or (isinstance(d.get("env"), dict) and d["env"].get("SPLIT_GAME") == slug)):
+                    rm_path(fp)
+            except Exception:
+                pass
+
+if not removed:
+    print(f"UYARI: {slug} icin kaldirilacak kayit veya dosya bulunamadi.")
+    sys.exit(1)
+
+print(f"[split-remove] {slug} temizlendi ({fmt_size(freed)} bosaltildi):")
+for item in removed:
+    print(f"  - {item}")
+if subprocess.run(["pgrep", "-x", "lutris"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+    print("Not: Lutris su an aciksa listenin yenilenmesi icin Lutris uygulamasini kapatip ac.")

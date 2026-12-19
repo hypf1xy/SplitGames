@@ -1,0 +1,762 @@
+#!/usr/bin/env python3
+import fcntl, hashlib, json, os, re, shlex, shutil, signal, struct, subprocess, sys, time
+
+def resolve_goldberg_root():
+    eg = os.environ.get("SPLIT_GOLDBERG_DIR", "").strip()
+    if eg and os.path.isdir(eg): return eg
+    lg = os.path.expanduser("~/.local/share/split-screen/goldberg")
+    if os.path.isdir(lg): return lg
+    return os.path.expanduser("~/.local/share/split-screen/goldberg")
+
+def is_reaper_pid(pid, target_slug):
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+        parts = [x.decode("utf-8", "ignore") for x in raw.split(bytes([0])) if x]
+        return ("--reaper" in parts) and (target_slug in parts) and any(os.path.basename(a) == "split-run" for a in parts[:3])
+    except Exception: return False
+
+def warn_low_ram(players, native):
+    try:
+        avail_kb = 0
+        for ln in open("/proc/meminfo"):
+            if ln.startswith("MemAvailable:"): avail_kb = int(ln.split()[1]); break
+        if avail_kb <= 0: return
+        avail_gb = avail_kb / (1024.0 * 1024.0)
+        need_gb = (1.5 if native else 3.0) * players
+        if avail_gb < need_gb or (players >= 3 and avail_gb < 8.0):
+            print(f"  [UYARI] Bos RAM dusuk ({avail_gb:.1f} GiB). {players} oyuncu OOM/swap riski tasiyabilir.")
+    except Exception: pass
+
+base = os.path.expanduser("~/.local/share/split-screen")
+rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+sdir = os.path.join(rt, "split-run")
+os.makedirs(sdir, mode=0o700, exist_ok=True)
+try:
+    if os.lstat(sdir).st_uid == os.getuid(): os.chmod(sdir, 0o700)
+except OSError: pass
+if "LD_LIBRARY_PATH" in os.environ:
+    _lp = [x for x in os.environ["LD_LIBRARY_PATH"].split(":") if x and "/lutris/runtime/" not in x]
+    if _lp: os.environ["LD_LIBRARY_PATH"] = ":".join(_lp)
+    else: os.environ.pop("LD_LIBRARY_PATH", None)
+for _k in ("STEAM_RUNTIME", "PRESSURE_VESSEL_RUNTIME", "LD_PRELOAD", "MANGOHUD", "MANGOHUD_CONFIG", "MANGOHUD_DLSYM", "ENABLE_VKBASALT", "ENABLE_GAMESCOPE_WSI", "MESA_LOADER_DRIVER_OVERRIDE", "GALLIUM_DRIVER", "GAMEID"):
+    os.environ.pop(_k, None)
+
+wrap_bin = os.path.expanduser("~/.local/bin/split-wrap")
+tile_bin = os.path.expanduser("~/.local/bin/split-tile")
+stop_bin = os.path.expanduser("~/.local/bin/split-stop")
+umu_bin = os.path.expanduser("~/.local/share/lutris/runtime/umu/umu-run")
+if not os.path.exists(umu_bin):
+    umu_bin = shutil.which("umu-run") or "umu-run"
+
+def to_win_path(p):
+    return "Z:" + os.path.abspath(p).replace("/", chr(92))
+
+def is_pe64(exe_path):
+    try:
+        with open(exe_path, "rb") as f:
+            f.seek(0x3C); pe = struct.unpack("<I", f.read(4))[0]; f.seek(pe)
+            if f.read(4) != b"PE" + bytes([0, 0]): return True
+            return struct.unpack("<H", f.read(2))[0] == 0x8664
+    except Exception: return True
+
+def is_native_bin(exe_path):
+    try:
+        with open(exe_path, "rb") as f: hdr = f.read(4)
+        if hdr[:4] == bytes([0x7F]) + b"ELF" or hdr[:2] == b"#!" or exe_path.lower().endswith(".sh"): return True
+    except Exception: pass
+    return False
+
+def stable_steamid(pname):
+    fixed = {"Player1": 76561197960287931, "Player2": 76561197960287932, "Player3": 76561197960287933, "Player4": 76561197960287934}
+    if pname in fixed: return fixed[pname]
+    h = int(hashlib.sha256(("split-steamid:" + pname).encode("utf-8")).hexdigest()[:8], 16)
+    return 76561197960288000 + (h % 1000000)
+
+def _write_ini_atomic(path, txt):
+    import tempfile
+    lk = os.path.join(sdir, "ini-" + hashlib.sha256(path.encode("utf-8")).hexdigest()[:12] + ".lock")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(lk, "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        fd, tmp = tempfile.mkstemp(prefix=".ini_", dir=os.path.dirname(os.path.abspath(path)))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as wf: wf.write(txt)
+            os.chmod(tmp, 0o644); os.replace(tmp, path)
+        except Exception:
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+def sync_user_ini(path, pname, steamid):
+    if not os.path.isfile(path):
+        _write_ini_atomic(path, chr(10).join(["[user::general]", f"account_name={pname}", f"account_steamid={steamid}", "language=english", "ip_country=US"]) + chr(10))
+        return
+    lines = open(path, encoding="utf-8-sig", errors="ignore").read().splitlines()
+    out = []; sec = ""; saw_gen = False; set_nm = False; set_id = False
+    for ln in lines:
+        st = ln.strip()
+        if st.startswith("[") and st.endswith("]"):
+            if sec == "[user::general]":
+                if not set_nm: out.append(f"account_name={pname}"); set_nm = True
+                if not set_id: out.append(f"account_steamid={steamid}"); set_id = True
+            sec = st.lower()
+            if sec == "[user::general]": saw_gen = True
+            out.append(ln); continue
+        if sec == "[user::general]":
+            low_c = st.lstrip("#;").strip().lower().replace(" ", "")
+            if low_c.startswith("account_name="):
+                if not set_nm: out.append(f"account_name={pname}"); set_nm = True
+                continue
+            if low_c.startswith("account_steamid="):
+                if not set_id: out.append(f"account_steamid={steamid}"); set_id = True
+                continue
+        out.append(ln)
+    if sec == "[user::general]":
+        if not set_nm: out.append(f"account_name={pname}"); set_nm = True
+        if not set_id: out.append(f"account_steamid={steamid}"); set_id = True
+    if not saw_gen:
+        out = ["[user::general]", f"account_name={pname}", f"account_steamid={steamid}", "language=english", "ip_country=US", ""] + out
+    _write_ini_atomic(path, chr(10).join(out) + chr(10))
+
+def fmt_args(raw_args, iw, ih, ow, oh, slot):
+    toks = shlex.split(raw_args) if isinstance(raw_args, str) else [str(x) for x in raw_args]
+    reps = {"{iw}": str(iw), "{ih}": str(ih), "{ow}": str(ow), "{oh}": str(oh), "{slot}": str(slot)}
+    out = []
+    for tk in toks:
+        for k, v in reps.items():
+            tk = tk.replace(k, v)
+        out.append(tk)
+    return out
+
+def find_exe_case(root, rel_exe):
+    rel_exe = rel_exe.replace(chr(92), "/")
+    cand = os.path.join(root, rel_exe)
+    if os.path.exists(cand):
+        return rel_exe
+    parts = [pt for pt in rel_exe.split("/") if pt and pt != "."]
+    cur = root
+    out = []
+    for part in parts:
+        if not os.path.isdir(cur):
+            return rel_exe
+        hit = next((x for x in os.listdir(cur) if x.lower() == part.lower()), None)
+        if not hit:
+            return rel_exe
+        out.append(hit)
+        cur = os.path.join(cur, hit)
+    return os.path.join(*out) if out else rel_exe
+
+def glob_proc():
+    out = []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            cp = f"/proc/{d}/cmdline"
+            if os.path.exists(cp):
+                out.append(cp)
+    return out
+
+def session_counts(slug, exe_name):
+    g_cnt = 0; umu_cnt = 0; gs_cnt = 0; w_cnt = 0; app_cnt = 0
+    target = exe_name.lower()
+    stem15 = target[:15]
+    skip_wrap = {"umu-run", "bwrap", "gamescope", "gamescopereaper", "srt-bwrap", "pv-adverb", "python3", "bash", "sh", "wineserver"}
+    non_app = {"gamescope", "gamescopereaper", "bwrap", "srt-bwrap", "pv-adverb", "wineserver", "sudo", "split-netexec", "split-wrap", "fusermount", "fusermount3", "umu-run", "game-performance", "systemd-inhibit", "powerprofilesctl", "tlpctl", "dbus-run-session", "dbus-daemon", "game-performanc", "powerprofilesct"}
+    skip_scripts = {"lutris", "split-run", "split-stop", "split-tile"}
+    for cp in glob_proc():
+        try:
+            pid = int(cp.split("/")[2])
+            stat = open(f"/proc/{pid}/stat").read().split(") ", 1)[1].split(" ")[0]
+            if stat == "Z":
+                continue
+            raw = open(cp, "rb").read()
+            parts = [x.decode("utf-8", "ignore").lower() for x in raw.split(bytes([0])) if x]
+            if not parts:
+                continue
+            if any(os.path.basename(a) in skip_scripts for a in parts[:4]):
+                continue
+            env_kv = open(f"/proc/{pid}/environ", "rb").read().decode("utf-8", "ignore").split(chr(0))
+            if "SPLIT_SESSION=1" not in env_kv or f"SPLIT_GAME={slug}" not in env_kv:
+                continue
+            comm = open(f"/proc/{pid}/comm").read().strip().lower()
+            if comm != "wineserver":
+                w_cnt += 1
+            if comm == "umu-run" or any(os.path.basename(a) == "umu-run" for a in parts[:3]):
+                umu_cnt += 1
+            if comm == "gamescope":
+                gs_cnt += 1
+            if comm not in non_app and not any(os.path.basename(a) in non_app for a in parts[:3]):
+                app_cnt += 1
+            if comm in skip_wrap:
+                if len(parts) > 1 and os.path.basename(parts[1].replace(chr(92), "/")) == target:
+                    g_cnt += 1
+                continue
+            p0 = parts[0].replace(chr(92), "/")
+            arg0 = p0.rsplit("/", 1)[-1]
+            tok_hit = any(os.path.basename(tk) == target for tk in p0.split())
+            exe_bn = ""
+            try: exe_bn = os.path.basename(os.readlink(f"/proc/{pid}/exe")).lower()
+            except Exception: pass
+            if arg0 == target or tok_hit or exe_bn == target or (comm in ("main thread", stem15) and any(target in a for a in parts)):
+                g_cnt += 1
+        except Exception:
+            pass
+    return g_cnt, umu_cnt, gs_cnt, w_cnt, app_cnt
+
+def run_reaper(slug, exe_name, sid, use_gs, native=False, exp_players=0, init_gs=0):
+    sess_file = os.path.join(sdir, f"{slug}.session")
+    rpid_file = os.path.join(sdir, f"{slug}.reaper.pid")
+    mypid_s = str(os.getpid())
+    open(rpid_file, "w").write(mypid_s)
+    late_done = (not use_gs) or (exp_players <= 0) or (init_gs >= exp_players)
+    late_dl = time.monotonic() + 60.0
+    def try_sync_late():
+        nonlocal late_done, init_gs
+        if late_done: return
+        cur = []
+        for sl_i in range(1, exp_players + 1):
+            gf = os.path.join(sdir, f"gspid-{slug}-{sl_i}")
+            if os.path.isfile(gf):
+                val = open(gf).read().strip()
+                if val.isdigit(): cur.append(val)
+        if len(cur) > init_gs and (len(cur) >= exp_players or time.monotonic() >= late_dl):
+            vert = True; fspl = False
+            st_p = os.path.join(sdir, "tile_state.json")
+            if os.path.isfile(st_p):
+                try: st = json.load(open(st_p)); vert = bool(st.get("vertical", True)); fspl = bool(st.get("force_split", False))
+                except Exception: pass
+            else:
+                try: cg = json.load(open(os.path.join(base, "games", f"{slug}.json"))); vert = bool(cg.get("vertical_2p", True)); fspl = bool(cg.get("single_monitor_split", False))
+                except Exception: pass
+            tcmd = [tile_bin, "--players", str(exp_players), "--vertical" if vert else "--horizontal", "--pids", ",".join(cur)]
+            if fspl: tcmd.append("--split")
+            subprocess.run(tcmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            init_gs = len(cur)
+            if len(cur) >= exp_players or time.monotonic() >= late_dl: late_done = True
+    try:
+        seen = False; seen_gs = False
+        for idx in range(150):
+            if not os.path.exists(sess_file) or open(sess_file).read().strip() != sid: return
+            g_cnt, umu_cnt, gs_cnt, w_cnt, app_cnt = session_counts(slug, exe_name)
+            if gs_cnt > 0: seen_gs = True
+            try_sync_late()
+            if g_cnt > 0 or (native and app_cnt > 0) or (idx >= 5 and umu_cnt > 0): seen = True; break
+            if idx >= (6 if native else 12) and w_cnt == 0: break
+            time.sleep(2)
+        while True:
+            if not os.path.exists(sess_file) or open(sess_file).read().strip() != sid: return
+            g_cnt, umu_cnt, gs_cnt, w_cnt, app_cnt = session_counts(slug, exe_name)
+            if gs_cnt > 0: seen_gs = True
+            try_sync_late()
+            if seen:
+                if native:
+                    if g_cnt == 0 and app_cnt == 0: break
+                    if use_gs and seen_gs and gs_cnt == 0: break
+                else:
+                    if g_cnt == 0 and umu_cnt == 0: break
+                    if use_gs and seen_gs and gs_cnt == 0: break
+            else:
+                if g_cnt > 0 or (app_cnt > 0 if native else umu_cnt > 0): seen = True; continue
+                if w_cnt == 0: break
+            time.sleep(2)
+        time.sleep(3)
+        if not os.path.exists(sess_file) or open(sess_file).read().strip() != sid: return
+        g_cnt, umu_cnt, gs_cnt, w_cnt, app_cnt = session_counts(slug, exe_name)
+        live_cnt = (g_cnt + app_cnt) if native else (g_cnt + umu_cnt)
+        if live_cnt == 0 or (not seen and w_cnt == 0) or (use_gs and seen_gs and gs_cnt == 0):
+            subprocess.run([stop_bin, slug], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        try:
+            if os.path.isfile(rpid_file) and open(rpid_file).read().strip() == mypid_s: os.remove(rpid_file)
+        except Exception: pass
+
+if len(sys.argv) >= 5 and sys.argv[1] == "--reaper":
+    _ep = int(sys.argv[7]) if len(sys.argv) >= 8 and sys.argv[7].isdigit() else 0
+    _ig = int(sys.argv[8]) if len(sys.argv) >= 9 and sys.argv[8].isdigit() else 0
+    run_reaper(sys.argv[2], sys.argv[3], sys.argv[4], len(sys.argv) < 6 or sys.argv[5] != "0", len(sys.argv) >= 7 and sys.argv[6] == "1", _ep, _ig)
+    sys.exit(0)
+
+if len(sys.argv) < 2:
+    print("Kullanim: split-run <oyun-slug> [--players N] [--vertical] [--horizontal] [--split] [--no-gamescope] [--swap-pads] [--pads 0,1] [--stop]")
+    sys.exit(1)
+
+slug = sys.argv[1]
+if not slug or slug.startswith((".", "-")) or not re.match("^[A-Za-z0-9._-]+$", slug):
+    print(f"HATA: Gecersiz oyun slug: {slug}")
+    sys.exit(1)
+opts = sys.argv[2:]
+if "--stop" in opts:
+    os.execvp(stop_bin, ["split-stop", slug])
+
+cfg_path = os.path.join(base, "games", f"{slug}.json")
+if not os.path.exists(cfg_path):
+    print(f"HATA: {cfg_path} bulunamadi.")
+    sys.exit(1)
+cfg = json.load(open(cfg_path))
+gameroot = cfg["gameroot"]
+rel_exe = find_exe_case(gameroot, cfg["exe"])
+exe_name = os.path.basename(rel_exe)
+exe_orig = os.path.join(gameroot, rel_exe)
+exe_check = next((xp for xp in (exe_orig, os.path.join(base, "games", slug, "overlay", rel_exe), os.path.join(base, "games", slug, "overlay_p1", rel_exe)) if os.path.isfile(xp)), "")
+if not exe_check:
+    print(f"HATA: Oyun dosyasi bulunamadi: {exe_orig}")
+    print(f"Not: Oyun guncellendiyse/adi degistiyse once Lutris ayarini kontrol edip split-add {slug} calistirin.")
+    sys.exit(1)
+
+players = int(cfg.get("players", 2))
+vertical_2p = bool(cfg.get("vertical_2p", True))
+force_split = bool(cfg.get("single_monitor_split", False))
+use_gs = not ("--no-gamescope" in opts)
+wait_mode = "--wait" in opts
+swap_pads = "--swap-pads" in opts; netns_ovr = None; iso_dbus_ovr = None; exp_wl_ovr = None; iso_dev_ovr = None
+pads_arg = None
+i = 0
+while i < len(opts):
+    a = opts[i]
+    if a == "--players" and i + 1 < len(opts):
+        pv = opts[i + 1]
+        if not pv.isdigit() or not (1 <= int(pv) <= 4): print("HATA: --players 1..4 arasinda olmali: " + pv); sys.exit(1)
+        players = int(pv); i += 2
+    elif a.startswith("--players="):
+        pv = a.split("=", 1)[1]
+        if not pv.isdigit() or not (1 <= int(pv) <= 4): print("HATA: --players 1..4 arasinda olmali: " + pv); sys.exit(1)
+        players = int(pv); i += 1
+    elif a == "--vertical":
+        vertical_2p = True; i += 1
+    elif a == "--horizontal":
+        vertical_2p = False; i += 1
+    elif a == "--split":
+        force_split = True; i += 1
+    elif a == "--netns":
+        netns_ovr = True; i += 1
+    elif a == "--no-netns":
+        netns_ovr = False; i += 1
+    elif a == "--isolate-dbus":
+        iso_dbus_ovr = True; i += 1
+    elif a == "--no-isolate-dbus":
+        iso_dbus_ovr = False; i += 1
+    elif a == "--expose-wayland":
+        exp_wl_ovr = True; i += 1
+    elif a == "--no-expose-wayland":
+        exp_wl_ovr = False; i += 1
+    elif a == "--isolate-dev":
+        iso_dev_ovr = True; i += 1
+    elif a == "--no-isolate-dev":
+        iso_dev_ovr = False; i += 1
+    elif a == "--pads" and i + 1 < len(opts):
+        pads_arg = opts[i + 1]; i += 2
+    elif a.startswith("--pads="):
+        pads_arg = a.split("=", 1)[1]; i += 1
+    else:
+        i += 1
+
+if pads_arg:
+    try: [int(x.strip()) for x in pads_arg.split(",") if x.strip()]
+    except ValueError: print(f"HATA: Gecersiz --pads degeri: {pads_arg}"); sys.exit(1)
+for _pn in cfg.get("profiles", ["Player1", "Player2", "Player3", "Player4"]):
+    _ps = str(_pn)
+    if not _ps or _ps in (".", "..") or "/" in _ps or chr(92) in _ps:
+        print(f"HATA: Gecersiz profil adi: {_ps}"); sys.exit(1)
+lock_fp = os.path.join(sdir, f"{slug}.lock")
+lock_f = open(lock_fp, "a+")
+try:
+    fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print(f"HATA: {slug} icin zaten bir baslatma/durdurma islemi suruyor.")
+    sys.exit(1)
+
+sid = str(time.time_ns())
+sess_file = os.path.join(sdir, f"{slug}.session")
+open(sess_file, "w").write(sid)
+
+rpid_file = os.path.join(sdir, f"{slug}.reaper.pid")
+if os.path.exists(rpid_file):
+    try:
+        rpid = int(open(rpid_file).read().strip())
+        if rpid != os.getpid() and is_reaper_pid(rpid, slug):
+            os.kill(rpid, signal.SIGTERM)
+            for _ in range(25):
+                try: os.kill(rpid, 0); time.sleep(0.16)
+                except ProcessLookupError: break
+    except Exception: pass
+
+subprocess.run([stop_bin, slug], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open(sess_file, "w").write(sid)
+for old_s in range(players + 1, 5):
+    old_log = os.path.join(sdir, f"{slug}.p{old_s}.log")
+    if os.path.isfile(old_log):
+        try: os.remove(old_log)
+        except Exception: pass
+
+native = bool(cfg["native"]) if "native" in cfg else is_native_bin(exe_check)
+exe_is_64 = (cfg.get("arch", "x64") == "x64") if native else is_pe64(exe_check)
+
+mons = []
+try:
+    out = subprocess.check_output(["kscreen-doctor", "-o"], text=True, stderr=subprocess.DEVNULL)
+    out = re.sub(re.escape(chr(27) + chr(91)) + "[0-9;]*m", "", out)
+    en = False
+    for line in out.splitlines():
+        if line.startswith("Output:"): en = False
+        elif line.strip() == "enabled": en = True
+        elif en and "Geometry:" in line:
+            m = re.search("Geometry:[ ]*(-?[0-9]+),(-?[0-9]+)[ ]+([0-9]+)x([0-9]+)", line)
+            if m: mons.append(tuple(int(x) for x in m.groups()))
+except Exception:
+    pass
+if not mons:
+    mons = [(0, 0, 1920, 1080)]
+mons.sort(key=lambda g: g[0])
+mw, mh = mons[0][2], mons[0][3]
+
+def inst_res(idx):
+    hw, hh = mw // 2, mh // 2
+    if players == 1: ow, oh = mw, mh
+    elif players == 2 and len(mons) >= 2 and not force_split: ow, oh = mons[idx][2], mons[idx][3]
+    elif players == 2 and vertical_2p: ow, oh = (hw if idx == 0 else mw - hw), mh
+    elif players == 2: ow, oh = mw, (hh if idx == 0 else mh - hh)
+    elif players == 3 and idx == 2: ow, oh = mw, hh
+    elif players == 3: ow, oh = (hw if idx == 0 else mw - hw), mh - hh
+    else: ow, oh = (hw if (idx % 2) == 0 else mw - hw), (hh if idx < 2 else mh - hh)
+    iw, ih, stretch = ow, oh, False
+    wide = (ow * 10 >= oh * 25)
+    if cfg.get("stretch_wide", False) and wide:
+        iw, ih, stretch = max(1, ow // 2), oh, True
+    if cfg.get("lowres_600p", False) and oh < 600:
+        ih = 600
+        if cfg.get("stretch_wide", False) and wide:
+            iw = int(round(600.0 * (ow / 2.0) / oh))
+        else:
+            iw = min(ow, int(round(600.0 * ow / oh))) if ow >= 1280 else int(round(600.0 * ow / oh))
+        stretch = True
+    if players > 1 and cfg.get("force_16_9", False) and not (players == 2 and len(mons) >= 2 and not force_split):
+        iw = int(cfg.get("render_w", 1280))
+        ih = int(cfg.get("render_h", 720))
+        stretch = True
+    return iw, ih, ow, oh, stretch
+
+try:
+    pads = json.loads(subprocess.check_output([wrap_bin, "--list"], text=True))
+except Exception:
+    pads = []
+
+cfg_pads = cfg.get("pads")
+if not pads_arg and cfg_pads:
+    if isinstance(cfg_pads, list): pads_arg = ",".join(str(x) for x in cfg_pads)
+    else: pads_arg = str(cfg_pads)
+if pads_arg:
+    try: raw_sel = [int(x.strip()) for x in pads_arg.split(",") if x.strip()]
+    except ValueError: print(f"HATA: Gecersiz --pads degeri: {pads_arg}"); sys.exit(1)
+    if swap_pads and len(raw_sel) >= 2: raw_sel[0], raw_sel[1] = raw_sel[1], raw_sel[0]
+    used = {x for x in raw_sel if x >= 0}
+    pad_sel = []
+    for idx in range(players):
+        if idx < len(raw_sel):
+            pad_sel.append(raw_sel[idx])
+        else:
+            nxt = next((k for k in range(len(pads)) if k not in used), -1)
+            pad_sel.append(nxt)
+            if nxt >= 0:
+                used.add(nxt)
+elif swap_pads and players >= 2:
+    pad_sel = [1, 0] + list(range(2, players))
+else:
+    pad_sel = list(range(players))
+
+_nn_p = [x for x in pad_sel[:players] if x >= 0]
+if len(set(_nn_p)) < len(_nn_p): print("  [UYARI] Ayni kol birden fazla oyuncuya atandi: " + str(pad_sel[:players]))
+if any(x >= len(pads) for x in _nn_p): print("  [UYARI] Bagli olmayan kol indeksi secildi: " + str(pad_sel[:players]))
+prof_names = cfg.get("profiles", ["Player1", "Player2", "Player3", "Player4"])
+proton_path = ""
+if not native:
+    proton_name = cfg.get("proton", "Proton-CachyOS Latest-x86_64_v3") or "Proton-CachyOS Latest-x86_64_v3"
+    proton_path = proton_name if os.path.isabs(proton_name) else os.path.expanduser(f"~/.local/share/lutris/runners/wine/{proton_name}")
+    if not os.path.isdir(proton_path):
+        wine_root = os.path.expanduser("~/.local/share/lutris/runners/wine")
+        cands = [os.path.join(wine_root, x) for x in ("Proton-GE Latest", "Proton-CachyOS Latest-x86_64_v3", "GDK-Proton11-17")]
+        if os.path.isdir(wine_root):
+            cands += [os.path.join(wine_root, d) for d in sorted(os.listdir(wine_root)) if "proton" in d.lower()]
+        proton_path = next((d for d in cands if os.path.isdir(d)), proton_path)
+
+use_netns = bool(cfg.get("netns", False)) if netns_ovr is None else netns_ovr
+g_disp = cfg.get("name", slug)
+arch_lbl = cfg.get("arch", "x64")
+mode_lbl = f"Native ({arch_lbl})" if native else f"Proton: {os.path.basename(proton_path)}"
+print(f"[split-run] {g_disp} | {players} oyuncu | {mode_lbl} | Kollar: {len(pads)}")
+warn_low_ram(players, native)
+
+cmds_to_launch = []
+seed_pfx = cfg.get("seed_prefix", "")
+game_dir_cfg = os.path.join(base, "games", slug)
+shared_overlay = os.path.join(game_dir_cfg, "overlay")
+appid = cfg.get("steam_appid")
+gb_mode = cfg.get("goldberg_mode", "none")
+
+try:
+    for i in range(players):
+        slot = i + 1
+        gspid_f = os.path.join(sdir, f"gspid-{slug}-{slot}")
+        if os.path.exists(gspid_f): os.remove(gspid_f)
+        pname = prof_names[i] if i < len(prof_names) else f"Oyuncu{slot}"
+        steamid = stable_steamid(pname)
+        pad_i = pad_sel[i] if i < len(pad_sel) else i
+        pad_sig = ""; pad_ev = ""
+        if 0 <= pad_i < len(pads):
+            pe, pj, pn = pads[pad_i]["event"], pads[pad_i]["js"], pads[pad_i]["name"]
+            pad_sig = pads[pad_i].get("sig", "")
+            pad_ev = pe
+            print(f"  P{slot} ({pname}) <- {pe} / {pj} ({pn})")
+        else:
+            print(f"  P{slot} ({pname}) <- kol atanmadi")
+
+        prof_dir = os.path.join(base, "profiles", pname)
+        windata = os.path.join(prof_dir, "windata")
+        linux_home = os.path.join(prof_dir, "linuxdata", "home")
+        gse_dir = os.path.join(prof_dir, "steam")
+        upperdir = os.path.join(prof_dir, "gamesaves", slug)
+        os.makedirs(os.path.join(gse_dir, "settings"), exist_ok=True)
+        os.makedirs(upperdir, exist_ok=True)
+        sync_user_ini(os.path.join(gse_dir, "settings", "configs.user.ini"), pname, steamid)
+
+        p_ovl = os.path.join(game_dir_cfg, f"overlay_p{slot}")
+        if os.path.isdir(p_ovl):
+            for r_e, _, f_e in os.walk(p_ovl):
+                for fn_e in f_e:
+                    if fn_e.lower() == "nemirtingasepicemu.json":
+                        try:
+                            eu = json.load(open(os.path.join(r_e, fn_e), encoding="utf-8")).get("EOSEmu", {}).get("User", {}).get("UserName", "")
+                            if eu and eu != pname:
+                                print(f"  [UYARI] P{slot} EOS adi ({eu}) != {pname}. Gerekirse: split-upgrade {slug}")
+                        except Exception: pass
+                        break
+
+        pfx = ""
+        if native:
+            for sub in (".local/share/GSE Saves/settings", ".local/state", ".config", ".cache", ".steam/sdk32", ".steam/sdk64"):
+                os.makedirs(os.path.join(linux_home, sub), exist_ok=True)
+            sync_user_ini(os.path.join(linux_home, ".local/share/GSE Saves/settings/configs.user.ini"), pname, steamid)
+        else:
+            for sub in ("AppData/Local/Temp", "AppData/LocalLow", "AppData/Roaming/GSE Saves/settings", "Documents", "Saved Games", "Desktop"):
+                os.makedirs(os.path.join(windata, sub), exist_ok=True)
+            sync_user_ini(os.path.join(windata, "AppData/Roaming/GSE Saves/settings/configs.user.ini"), pname, steamid)
+            pfx = os.path.join(base, "prefixes", slug, f"p{slot}")
+            if not os.path.isdir(pfx):
+                os.makedirs(os.path.dirname(pfx), exist_ok=True)
+                try:
+                    if seed_pfx and os.path.isdir(seed_pfx):
+                        print(f"  P{slot} prefix klonlaniyor ({seed_pfx})...")
+                        subprocess.run(["cp", "-a", "--reflink=auto", seed_pfx, pfx], check=True)
+                        lk = os.path.join(pfx, "pfx.lock")
+                        if os.path.exists(lk): os.remove(lk)
+                    else:
+                        print(f"  P{slot} temiz prefix olusturuluyor...")
+                        e_init = os.environ.copy()
+                        e_init["WINEPREFIX"] = pfx; e_init["PROTONPATH"] = proton_path; e_init["PROTON_VERB"] = "run"; e_init["GAMEID"] = "umu-default"
+                        if cfg.get("wow64", True): e_init["PROTON_USE_WOW64"] = "1"
+                        wb = subprocess.run([umu_bin, "wineboot", "-u"], env=e_init, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                        if wb.returncode != 0:
+                            print(f"  [UYARI] P{slot} wineboot cikis={wb.returncode}: {wb.stderr.strip()}")
+                            if not os.path.isdir(os.path.join(pfx, "drive_c")):
+                                raise RuntimeError(f"P{slot} prefix drive_c olusmadi")
+                except Exception:
+                    shutil.rmtree(pfx, ignore_errors=True)
+                    raise
+            su_dir = os.path.join(pfx, "drive_c", "users", "steamuser")
+            if os.path.islink(su_dir): os.remove(su_dir)
+            if os.path.isdir(os.path.join(pfx, "drive_c", "users")) and not os.path.isdir(su_dir):
+                os.makedirs(su_dir, exist_ok=True)
+            if i == 0 and use_netns and os.path.isfile(os.path.join(proton_path, "toolmanifest.vdf")): 
+                tm_txt = open(os.path.join(proton_path, "toolmanifest.vdf"), encoding="utf-8", errors="ignore").read()
+                m_rt = re.search("require_tool_appid" + chr(34) + "[ " + chr(9) + "]+" + chr(34) + "([0-9]+)", tm_txt)
+                rt_map = {"1391110": "steamrt2", "1628350": "steamrt3", "4183110": "steamrt4"}
+                rt_dir = rt_map.get(m_rt.group(1)) if m_rt else None
+                rt_root = os.path.expanduser(f"~/.local/share/umu/{rt_dir}") if rt_dir else ""
+                rt_ok = bool(rt_dir) and os.path.isfile(os.path.join(rt_root, "mtree.txt.gz")) and (rt_dir != "steamrt4" or any(fn.startswith("steamrt4_platform_") for fn in os.listdir(rt_root)))
+                if rt_dir and not rt_ok:
+                    print(f"  [split-run] {rt_dir} runtime eksik, netns oncesi kuruluyor...")
+                    e_rt = os.environ.copy()
+                    e_rt["WINEPREFIX"] = pfx; e_rt["PROTONPATH"] = proton_path; e_rt["PROTON_VERB"] = "run"; e_rt["GAMEID"] = "umu-default"
+                    if cfg.get("wow64", True): e_rt["PROTON_USE_WOW64"] = "1"
+                    subprocess.run([umu_bin, "wineboot", "-u"], env=e_rt, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        sys_dirs = {"/", "/bin", "/sbin", "/usr", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt"}
+        no_ovl = bool(cfg.get("no_overlay", False)) or os.path.abspath(gameroot) in sys_dirs
+        if no_ovl:
+            mnt = ""; exe_mnt = exe_orig
+            cwd_mnt = linux_home if (native and os.path.abspath(gameroot) in sys_dirs) else gameroot
+        else:
+            mnt = os.path.join(base, "tmp", slug, f"game-{i}")
+            wrk = os.path.join(base, "tmp", slug, f"work-{i}")
+            if os.path.ismount(mnt):
+                raise RuntimeError(f"{mnt} zaten mountlu! Once split-stop calistirin.")
+            os.makedirs(mnt, exist_ok=True); os.makedirs(wrk, exist_ok=True)
+            lowers = [d for d in (p_ovl, shared_overlay, gameroot) if os.path.isdir(d)]
+            lower_str = ":".join(lowers)
+            subprocess.run(["fuse-overlayfs", "-o", f"lowerdir={lower_str}", "-o", f"upperdir={upperdir}", "-o", f"workdir={wrk}", mnt], check=True)
+            exe_mnt = os.path.join(mnt, rel_exe)
+            cwd_mnt = os.path.dirname(exe_mnt)
+
+        iw, ih, ow, oh, stretch = inst_res(i)
+        extra_args = fmt_args(cfg.get("args", ""), iw, ih, ow, oh, slot)
+
+        env_d = dict(cfg.get("env", {}))
+        env_d["SPLIT_SESSION"] = "1"
+        env_d["SPLIT_GAME"] = slug
+        if not native:
+            env_d["WINEPREFIX"] = pfx
+            env_d["PROTONPATH"] = proton_path
+            env_d["PROTON_VERB"] = str(cfg.get("proton_verb", "waitforexitandrun"))
+            env_d.setdefault("GAMEID", str(cfg.get("umu_gameid") or (f"umu-{appid}" if appid else "umu-default")))
+            if use_netns:
+                env_d["UMU_RUNTIME_UPDATE"] = "0"
+                env_d.setdefault("UMU_HTTP_TIMEOUT", "1")
+                env_d.setdefault("UMU_HTTP_RETRIES", "0")
+            if cfg.get("wow64", True): env_d["PROTON_USE_WOW64"] = "1"
+
+        gb_root_res = resolve_goldberg_root()
+        gb_win = cfg.get("goldberg_win_dir") or os.path.join(gb_root_res, "steamclient_experimental")
+        if not os.path.isdir(gb_win): gb_win = os.path.join(gb_root_res, "steamclient_experimental")
+        gb_lin = cfg.get("goldberg_linux_dir") or os.path.join(gb_root_res, "releaselinux", "regular")
+        if not os.path.isdir(gb_lin): gb_lin = os.path.join(gb_root_res, "releaselinux", "regular")
+        gse_app = ""; sc_ld_dir = ""
+        coldclient_fp = ""
+        launch_exe = exe_mnt
+        launch_args = extra_args
+        if gb_mode in ("dll", "steamclient"):
+            env_d["GseSavePath"] = gse_dir if native else to_win_path(gse_dir)
+            env_d["SteamAppUser"] = pname
+            env_d["SteamUser"] = pname
+            if appid:
+                env_d["SteamAppId"] = str(appid); env_d["SteamGameId"] = str(appid); env_d["SteamOverlayGameId"] = str(appid)
+            if gb_mode == "steamclient":
+                gse_app = cfg.get("gse_app_path", os.path.join(game_dir_cfg, "goldberg_data"))
+                if native:
+                    if os.path.isdir(gse_app): env_d["GseAppPath"] = gse_app; env_d["SteamPath"] = gse_app
+                    env_d["SteamClientLaunch"] = "1"; env_d["SteamEnv"] = "1"
+                    sc_ld_dir = os.path.join(game_dir_cfg, "goldberg_steamclient", cfg.get("arch", "x64"))
+                else:
+                    env_d["PROTON_DISABLE_LSTEAMCLIENT"] = "1"
+                    for _sk in ("UMU_USE_STEAM", "SteamClientLaunch", "SteamEnv"):
+                        env_d.pop(_sk, None)
+                    if os.path.isdir(gse_app): env_d["GseAppPath"] = to_win_path(gse_app)
+                    loader_cands = ("steamclient_loader_x64.exe",) if exe_is_64 else ("steamclient_loader_x32.exe", "steamclient_loader_x86.exe")
+                    loader_nm = next((nm for nm in loader_cands if os.path.isfile(os.path.join(gb_win, nm))), "")
+                    if loader_nm:
+                        coldclient_fp = os.path.join(sdir, f"coldclient-{slug}-{slot}.ini")
+                        bs = chr(92)
+                        cc_lines = [
+                            "[SteamClient]",
+                            f"Exe={to_win_path(exe_mnt)}",
+                            f"ExeRunDir={to_win_path(cwd_mnt)}",
+                            f"ExeCommandLine={subprocess.list2cmdline(extra_args)}",
+                            f"AppId={appid or 480}",
+                            "SteamClientDll=C:" + bs + "Program Files (x86)" + bs + "Steam" + bs + "steamclient.dll",
+                            "SteamClient64Dll=C:" + bs + "Program Files (x86)" + bs + "Steam" + bs + "steamclient64.dll",
+                            "[Injection]",
+                            "ForceInjectSteamClient=0",
+                            "ForceInjectGameOverlayRenderer=0",
+                            "IgnoreInjectionError=1",
+                            "IgnoreLoaderArchDifference=0",
+                            "[Persistence]",
+                            "Mode=0",
+                        ]
+                        open(coldclient_fp, "w", encoding="utf-8").write(chr(10).join(cc_lines) + chr(10))
+                        launch_exe = os.path.join(pfx, "drive_c", "Program Files (x86)", "Steam", loader_nm)
+                        launch_args = []
+
+        h_ro = list(cfg.get("host_ro_binds", []))
+        h_rw = list(cfg.get("host_binds", []))
+        if native:
+            real_h = os.path.expanduser("~")
+            if no_ovl and os.path.abspath(exe_orig).startswith(real_h + os.sep) and os.path.abspath(gameroot) != os.path.abspath(real_h):
+                if cfg.get("rw_gameroot", False):
+                    if gameroot not in h_rw: h_rw.append(gameroot)
+                elif gameroot not in h_ro:
+                    h_ro.append(gameroot)
+            if sc_ld_dir and os.path.isdir(sc_ld_dir) and sc_ld_dir not in h_ro:
+                h_ro.append(sc_ld_dir)
+
+        inst_cfg = {
+            "slot": slot, "pad_idx": pad_i, "pad_sig": pad_sig, "pad_event": pad_ev,
+            "use_gamescope": use_gs, "native": native, "arch": cfg.get("arch", "x64"),
+            "iw": iw, "ih": ih, "ow": ow, "oh": oh, "stretch": stretch, "scaler": cfg.get("scaler", ""),
+            "grab_cursor": bool(cfg.get("grab_cursor", False)),
+            "sony_xinput": bool(cfg.get("sony_xinput", True)),
+            "isolate_tmp": bool(cfg.get("isolate_tmp", False)),
+            "isolate_dbus": (bool(cfg.get("isolate_dbus", False)) if iso_dbus_ovr is None else iso_dbus_ovr),
+            "expose_wayland": (bool(cfg.get("expose_wayland", False)) if exp_wl_ovr is None else exp_wl_ovr),
+            "isolate_dev": (bool(cfg.get("isolate_dev", False)) if iso_dev_ovr is None else iso_dev_ovr),
+            "fps_limit": int(cfg.get("fps_limit", 60)), "vkbasalt": bool(cfg.get("vkbasalt", True)), "mangohud_af": int(cfg.get("mangohud_af", 16)),
+            "prefix": pfx, "windata": windata, "linux_home": linux_home, "mount_dir": mnt, "cwd": cwd_mnt,
+            "gse_dir": gse_dir, "gse_app": gse_app if (gb_mode == "steamclient" and os.path.isdir(gse_app)) else "",
+            "steamclient_ld_dir": sc_ld_dir, "host_ro_binds": h_ro, "host_binds": h_rw,
+            "goldberg_mode": gb_mode, "netns": use_netns,
+            "goldberg_win_dir": gb_win, "goldberg_linux_dir": gb_lin,
+            "coldclient_ini": coldclient_fp, "env": env_d,
+        }
+        open(os.path.join(sdir, f"inst-{slug}-{slot}.json"), "w").write(json.dumps(inst_cfg))
+        child_env = os.environ.copy()
+        child_env["SPLIT_GAME"] = slug
+        base_cmd = [wrap_bin, str(slot), launch_exe] + launch_args if native else [wrap_bin, str(slot), umu_bin, launch_exe] + launch_args
+        cmds_to_launch.append((slot, cwd_mnt, child_env, base_cmd))
+except Exception:
+    subprocess.run([stop_bin, slug], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    raise
+
+launched_procs = []
+for idx, (slot, cwd_mnt, child_env, cmd) in enumerate(cmds_to_launch):
+    logf = open(os.path.join(sdir, f"{slug}.p{slot}.log"), "w")
+    pr = subprocess.Popen(cmd, cwd=cwd_mnt, env=child_env, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+    launched_procs.append((slot, pr))
+    logf.close()
+    if idx < len(cmds_to_launch) - 1:
+        time.sleep(float(cfg.get("pause_between_starts", 1.0)))
+
+gs_pids = []
+if use_gs:
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline:
+        cur_pids = []
+        for slot, _pr in launched_procs:
+            gf = os.path.join(sdir, f"gspid-{slug}-{slot}")
+            if os.path.isfile(gf):
+                val = open(gf).read().strip()
+                if val.isdigit(): cur_pids.append(val)
+        if cur_pids: gs_pids = cur_pids
+        if len(cur_pids) == len(launched_procs):
+            break
+        if any(pr.poll() is not None for _, pr in launched_procs):
+            break
+        time.sleep(0.1)
+
+if use_gs and not gs_pids:
+    print("  [UYARI] gamescope PID alinamadi; diger pencereleri (ornek: harici pencere) etkilememek icin split-tile atlandi.")
+else:
+    tile_cmd = [tile_bin, "--players", str(players), "--vertical" if vertical_2p else "--horizontal"]
+    if force_split:
+        tile_cmd.append("--split")
+    if use_gs and gs_pids:
+        tile_cmd += ["--pids", ",".join(gs_pids)]
+    if not use_gs:
+        stem = os.path.splitext(exe_name)[0].lower()
+        if stem: tile_cmd += ["--match", stem]
+        if exe_name.lower() != stem: tile_cmd += ["--match", exe_name.lower()]
+    subprocess.run(tile_cmd)
+try: fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN); lock_f.close()
+except Exception: pass
+
+if wait_mode:
+    def on_sig(signum, frame):
+        if os.path.exists(sess_file) and open(sess_file).read().strip() == sid:
+            subprocess.run([stop_bin, slug], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_sig)
+    signal.signal(signal.SIGINT, on_sig)
+    print(f"[split-run] Calisiyor (Lutris/bekleme modu). (Log: {sdir}/{slug}.*.log)", flush=True)
+    run_reaper(slug, exe_name, sid, use_gs, native, players, len(gs_pids))
+else:
+    rf = open(os.path.join(sdir, f"{slug}.reaper.log"), "w")
+    subprocess.Popen([os.path.abspath(__file__), "--reaper", slug, exe_name, sid, "1" if use_gs else "0", "1" if native else "0", str(players), str(len(gs_pids))], stdin=subprocess.DEVNULL, stdout=rf, stderr=subprocess.STDOUT, start_new_session=True)
+    rf.close()
+    print(f"[split-run] Hazir! Kapatinca KWin + mount + surecler otomatik temizlenecek. (Log: {sdir}/{slug}.*.log)")

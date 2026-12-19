@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+import glob, json, os, re, shutil, signal, subprocess, sys, time
+
+args = sys.argv[1:]
+if "-h" in args or "--help" in args:
+    print("Kullanim: split-stop [oyun-slug]")
+    sys.exit(0)
+if any(a.startswith("-") for a in args) or len(args) > 1:
+    print("HATA: Gecersiz arguman. Kullanim: split-stop [oyun-slug]")
+    sys.exit(1)
+
+slug = args[0] if len(args) == 1 else None
+if slug is not None:
+    if not slug or slug.startswith(".") or ".." in slug or not re.match("^[A-Za-z0-9._-]+$", slug):
+        print(f"HATA: Gecersiz oyun slug: {slug}")
+        sys.exit(1)
+
+rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+sdir = os.path.join(rt, "split-run")
+tile_bin = os.path.expanduser("~/.local/bin/split-tile")
+base_dir = os.path.expanduser("~/.local/share/split-screen")
+tmp_base = os.path.join(base_dir, "tmp")
+os.makedirs(tmp_base, exist_ok=True)
+tmp_real = os.path.realpath(tmp_base)
+
+if slug:
+    target_tmp = os.path.join(tmp_base, slug)
+    target_real = os.path.realpath(target_tmp)
+    if os.path.commonpath([target_real, tmp_real]) != tmp_real or target_real == tmp_real:
+        print(f"HATA: Temizleme yolu sinir disinda: {target_real}")
+        sys.exit(1)
+else:
+    target_tmp = tmp_base
+    target_real = tmp_real
+
+mnt_prefixes = tuple(dict.fromkeys([target_tmp.rstrip(os.sep) + os.sep, target_real.rstrip(os.sep) + os.sep]))
+debug = os.environ.get("SPLIT_DEBUG") == "1"
+skip_comm = {"lutris", "fish", "zsh", "konsole", "kwin_wayland", "systemd", "fuse-overlayfs", "fusermount3"}
+skip_scripts = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui"}
+phase1_skip = {"wineserver", "split-netexec", "bwrap", "srt-bwrap", "pv-adverb", "gamescope", "gamescopereaper", "sudo", "game-performance", "systemd-inhibit", "powerprofilesctl", "tlpctl", "game-performanc", "powerprofilesct"}
+
+def is_reaper_proc(pid, target_slug=None):
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+        parts = [x.decode("utf-8", "ignore") for x in raw.split(bytes([0])) if x]
+        if "--reaper" not in parts or not any(os.path.basename(a) == "split-run" for a in parts[:3]):
+            return False
+        return True if not target_slug else (target_slug in parts)
+    except Exception:
+        return False
+
+if os.path.isdir(sdir):
+    mypid = os.getpid(); ppid = os.getppid()
+    rpids = glob.glob(os.path.join(sdir, f"{slug}.reaper.pid")) if slug else glob.glob(os.path.join(sdir, "*.reaper.pid"))
+    for rpf in rpids:
+        r_slug = os.path.basename(rpf)[:-11] if os.path.basename(rpf).endswith(".reaper.pid") else slug
+        try:
+            rp = int(open(rpf).read().strip())
+            if rp not in (mypid, ppid) and is_reaper_proc(rp, r_slug):
+                os.kill(rp, signal.SIGTERM)
+        except Exception as e:
+            if debug: sys.stderr.write(f"[split-stop debug] reaper kill: {e}" + chr(10))
+        try: os.remove(rpf)
+        except Exception: pass
+    sess_list = [os.path.join(sdir, f"{slug}.session")] if slug else glob.glob(os.path.join(sdir, "*.session"))
+    for sf in sess_list:
+        if os.path.exists(sf):
+            try: os.remove(sf)
+            except Exception: pass
+
+def find_pids(include_wineserver=True):
+    targets = set(); mypid = os.getpid(); ppid = os.getppid(); errs = 0
+    for proc_p in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            pid = int(proc_p.split("/")[2])
+            if pid == mypid or pid == ppid: continue
+            comm = open(f"/proc/{pid}/comm").read().strip().lower()
+            if comm in skip_comm: continue
+            raw_cmd = open(proc_p, "rb").read()
+            parts = [x.decode("utf-8", "ignore") for x in raw_cmd.split(bytes([0])) if x]
+            if parts and os.path.basename(parts[0]).lower() in ("fuse-overlayfs", "fusermount3"): continue
+            if any(os.path.basename(a).lower() in skip_scripts for a in parts[:4]): continue
+            if not include_wineserver and (comm in phase1_skip or any(os.path.basename(a).lower() in phase1_skip for a in parts[:3])):
+                continue
+            env_map = {}
+            try:
+                env_raw = open(f"/proc/{pid}/environ", "rb").read().decode("utf-8", "ignore")
+                for kv in env_raw.split(chr(0)):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1); env_map[k] = v
+            except PermissionError:
+                pass
+            if comm in ("bash", "sh") and env_map.get("SPLIT_SESSION") != "1":
+                continue
+            if env_map.get("SPLIT_SESSION") == "1":
+                if not slug or env_map.get("SPLIT_GAME") == slug:
+                    targets.add(pid); continue
+            cmd = " ".join(parts)
+            if any(pref in cmd for pref in mnt_prefixes): targets.add(pid)
+            elif any(os.path.basename(a).lower() == "split-netexec" for a in parts[:3]):
+                ev_pat = re.compile(f"^env-{re.escape(slug)}-[0-9]+[.]json$" if slug else "^env-.+-[0-9]+[.]json$")
+                if any(ev_pat.match(os.path.basename(a)) for a in parts[1:6]): targets.add(pid)
+        except (ProcessLookupError, FileNotFoundError, PermissionError):
+            pass
+        except Exception as e:
+            errs += 1
+            if debug: sys.stderr.write(f"[split-stop debug] find_pids: {e}" + chr(10))
+    if debug and errs: sys.stderr.write(f"[split-stop debug] atlanan hata sayisi={errs}" + chr(10))
+    return sorted(targets)
+
+def find_fuse_pids():
+    out = []
+    for proc_p in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            pid = int(proc_p.split("/")[2])
+            parts = [x.decode("utf-8", "ignore") for x in open(proc_p, "rb").read().split(bytes([0])) if x]
+            cmd_s = " ".join(parts)
+            if parts and os.path.basename(parts[0]).lower() == "fuse-overlayfs" and any(pref in cmd_s for pref in mnt_prefixes):
+                out.append(pid)
+        except Exception: pass
+    return out
+
+def has_other_live_split():
+    if not slug: return False
+    for proc_p in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            pid = int(proc_p.split("/")[2])
+            comm = open(f"/proc/{pid}/comm").read().strip().lower()
+            if comm in skip_comm: continue
+            parts = [x.decode("utf-8", "ignore") for x in open(proc_p, "rb").read().split(bytes([0])) if x]
+            if any(os.path.basename(a).lower() in skip_scripts for a in parts[:4]): continue
+            env_kv = open(f"/proc/{pid}/environ", "rb").read().decode("utf-8", "ignore").split(chr(0))
+            if "SPLIT_SESSION=1" in env_kv and any(kv.startswith("SPLIT_GAME=") and kv.split("=", 1)[1] != slug for kv in env_kv):
+                return True
+        except Exception: pass
+    return False
+
+pids = find_pids(False)
+if pids:
+    print(f"[split-stop] Surecler kapatiliyor: {pids}")
+    for pid in pids:
+        try: os.kill(pid, signal.SIGTERM)
+        except Exception: pass
+    for _ in range(30):
+        time.sleep(0.2)
+        if not find_pids(False): break
+    for pid in find_pids(False):
+        try: os.kill(pid, signal.SIGKILL)
+        except Exception: pass
+
+ws_pids = find_pids(True)
+if ws_pids:
+    for _ in range(15):
+        time.sleep(0.2)
+        ws_pids = find_pids(True)
+        if not ws_pids: break
+if ws_pids:
+    for pid in ws_pids:
+        try: os.kill(pid, signal.SIGTERM)
+        except Exception: pass
+    for _ in range(15):
+        time.sleep(0.2)
+        if not find_pids(True): break
+    for pid in find_pids(True):
+        try: os.kill(pid, signal.SIGKILL)
+        except Exception: pass
+
+other_live = has_other_live_split()
+if os.path.exists(tile_bin) and (not slug or not other_live):
+    subprocess.run([tile_bin, "--unload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def get_mounts(only_fuse=True):
+    out = []
+    try:
+        for line in open("/proc/mounts"):
+            parts = line.split()
+            if len(parts) >= 3:
+                if only_fuse and parts[2] != "fuse.fuse-overlayfs": continue
+                mp = parts[1].replace(chr(92) + "040", " ")
+                if any(mp.startswith(pref) or mp == pref.rstrip(os.sep) for pref in mnt_prefixes): out.append(mp)
+    except Exception: pass
+    return out
+
+used_lazy = False
+for mp in sorted(get_mounts(True), reverse=True):
+    unmounted = False
+    for _ in range(5):
+        r = subprocess.run(["fusermount3", "-u", mp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0: unmounted = True; break
+        time.sleep(0.15)
+    if not unmounted:
+        r2 = subprocess.run(["fusermount3", "-uz", mp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r2.returncode == 0: used_lazy = True
+        else:
+            r3 = subprocess.run(["umount", "-l", mp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r3.returncode == 0: used_lazy = True
+
+for _ in range(20):
+    if not find_fuse_pids(): break
+    time.sleep(0.1)
+
+rem_mounts = get_mounts(False)
+rem_fuse = find_fuse_pids()
+active_mounts = set(rem_mounts)
+
+def has_mount_at_or_under(dp):
+    if os.path.ismount(dp) or dp in active_mounts: return True
+    pref = dp.rstrip(os.sep) + os.sep
+    return any(m.startswith(pref) for m in active_mounts)
+
+if os.path.isdir(target_tmp) and os.path.commonpath([os.path.realpath(target_tmp), tmp_real]) == tmp_real:
+    for root, dirs, _files in os.walk(target_tmp, topdown=True):
+        if has_mount_at_or_under(root) and any(d.startswith("game-") and (os.path.ismount(os.path.join(root, d)) or os.path.join(root, d) in active_mounts) for d in dirs):
+            dirs[:] = []; continue
+        keep = []
+        for d in dirs:
+            dp = os.path.join(root, d)
+            if os.path.ismount(dp) or dp in active_mounts: continue
+            if has_mount_at_or_under(dp): keep.append(d)
+            else:
+                try: shutil.rmtree(dp)
+                except Exception: pass
+        dirs[:] = keep
+    if slug and not has_mount_at_or_under(target_tmp):
+        try:
+            if not os.listdir(target_tmp): os.rmdir(target_tmp)
+        except Exception: pass
+
+def belongs_to_slug(fp, target_slug):
+    try:
+        d = json.load(open(fp))
+        if isinstance(d, dict):
+            if d.get("SPLIT_GAME") == target_slug: return True
+            if isinstance(d.get("env"), dict) and d["env"].get("SPLIT_GAME") == target_slug: return True
+    except Exception: pass
+    return False
+
+if os.path.isdir(sdir):
+    inst_re = re.compile(f"^(inst|env)-{re.escape(slug)}-[0-9]+[.]json$") if slug else None
+    sess_re = re.compile(f"^{re.escape(slug)}[.](session|reaper[.]pid)$") if slug else None
+    cold_re = re.compile(f"^coldclient-{re.escape(slug)}-[0-9]+[.]ini$") if slug else None
+    gspid_re = re.compile(f"^gspid-{re.escape(slug)}-[0-9]+$") if slug else None
+    for fn in os.listdir(sdir):
+        fp = os.path.join(sdir, fn)
+        if os.path.isdir(fp) and not os.path.islink(fp):
+            ct_re = re.compile(f"^(cc|tmp)-{re.escape(slug)}-[0-9]+$") if slug else None
+            if (not slug and fn.startswith(("cc-", "tmp-"))) or (ct_re is not None and ct_re.match(fn)):
+                try: shutil.rmtree(fp)
+                except Exception: pass
+            continue
+        if fn.endswith(".log"): continue
+        rm = False
+        if not slug:
+            rm = fn in ("tile.js", "tile_state.json") or fn.startswith(("inst-", "env-", "coldclient-", "gspid-")) or fn.endswith((".session", ".reaper.pid"))
+        elif sess_re is not None and inst_re is not None and cold_re is not None and gspid_re is not None and (sess_re.match(fn) or inst_re.match(fn) or cold_re.match(fn) or gspid_re.match(fn)): rm = True
+        elif fn in ("tile.js", "tile_state.json") and not other_live: rm = True
+        elif (fn.startswith("inst-") or fn.startswith("env-")) and fn.endswith(".json") and belongs_to_slug(fp, slug): rm = True
+        if rm:
+            try: os.remove(fp)
+            except Exception: pass
+
+uid = os.getuid()
+tmp_glob = f"/tmp/split-tmp-{uid}-{slug}-*" if slug else f"/tmp/split-tmp-{uid}-*"
+rt_glob = f"/tmp/split-rt-{uid}-{slug}-*" if slug else f"/tmp/split-rt-{uid}-*"
+cc_glob = f"/tmp/split-cc-{uid}-{slug}-*" if slug else f"/tmp/split-cc-{uid}-*"
+tmp_pat = re.compile(f"^split-(tmp|rt|cc)-{uid}-{re.escape(slug)}-[0-9]+$") if slug else None
+for st_dir in glob.glob(tmp_glob) + glob.glob(rt_glob) + glob.glob(cc_glob):
+    if tmp_pat and not tmp_pat.match(os.path.basename(st_dir)): continue
+    if os.path.isdir(st_dir) and not os.path.islink(st_dir):
+        try: shutil.rmtree(st_dir)
+        except Exception: pass
+
+if rem_mounts or rem_fuse:
+    print(f"[split-stop] HATA: Acik mount/fuse kaldi: mounts={rem_mounts} fuse={rem_fuse}")
+    sys.exit(1)
+if used_lazy:
+    print("[split-stop] UYARI: Lazy unmount kullanildi; baglanti dusuruldu ancak arka plan cikisi suruyor olabilir.")
+else:
+    print("[split-stop] Temizlik tamam.")

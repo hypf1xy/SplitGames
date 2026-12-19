@@ -1,0 +1,14 @@
+[Unit]
+Description=Split-Screen Evrensel LAN & Loopback Koprusu (EOS + Goldberg)
+Requires=split-net.service
+After=split-net.service
+PartOf=split-net.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/sbin/split-lan-relay
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

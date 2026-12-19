@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+import os, sys
+gui_dir = os.path.expanduser("~/.local/share/split-screen/gui")
+if gui_dir not in sys.path: sys.path.insert(0, gui_dir)
+import main_window  # ty: ignore[import-not-found]
+main_window.run_app()

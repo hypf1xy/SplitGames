@@ -1,0 +1,114 @@
+#!/usr/bin/bash
+set -e
+
+STATE_DIR="/run/split-net"
+FORCE=0
+CMD="${1:-start}"
+if [[ "${2:-}" == "--force" ]]; then
+  FORCE=1
+fi
+
+has_active_pids() {
+  local i pids
+  for i in 1 2 3 4; do
+    pids="$(ip netns pids "split-p$i" 2>/dev/null || true)"
+    if [[ -n "$pids" ]]; then
+      echo "HATA: split-p$i icinde calisan surecler var ($pids); --force olmadan ag sifirlanmadi." >&2
+      return 0
+    fi
+  done
+  return 1
+}
+
+restore_host_state() {
+  if [[ -f "$STATE_DIR/prev_bridge_nf_iptables" ]]; then
+    local prev
+    prev="$(cat "$STATE_DIR/prev_bridge_nf_iptables" 2>/dev/null || true)"
+    if [[ "$prev" == "0" || "$prev" == "1" ]] && [[ -w /proc/sys/net/bridge/bridge-nf-call-iptables ]]; then
+      sysctl -q -w "net.bridge.bridge-nf-call-iptables=$prev" 2>/dev/null || true
+    fi
+    rm -f "$STATE_DIR/prev_bridge_nf_iptables"
+  fi
+  if [[ -f "$STATE_DIR/ufw_route_added" ]]; then
+    if command -v ufw >/dev/null 2>&1; then
+      ufw route delete allow in on br-split out on br-split >/dev/null 2>&1 || true
+    fi
+    rm -f "$STATE_DIR/ufw_route_added"
+  fi
+}
+
+cleanup() {
+  local i
+  for i in 1 2 3 4; do
+    ip netns del "split-p$i" 2>/dev/null || true
+    ip link del "veth-sp$i" 2>/dev/null || true
+  done
+  ip link del br-split 2>/dev/null || true
+  restore_host_state
+}
+
+case "$CMD" in
+  start|restart)
+    if [[ "$FORCE" -ne 1 ]] && has_active_pids; then
+      exit 1
+    fi
+    cleanup
+    mkdir -p "$STATE_DIR"
+    ip link add name br-split type bridge stp_state 0 forward_delay 0 mcast_snooping 0
+    ip addr add 10.200.1.254/24 brd 10.200.1.255 dev br-split
+    ip link set br-split up
+
+    ms="$(cat /sys/class/net/br-split/bridge/multicast_snooping 2>/dev/null || true)"
+    if [[ "$ms" != "0" ]]; then
+      echo "HATA: br-split multicast_snooping=0 ayarlanamadi (deger=$ms)" >&2
+      cleanup
+      exit 1
+    fi
+    if [[ -w /sys/class/net/br-split/bridge/nf_call_iptables ]]; then
+      echo 0 > /sys/class/net/br-split/bridge/nf_call_iptables 2>/dev/null || true
+    fi
+
+    if [[ -r /proc/sys/net/bridge/bridge-nf-call-iptables ]]; then
+      cur_bnf="$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || true)"
+      if [[ -n "$cur_bnf" && "$cur_bnf" != "0" ]]; then
+        printf '%s\n' "$cur_bnf" > "$STATE_DIR/prev_bridge_nf_iptables"
+        sysctl -q -w net.bridge.bridge-nf-call-iptables=0 2>/dev/null || true
+      fi
+    fi
+
+    for i in 1 2 3 4; do
+      ip netns add "split-p$i"
+      ip -n "split-p$i" link set lo up
+      ip link add "veth-sp$i" type veth peer name "sp$i" netns "split-p$i"
+      ip link set "veth-sp$i" master br-split
+      ip link set "veth-sp$i" up
+      ip -n "split-p$i" addr add "10.200.1.$i/24" brd 10.200.1.255 dev "sp$i"
+      ip -n "split-p$i" link set "sp$i" up
+      ip -n "split-p$i" route replace 255.255.255.255/32 dev "sp$i" 2>/dev/null || true
+      ip -n "split-p$i" route replace 224.0.0.0/4 dev "sp$i" 2>/dev/null || true
+      ip netns exec "split-p$i" sysctl -q -w net.ipv4.conf.lo.route_localnet=1
+      ip netns exec "split-p$i" sysctl -q -w net.ipv4.conf.all.route_localnet=1
+      for k in 1 2 3 4; do
+        ip netns exec "split-p$i" iptables -A INPUT -i lo -d "127.0.0.1$k" -j DROP 2>/dev/null || true
+      done
+    done
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+      if ! ufw status 2>/dev/null | grep -q "ALLOW FWD.*on br-split"; then
+        if ufw route allow in on br-split out on br-split >/dev/null 2>&1; then
+          : > "$STATE_DIR/ufw_route_added"
+        fi
+      fi
+    fi
+    ;;
+  stop)
+    if [[ "$FORCE" -ne 1 ]] && has_active_pids; then
+      exit 1
+    fi
+    cleanup
+    ;;
+  *)
+    echo "Kullanim: $0 {start|restart|stop} [--force]" >&2
+    exit 2
+    ;;
+esac

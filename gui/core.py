@@ -1,0 +1,369 @@
+import glob, json, os, re, shutil, sqlite3, subprocess, tempfile, time
+
+NL = chr(10)
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local/share/split-screen")
+GAMES_DIR = os.path.join(BASE, "games")
+PROFILES_DIR = os.path.join(BASE, "profiles")
+PREFIXES_DIR = os.path.join(BASE, "prefixes")
+TMP_DIR = os.path.join(BASE, "tmp")
+BACKUPS_DIR = os.path.join(BASE, "backups")
+PAD_ORDER_FILE = os.path.join(BASE, "pad_order.json")
+BIN_DIR = os.path.join(HOME, ".local/bin")
+LUTRIS_DIR = os.path.join(HOME, ".local/share/lutris")
+LUTRIS_DB = os.path.join(LUTRIS_DIR, "pga.db")
+LUTRIS_COVER = os.path.join(LUTRIS_DIR, "coverart")
+LUTRIS_BANNER = os.path.join(LUTRIS_DIR, "banners")
+LUTRIS_ICONS = os.path.join(LUTRIS_DIR, "icons")
+RUNNERS_WINE_DIR = os.path.join(LUTRIS_DIR, "runners/wine")
+XDG_RT = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SPLIT_RUN_DIR = os.path.join(XDG_RT, "split-run")
+GUI_CFG_PATH = os.path.join(HOME, ".config/split-gui/ui.json")
+BAGLAM_MD = os.path.join(HOME, "SplitScreen-Context.md")
+
+SKIP_COMM = {"lutris", "fish", "zsh", "konsole", "kwin_wayland", "systemd", "fuse-overlayfs", "fusermount3", "game-performance", "game-performanc", "systemd-inhibit", "powerprofilesctl", "powerprofilesct", "tlpctl"}
+SKIP_SCRIPTS = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui"}
+
+def resolve_goldberg_root():
+    eg = os.environ.get("SPLIT_GOLDBERG_DIR", "").strip()
+    if eg and os.path.isdir(eg): return eg
+    lg = os.path.join(BASE, "goldberg")
+    if os.path.isdir(lg): return lg
+    return os.path.join(BASE, "goldberg")
+
+def clean_env():
+    e = dict(os.environ)
+    if "LD_LIBRARY_PATH" in e:
+        lp = [x for x in e["LD_LIBRARY_PATH"].split(":") if x and "/lutris/runtime/" not in x]
+        if lp: e["LD_LIBRARY_PATH"] = ":".join(lp)
+        else: e.pop("LD_LIBRARY_PATH", None)
+    for k in ("SPLIT_SESSION", "SPLIT_GAME", "MANGOHUD", "MANGOHUD_CONFIG", "MANGOHUD_DLSYM", "ENABLE_VKBASALT", "ENABLE_GAMESCOPE_WSI", "LD_PRELOAD", "QT_QPA_PLATFORM", "QT_STYLE_OVERRIDE"):
+        e.pop(k, None)
+    return e
+
+def atomic_write_json(path, data):
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write(NL)
+        os.replace(tmp, path)
+    except Exception:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+
+def save_game_json(slug, data):
+    path = os.path.join(GAMES_DIR, slug + ".json")
+    if os.path.isfile(path):
+        os.makedirs(BACKUPS_DIR, exist_ok=True)
+        shutil.copy2(path, os.path.join(BACKUPS_DIR, slug + ".json.bak." + str(int(time.time()))))
+    clean = {k: v for k, v in data.items() if not str(k).startswith("_")}
+    atomic_write_json(path, clean)
+    return path
+
+def load_ui_cfg():
+    def_cfg = {"width": 1280, "height": 820, "hide_on_launch": False, "minimize_on_close": True, "log_open": False}
+    if os.path.isfile(GUI_CFG_PATH):
+        try:
+            d = json.load(open(GUI_CFG_PATH, encoding="utf-8"))
+            if isinstance(d, dict): def_cfg.update(d)
+        except Exception: pass
+    return def_cfg
+
+def save_ui_cfg(d):
+    try: atomic_write_json(GUI_CFG_PATH, d)
+    except Exception: pass
+
+def list_games():
+    out = []
+    if not os.path.isdir(GAMES_DIR): return out
+    for fp in sorted(glob.glob(os.path.join(GAMES_DIR, "*.json"))):
+        slug = os.path.basename(fp)[:-5]
+        try:
+            d = json.load(open(fp, encoding="utf-8"))
+            if isinstance(d, dict):
+                d["_slug"] = slug
+                d["_path"] = fp
+                out.append(d)
+        except Exception:
+            pass
+    out.sort(key=lambda x: str(x.get("name", x.get("_slug", ""))).lower())
+    return out
+
+def list_lutris_games():
+    if not os.path.isfile(LUTRIS_DB): return []
+    out = []
+    try:
+        con = sqlite3.connect("file:" + LUTRIS_DB + "?mode=ro", uri=True, timeout=5.0)
+    except Exception:
+        try: con = sqlite3.connect(LUTRIS_DB, timeout=5.0)
+        except Exception: return []
+    try:
+        rows = con.execute("SELECT id, name, slug, runner, configpath, installed FROM games ORDER BY name COLLATE NOCASE").fetchall()
+        for gid, name, slug, runner, cfgp, inst in rows:
+            sg = str(slug or "")
+            if "-split-screen" in sg: continue
+            out.append({"id": gid, "name": str(name or sg), "slug": sg, "runner": str(runner or ""), "configpath": str(cfgp or ""), "installed": bool(inst)})
+    except Exception:
+        pass
+    finally:
+        try: con.close()
+        except Exception: pass
+    return out
+
+def list_proton_runners():
+    if not os.path.isdir(RUNNERS_WINE_DIR): return []
+    dirs = [d for d in os.listdir(RUNNERS_WINE_DIR) if os.path.isdir(os.path.join(RUNNERS_WINE_DIR, d))]
+    dirs.sort(key=lambda x: (0 if "proton-cachyos" in x.lower() else (1 if "proton-ge" in x.lower() else (2 if "proton" in x.lower() else 3)), x.lower()))
+    return dirs
+
+def dir_size(path):
+    if not path or os.path.islink(path): return 0
+    if os.path.isfile(path):
+        try: return os.path.getsize(path)
+        except OSError: return 0
+    if not os.path.isdir(path): return 0
+    tot = 0
+    for r, _ds, fs in os.walk(path, followlinks=False):
+        for fn in fs:
+            fp = os.path.join(r, fn)
+            if not os.path.islink(fp):
+                try: tot += os.path.getsize(fp)
+                except OSError: pass
+    return tot
+
+def fmt_size(b):
+    if b >= 1024**3: return f"{b / 1024**3:.2f} GiB"
+    if b >= 1024**2: return f"{b / 1024**2:.1f} MiB"
+    if b >= 1024: return f"{b / 1024:.1f} KiB"
+    return str(b) + " B"
+
+def get_game_disk_usage(slug):
+    app_b = dir_size(os.path.join(GAMES_DIR, slug + ".json")) + dir_size(os.path.join(GAMES_DIR, slug)) + dir_size(os.path.join(PREFIXES_DIR, slug))
+    save_b = sum(dir_size(p) for p in glob.glob(os.path.join(PROFILES_DIR, "*", "gamesaves", slug)))
+    return app_b, save_b
+
+def find_artwork(slug, lutris_slug=""):
+    cands = [slug]
+    if lutris_slug and lutris_slug not in cands: cands.append(lutris_slug)
+    exts = (".jpg", ".jpeg", ".png", ".webp")
+    for sg in cands:
+        for ext in exts:
+            p = os.path.join(LUTRIS_COVER, sg + ext)
+            if os.path.isfile(p): return p, "cover"
+    for sg in cands:
+        for ext in exts:
+            p = os.path.join(LUTRIS_BANNER, sg + ext)
+            if os.path.isfile(p): return p, "banner"
+    for sg in cands:
+        for pat in (os.path.join(HOME, ".local/share/icons/hicolor/*/apps/lutris_" + sg + ".*"), os.path.join(LUTRIS_ICONS, sg + ".*")):
+            hits = sorted(glob.glob(pat))
+            if hits: return hits[-1], "icon"
+    return "", ""
+
+def get_monitors():
+    mons = []
+    try:
+        out = subprocess.check_output(["kscreen-doctor", "-o"], text=True, stderr=subprocess.DEVNULL, timeout=4)
+        out = re.sub(re.escape(chr(27) + chr(91)) + "[0-9;]*m", "", out)
+        en = False
+        for line in out.splitlines():
+            if line.startswith("Output:"): en = False
+            elif line.strip() == "enabled": en = True
+            elif en and "Geometry:" in line:
+                m = re.search("Geometry:[ ]*(-?[0-9]+),(-?[0-9]+)[ ]+([0-9]+)x([0-9]+)", line)
+                if m: mons.append(tuple(int(x) for x in m.groups()))
+    except Exception:
+        pass
+    if not mons: mons = [(0, 0, 1920, 1080)]
+    mons.sort(key=lambda g: g[0])
+    return mons
+
+def compute_layout(mons, players, vertical_2p=True, force_split=False, cfg=None):
+    cfg = cfg or {}
+    if not mons: mons = [(0, 0, 1920, 1080)]
+    mx, my, mw, mh = mons[0]
+    hw, hh = mw // 2, mh // 2
+    if players == 2 and len(mons) >= 2 and not force_split:
+        raw = [(mons[0][0], mons[0][1], mons[0][2], mons[0][3]), (mons[1][0], mons[1][1], mons[1][2], mons[1][3])]
+    elif players == 1:
+        raw = [(mx, my, mw, mh)]
+    elif players == 2 and vertical_2p:
+        raw = [(mx, my, hw, mh), (mx + hw, my, mw - hw, mh)]
+    elif players == 2:
+        raw = [(mx, my, mw, hh), (mx, my + hh, mw, mh - hh)]
+    elif players == 3:
+        raw = [(mx, my + hh, hw, mh - hh), (mx + hw, my + hh, mw - hw, mh - hh), (mx, my, mw, hh)]
+    else:
+        raw = [(mx, my, hw, hh), (mx + hw, my, mw - hw, hh), (mx, my + hh, hw, mh - hh), (mx + hw, my + hh, mw - hw, mh - hh)]
+    out = []
+    for idx, (x, y, ow, oh) in enumerate(raw):
+        iw, ih, stretch = ow, oh, False
+        wide = (ow * 10 >= oh * 25)
+        if cfg.get("stretch_wide", False) and wide:
+            iw, ih, stretch = max(1, ow // 2), oh, True
+        if cfg.get("lowres_600p", False) and oh < 600:
+            ih = 600
+            if cfg.get("stretch_wide", False) and wide: iw = int(round(600.0 * (ow / 2.0) / oh))
+            else: iw = min(ow, int(round(600.0 * ow / oh))) if ow >= 1280 else int(round(600.0 * ow / oh))
+            stretch = True
+        if players > 1 and cfg.get("force_16_9", False) and not (players == 2 and len(mons) >= 2 and not force_split):
+            iw = int(cfg.get("render_w", 1280))
+            ih = int(cfg.get("render_h", 720))
+            stretch = True
+        out.append({"slot": idx + 1, "x": x, "y": y, "w": ow, "h": oh, "iw": iw, "ih": ih, "stretch": stretch})
+    return out
+
+def get_pads():
+    wb = os.path.join(BIN_DIR, "split-wrap")
+    if not os.path.isfile(wb): return []
+    try:
+        out = subprocess.check_output([wb, "--list"], text=True, stderr=subprocess.DEVNULL, env=clean_env(), timeout=4)
+        d = json.loads(out)
+        return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+def get_active_sessions():
+    res = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit(): continue
+        try:
+            stat = open("/proc/" + d + "/stat").read().rsplit(") ", 1)[1].split()[0]
+            if stat == "Z": continue
+            comm = open("/proc/" + d + "/comm").read().strip().lower()
+            if comm in SKIP_COMM: continue
+            raw = open("/proc/" + d + "/cmdline", "rb").read()
+            parts = [x.decode("utf-8", "ignore") for x in raw.split(bytes([0])) if x]
+            if any(os.path.basename(a).lower() in SKIP_SCRIPTS for a in parts[:4]): continue
+            env_kv = open("/proc/" + d + "/environ", "rb").read().decode("utf-8", "ignore").split(chr(0))
+            if "SPLIT_SESSION=1" not in env_kv: continue
+            sg = ""
+            for kv in env_kv:
+                if kv.startswith("SPLIT_GAME="): sg = kv.split("=", 1)[1]; break
+            if sg:
+                info = res.setdefault(sg, {"pids": 0, "mounts": 0})
+                info["pids"] += 1
+        except Exception:
+            pass
+    tmp_pref = os.path.realpath(TMP_DIR).rstrip(os.sep) + os.sep
+    try:
+        for ln in open("/proc/mounts"):
+            ps = ln.split()
+            if len(ps) >= 3 and ps[2] == "fuse.fuse-overlayfs":
+                mp = ps[1].replace(chr(92) + "040", " ")
+                if mp.startswith(tmp_pref):
+                    rel = mp[len(tmp_pref):]
+                    sg = rel.split(os.sep, 1)[0]
+                    if sg:
+                        info = res.setdefault(sg, {"pids": 0, "mounts": 0})
+                        info["mounts"] += 1
+    except Exception:
+        pass
+    return res
+
+def get_mem_info():
+    tot = 0; avail = 0
+    try:
+        for ln in open("/proc/meminfo"):
+            if ln.startswith("MemTotal:"): tot = int(ln.split()[1])
+            elif ln.startswith("MemAvailable:"): avail = int(ln.split()[1])
+    except Exception: pass
+    return avail / (1024.0 * 1024.0), tot / (1024.0 * 1024.0)
+
+def get_service_states():
+    units = ["split-net.service", "split-lan-relay.service"]
+    out = {u: "unknown" for u in units}
+    try:
+        r = subprocess.run(["systemctl", "is-active"] + units, capture_output=True, text=True, timeout=3)
+        lines = [x.strip() for x in (r.stdout or "").splitlines()]
+        for u, st in zip(units, lines, strict=False): out[u] = st
+    except Exception: pass
+    return out
+
+def get_component_status():
+    gb = resolve_goldberg_root()
+    ms_p = "/sys/class/net/br-split/bridge/multicast_snooping"
+    ms = "none"
+    if os.path.isfile(ms_p):
+        try: ms = open(ms_p).read().strip()
+        except Exception: ms = "?"
+    return {
+        "Goldberg/nucleus": os.path.isdir(os.path.join(gb, "nucleus")),
+        "releaselinux": os.path.isfile(os.path.join(gb, "releaselinux/regular/x64/libsteam_api.so")),
+        "umu-run": os.path.isfile(os.path.join(LUTRIS_DIR, "runtime/umu/umu-run")) or bool(shutil.which("umu-run")),
+        "gamescope": os.path.isfile("/usr/bin/gamescope"),
+        "fuse-overlayfs": bool(shutil.which("fuse-overlayfs")),
+        "bwrap": bool(shutil.which("bwrap")),
+        "br_snooping": ms,
+    }
+
+def get_profiles_info():
+    out = []
+    if not os.path.isdir(PROFILES_DIR): return out
+    for nm in sorted(os.listdir(PROFILES_DIR)):
+        pd = os.path.join(PROFILES_DIR, nm)
+        if not os.path.isdir(pd): continue
+        sid = "-"
+        ini = os.path.join(pd, "steam/settings/configs.user.ini")
+        if os.path.isfile(ini):
+            try:
+                for ln in open(ini, encoding="utf-8-sig", errors="ignore"):
+                    st = ln.strip()
+                    if st.lower().startswith("account_steamid="): sid = st.split("=", 1)[1].strip(); break
+            except Exception: pass
+        gs_dir = os.path.join(pd, "gamesaves")
+        saves = sorted([x for x in os.listdir(gs_dir) if os.path.isdir(os.path.join(gs_dir, x))]) if os.path.isdir(gs_dir) else []
+        out.append({"name": nm, "steamid": sid, "saves": saves, "path": pd})
+    return out
+
+def get_log_files(slug):
+    out = []
+    if not slug or not os.path.isdir(SPLIT_RUN_DIR): return out
+    for i in (1, 2, 3, 4):
+        p = os.path.join(SPLIT_RUN_DIR, slug + ".p" + str(i) + ".log")
+        if os.path.isfile(p): out.append(("P" + str(i) + " · " + slug, p))
+    rp = os.path.join(SPLIT_RUN_DIR, slug + ".reaper.log")
+    if os.path.isfile(rp): out.append(("Reaper · " + slug, rp))
+    return out
+
+def read_log_tail(path, max_bytes=131072):
+    try:
+        sz = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if sz > max_bytes:
+                f.seek(sz - max_bytes)
+                return "... (son " + str(max_bytes // 1024) + " KiB) ..." + NL + f.read().decode("utf-8", "replace")
+            return f.read().decode("utf-8", "replace")
+    except Exception as e:
+        return "[Failed to read log: " + str(e) + "]"
+
+def build_launch_cmd(slug, players, vertical_2p, force_split, use_gs, netns_ovr=None, pads_override=None):
+    cmd = [os.path.join(BIN_DIR, "split-run"), slug, "--players", str(players)]
+    cmd.append("--vertical" if vertical_2p else "--horizontal")
+    if force_split: cmd.append("--split")
+    if not use_gs: cmd.append("--no-gamescope")
+    if netns_ovr is True: cmd.append("--netns")
+    elif netns_ovr is False: cmd.append("--no-netns")
+    if pads_override:
+        cmd += ["--pads", ",".join(str(x) for x in pads_override)]
+    return cmd
+
+def get_relay_stats():
+    try:
+        r = subprocess.run(["journalctl", "-u", "split-lan-relay.service", "-n", "30", "--no-pager", "-o", "cat"], capture_output=True, text=True, timeout=2)
+        lines = [x.strip() for x in (r.stdout or "").splitlines() if "Sayaclar:" in x]
+        if lines: return lines[-1]
+        if r.returncode != 0: return "No journal read permission (Terminal: sudo systemctl kill -s SIGUSR1 split-lan-relay && journalctl -u split-lan-relay -n 5)"
+        return "No stats logged yet (written after a session or on SIGUSR1)."
+    except Exception as e:
+        return "Failed to read: " + str(e)
+
+def get_input_fingerprint():
+    try:
+        return tuple(sorted(fn for fn in os.listdir("/sys/class/input") if fn.startswith("event")))
+    except OSError:
+        return ()

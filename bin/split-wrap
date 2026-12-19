@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+import glob, json, os, shutil, sys
+
+rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+sdir = os.path.join(rt, "split-run")
+pad_order_file = os.path.expanduser("~/.local/share/split-screen/pad_order.json")
+
+def resolve_goldberg_root():
+    eg = os.environ.get("SPLIT_GOLDBERG_DIR", "").strip()
+    if eg and os.path.isdir(eg): return eg
+    lg = os.path.expanduser("~/.local/share/split-screen/goldberg")
+    if os.path.isdir(lg): return lg
+    return os.path.expanduser("~/.local/share/split-screen/goldberg")
+
+def read_txt(path):
+    try:
+        return open(path).read().strip().lower()
+    except OSError:
+        return ""
+
+def find_gamescope_pid():
+    pid = os.getppid()
+    seen = set()
+    for _ in range(12):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        try:
+            comm = open(f"/proc/{pid}/comm").read().strip().lower()
+            exe_bn = ""
+            try: exe_bn = os.path.basename(os.readlink(f"/proc/{pid}/exe")).lower()
+            except Exception: pass
+            if comm in ("gamescope", "gamescope-wl", "gamescope-xwm") or exe_bn == "gamescope":
+                return pid
+            rest = open(f"/proc/{pid}/stat").read().rsplit(") ", 1)[1].split()
+            pid = int(rest[1])
+        except Exception:
+            break
+    return 0
+
+def is_non_pad_udev(sys_path):
+    dev_mm = read_txt(os.path.join(sys_path, "dev"))
+    if not dev_mm:
+        return False
+    ufile = f"/run/udev/data/c{dev_mm}"
+    if not os.path.exists(ufile):
+        return False
+    utxt = read_txt(ufile)
+    if "e:id_input_joystick=1" in utxt:
+        return any(b in utxt for b in ("e:id_input_touchpad=1", "e:id_input_accelerometer=1"))
+    return any(b in utxt for b in ("e:id_input_touchpad=1", "e:id_input_accelerometer=1", "e:id_input_keyboard=1", "e:id_input_mouse=1"))
+
+def has_btn_south(kcaps):
+    if not kcaps or kcaps == "0":
+        return False
+    words = [int(w, 16) for w in kcaps.split()]
+    wbits = 64 if sys.maxsize > 2**32 else 32
+    idx = len(words) - 1 - (304 // wbits)
+    return idx >= 0 and bool(words[idx] & (1 << (304 % wbits)))
+
+def find_hidraws(ev_sys):
+    hidraws = set()
+    for rel in (("device", "device", "hidraw"), ("device", "hidraw")):
+        hdir = os.path.realpath(os.path.join(ev_sys, *rel))
+        if os.path.isdir(hdir):
+            for h in os.listdir(hdir):
+                hp = f"/dev/{h}"
+                if os.path.exists(hp):
+                    hidraws.add(hp)
+    cur = os.path.realpath(os.path.join(ev_sys, "device"))
+    usb_root = ""
+    for _ in range(5):
+        if os.path.isfile(os.path.join(cur, "idVendor")) and os.path.isfile(os.path.join(cur, "idProduct")):
+            usb_root = cur
+            break
+        par = os.path.dirname(cur)
+        if not par or par == cur or par == "/sys":
+            break
+        cur = par
+    if usb_root:
+        base_d = usb_root.count(os.sep)
+        for r, dirs, files in os.walk(usb_root):
+            if r.count(os.sep) - base_d > 4:
+                dirs[:] = []
+                continue
+            if os.path.basename(r) == "hidraw":
+                rel_p = os.path.relpath(r, usb_root)
+                usb_if = os.path.join(usb_root, rel_p.split(os.sep)[0])
+                ev_real = os.path.realpath(ev_sys)
+                try: same_if = (os.path.commonpath([ev_real, usb_if]) == usb_if)
+                except ValueError: same_if = False
+                skip_if = False
+                if not same_if and os.path.isdir(usb_if):
+                    for ir, idirs, _ in os.walk(usb_if):
+                        for dn in idirs:
+                            if dn.startswith("event"):
+                                dmm = read_txt(os.path.join(ir, dn, "dev"))
+                                ut = read_txt(f"/run/udev/data/c{dmm}") if dmm else ""
+                                if any(tg in ut for tg in ("e:id_input_keyboard=1", "e:id_input_mouse=1", "e:id_input_touchpad=1", "e:id_input_joystick=1")): skip_if = True; break
+                        if skip_if: break
+                if skip_if: continue
+                for h in dirs + files:
+                    hp = f"/dev/{h}"
+                    if os.path.exists(hp):
+                        hidraws.add(hp)
+    return sorted(hidraws)
+
+def get_pads(allow_steam=False, apply_saved=True):
+    pads = []
+    ev_paths = sorted(glob.glob("/sys/class/input/event*"), key=lambda ep: int(os.path.basename(ep)[5:]) if os.path.basename(ep)[5:].isdigit() else 0)
+    for ev_sys in ev_paths:
+        ev_name = os.path.basename(ev_sys)
+        dev_dir = os.path.join(ev_sys, "device")
+        vid = read_txt(os.path.join(dev_dir, "id", "vendor"))
+        pid = read_txt(os.path.join(dev_dir, "id", "product"))
+        jname = read_txt(os.path.join(dev_dir, "name"))
+        kcaps = read_txt(os.path.join(dev_dir, "capabilities", "key"))
+        if not has_btn_south(kcaps) or is_non_pad_udev(ev_sys):
+            continue
+        if (not allow_steam and vid == "28de" and pid == "11ff") or any(x in jname for x in ("motion sensor", "touchpad", "accelerometer", "gyro", "imu", "keyboard", "mouse")):
+            continue
+        ev_dev = f"/dev/input/{ev_name}"
+        if not os.path.exists(ev_dev):
+            continue
+        uniq = read_txt(os.path.join(dev_dir, "uniq"))
+        phys = read_txt(os.path.join(dev_dir, "phys"))
+        sig = f"{uniq}|{phys}" if (uniq or phys) else ev_dev
+        js_devs = [f"/dev/input/{os.path.basename(j)}" for j in glob.glob(os.path.join(dev_dir, "js*")) if os.path.exists(f"/dev/input/{os.path.basename(j)}")]
+        has_dhid = any(os.path.isdir(os.path.realpath(os.path.join(ev_sys, *rel))) for rel in (("device", "hidraw"), ("device", "device", "hidraw")))
+        pads.append({"name": jname, "event": ev_dev, "js": sorted(js_devs), "hidraws": find_hidraws(ev_sys), "direct_hidraw": has_dhid, "uniq": uniq, "phys": phys, "sig": sig, "vid": vid, "pid": pid})
+    if apply_saved and pads and os.path.isfile(pad_order_file):
+        try:
+            saved = json.load(open(pad_order_file, encoding="utf-8"))
+            if isinstance(saved, list) and saved:
+                uniq_cnt = {}
+                for pd in pads:
+                    if pd["uniq"]: uniq_cnt[pd["uniq"]] = uniq_cnt.get(pd["uniq"], 0) + 1
+                def rank(item):
+                    orig_i, pd = item
+                    if pd["sig"] in saved: return (0, saved.index(pd["sig"]), orig_i)
+                    u = pd["uniq"]
+                    if u and uniq_cnt.get(u, 0) == 1:
+                        for si, sv in enumerate(saved):
+                            if sv.startswith(u + "|"): return (1, si, orig_i)
+                    return (2, orig_i, orig_i)
+                pads = [pd for _, pd in sorted(enumerate(pads), key=rank)]
+        except Exception:
+            pass
+    return pads
+
+def select_pad_idx(pads, inst, slot):
+    psig = str(inst.get("pad_sig", ""))
+    if psig:
+        m_sig = [i for i, pd in enumerate(pads) if pd.get("sig") == psig]
+        if len(m_sig) == 1: return m_sig[0]
+    pev = str(inst.get("pad_event", ""))
+    if pev:
+        m_ev = [i for i, pd in enumerate(pads) if pd.get("event") == pev]
+        if len(m_ev) == 1: return m_ev[0]
+    raw_i = inst.get("pad_idx", slot - 1)
+    return int(raw_i) if raw_i is not None else -1
+
+def get_steam_virtual_devs():
+    out = set()
+    for ev_sys in glob.glob("/sys/class/input/event*"):
+        dev_dir = os.path.join(ev_sys, "device")
+        vid = read_txt(os.path.join(dev_dir, "id", "vendor"))
+        pid = read_txt(os.path.join(dev_dir, "id", "product"))
+        if vid == "28de" and pid == "11ff":
+            ev_dev = f"/dev/input/{os.path.basename(ev_sys)}"
+            if os.path.exists(ev_dev): out.add(ev_dev)
+            for j in glob.glob(os.path.join(dev_dir, "js*")):
+                jd = f"/dev/input/{os.path.basename(j)}"
+                if os.path.exists(jd): out.add(jd)
+            out.update(find_hidraws(ev_sys))
+    return out
+
+def print_pads(pads):
+    print(json.dumps([{"idx": i, "event": pd["event"], "js": pd["js"], "name": pd["name"], "phys": pd["phys"], "uniq": pd["uniq"]} for i, pd in enumerate(pads)]))
+
+if len(sys.argv) == 2 and sys.argv[1] == "--list":
+    print_pads(get_pads())
+    sys.exit(0)
+
+if len(sys.argv) >= 2 and sys.argv[1] in ("--swap-order", "--set-order", "--reset-order"):
+    act = sys.argv[1]
+    if act == "--reset-order":
+        if os.path.exists(pad_order_file): os.remove(pad_order_file)
+        print("[split-wrap] Kalici kol sirasi sifirlandi:")
+        print_pads(get_pads())
+        sys.exit(0)
+    cur = get_pads()
+    if len(cur) < 2:
+        print("HATA: Siralanacak en az 2 bagli kol gerekli.")
+        sys.exit(1)
+    if act == "--swap-order":
+        new_pads = [cur[1], cur[0]] + cur[2:]
+    else:
+        if len(sys.argv) < 3:
+            print("Kullanim: split-wrap --set-order 1,0"); sys.exit(1)
+        idxs = [int(x.strip()) for x in sys.argv[2].split(",") if x.strip().isdigit()]
+        seen_i = []; new_pads = []
+        for ix in idxs:
+            if 0 <= ix < len(cur) and ix not in seen_i:
+                seen_i.append(ix); new_pads.append(cur[ix])
+        for ix, pd in enumerate(cur):
+            if ix not in seen_i: new_pads.append(pd)
+    os.makedirs(os.path.dirname(pad_order_file), exist_ok=True)
+    open(pad_order_file, "w", encoding="utf-8").write(json.dumps([pd["sig"] for pd in new_pads], indent=2) + chr(10))
+    print(f"[split-wrap] Kalici kol sirasi kaydedildi ({pad_order_file}):")
+    print_pads(get_pads())
+    sys.exit(0)
+
+def load_inst(slot):
+    gslug = os.environ.get("SPLIT_GAME", "")
+    cands = [os.path.join(sdir, f"inst-{gslug}-{slot}.json")] if gslug else []
+    cands.append(os.path.join(sdir, f"inst-{slot}.json"))
+    for fp in cands:
+        if os.path.exists(fp):
+            return json.load(open(fp))
+    return {}
+
+def run_inner(slot, cmd, inst):
+    gslug = os.environ.get("SPLIT_GAME") or inst.get("env", {}).get("SPLIT_GAME", "")
+    gs_pid = find_gamescope_pid() if inst.get("use_gamescope", True) else 0
+    if gs_pid > 1 and gslug:
+        try:
+            os.makedirs(sdir, mode=0o700, exist_ok=True)
+            open(os.path.join(sdir, f"gspid-{gslug}-{slot}"), "w").write(str(gs_pid))
+        except Exception:
+            pass
+    allow_steam = bool(inst.get("allow_steam_input", False))
+    pads = get_pads(allow_steam)
+    pad_idx = select_pad_idx(pads, inst, slot)
+    env_user = inst.get("env", {})
+    os.environ.setdefault("SDL_JOYSTICK_HIDAPI", "0")
+    os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
+    os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
+    os.environ.setdefault("SDL_GAMECONTROLLER_ALLOW_BACKGROUND_EVENTS", "1")
+    if not inst.get("native", False):
+        hr_opt = inst.get("hidraw", "auto")
+        if hr_opt is False:
+            os.environ["PROTON_ENABLE_HIDRAW"] = "0"
+        elif 0 <= pad_idx < len(pads) and (hr_opt is True or pads[pad_idx].get("direct_hidraw", False)):
+            v = pads[pad_idx].get("vid", ""); p = pads[pad_idx].get("pid", "")
+            if len(v) == 4 and len(p) == 4 and all(c in "0123456789abcdef" for c in (v + p)):
+                os.environ["PROTON_ENABLE_HIDRAW"] = f"0x{v.upper()}/0x{p.upper()}"
+            else:
+                os.environ["PROTON_ENABLE_HIDRAW"] = "1"
+        os.environ["WINE_AUDIO_BACKGROUND"] = "1"
+        if inst.get("sony_xinput", True):
+            os.environ["PROTON_SONY_HIDRAW_XINPUT"] = "1"
+    for k, v in env_user.items():
+        os.environ[str(k)] = str(v)
+    if inst.get("vkbasalt", True):
+        os.environ["ENABLE_VKBASALT"] = "1"
+    else:
+        os.environ.pop("ENABLE_VKBASALT", None)
+    if "ENABLE_VKBASALT" in env_user:
+        os.environ["ENABLE_VKBASALT"] = str(env_user["ENABLE_VKBASALT"])
+    fps_limit = int(inst.get("fps_limit", 0) or 0)
+    mh_af = int(inst.get("mangohud_af", 16) or 0)
+    if fps_limit > 0 or mh_af > 0:
+        mh_opts = ["no_display"]
+        if fps_limit > 0: mh_opts.append(f"fps_limit={fps_limit}")
+        if mh_af > 0: mh_opts.append(f"af={mh_af}")
+        os.environ["MANGOHUD"] = "1"
+        os.environ["MANGOHUD_CONFIG"] = ",".join(mh_opts)
+    else:
+        os.environ.pop("MANGOHUD", None)
+        os.environ.pop("MANGOHUD_CONFIG", None)
+    for k in ("MANGOHUD", "MANGOHUD_CONFIG"):
+        if k in env_user:
+            os.environ[k] = str(env_user[k])
+
+    exp_wl = bool(inst.get("expose_wayland", False))
+    if inst.get("use_gamescope", True):
+        os.environ["ENABLE_GAMESCOPE_WSI"] = "0"
+        if not exp_wl:
+            if "WAYLAND_DISPLAY" not in env_user:
+                os.environ.pop("WAYLAND_DISPLAY", None)
+            if "SDL_VIDEODRIVER" not in env_user:
+                os.environ["SDL_VIDEODRIVER"] = "x11"
+            if "XDG_SESSION_TYPE" not in env_user:
+                os.environ["XDG_SESSION_TYPE"] = "x11"
+
+    bwrap_args = ["bwrap", "--die-with-parent", "--dev-bind", "/", "/"]
+
+    if inst.get("isolate_tmp", False):
+        bwrap_args += ["--tmpfs", "/tmp"]
+        disp = os.environ.get("DISPLAY", "")
+        if disp.startswith(":"):
+            dnum = disp[1:].split(".")[0]
+            xsock = f"/tmp/.X11-unix/X{dnum}"
+            if os.path.exists(xsock):
+                bwrap_args += ["--dir", "/tmp/.X11-unix", "--ro-bind", xsock, xsock]
+        xauth = os.environ.get("XAUTHORITY", "")
+        if xauth and xauth.startswith("/tmp/") and os.path.exists(xauth):
+            bwrap_args += ["--ro-bind", xauth, xauth]
+
+    if inst.get("isolate_dbus", False):
+        real_rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        g_lbl = gslug or "app"
+        slot_rt = f"/tmp/split-rt-{os.getuid()}-{g_lbl}-{slot}"
+        if os.path.islink(slot_rt): os.unlink(slot_rt)
+        os.makedirs(slot_rt, mode=0o700, exist_ok=True)
+        if os.lstat(slot_rt).st_uid != os.getuid(): raise RuntimeError(f"Guvenlik: {slot_rt} kullaniciya ait degil")
+        os.chmod(slot_rt, 0o700)
+        bwrap_args += ["--bind", slot_rt, real_rt]
+        os.environ["XDG_RUNTIME_DIR"] = real_rt
+        pw_sock = os.path.join(real_rt, "pipewire-0")
+        if os.path.exists(pw_sock):
+            bwrap_args += ["--bind", pw_sock, pw_sock]
+        pulse_nat = os.path.join(real_rt, "pulse", "native")
+        if os.path.exists(pulse_nat):
+            os.makedirs(os.path.join(slot_rt, "pulse"), mode=0o700, exist_ok=True)
+            bwrap_args += ["--bind", pulse_nat, pulse_nat]
+        xauth_rt = os.environ.get("XAUTHORITY", "")
+        if xauth_rt and xauth_rt.startswith(real_rt + os.sep) and os.path.exists(xauth_rt):
+            os.makedirs(os.path.dirname(os.path.join(slot_rt, os.path.relpath(xauth_rt, real_rt))), mode=0o700, exist_ok=True)
+            bwrap_args += ["--bind", xauth_rt, xauth_rt]
+        if exp_wl or not inst.get("use_gamescope", True):
+            wdisp = os.environ.get("WAYLAND_DISPLAY", "")
+            if wdisp:
+                wsock = wdisp if os.path.isabs(wdisp) else os.path.join(real_rt, wdisp)
+                if wsock.startswith(real_rt + os.sep) and os.path.exists(wsock):
+                    bwrap_args += ["--bind", wsock, wsock]
+
+    keep_devs = set()
+    keep_hidraws = set()
+    mask_devs = set()
+    if pads:
+        if 0 <= pad_idx < len(pads):
+            keep = pads[pad_idx]
+            k_ev, k_js, k_nm = keep["event"], keep["js"], keep["name"]
+            sys.stderr.write(f"[split-wrap] Oyuncu {slot} -> {k_ev} / {k_js} ({k_nm})" + chr(10))
+            keep_devs.add(k_ev)
+            keep_devs.update(k_js)
+            keep_hidraws.update(keep["hidraws"])
+        else:
+            sys.stderr.write(f"[split-wrap] Oyuncu {slot} -> tum kollar gizlendi" + chr(10))
+        for i, pd in enumerate(pads):
+            if i == pad_idx:
+                continue
+            mask_devs.add(pd["event"])
+            mask_devs.update(pd["js"])
+            mask_devs.update(pd["hidraws"])
+    if not allow_steam:
+        mask_devs.update(get_steam_virtual_devs())
+    iso_dev = bool(inst.get("isolate_dev", False)) or os.environ.get("SPLIT_ISOLATE_DEV") == "1"
+    if iso_dev:
+        bwrap_args += ["--dev", "/dev"]
+        for dev_n in ("/dev/dri", "/dev/shm", "/dev/ntsync", "/dev/udmabuf", "/dev/kfd", "/dev/fuse", "/dev/snd"):
+            if os.path.exists(dev_n): bwrap_args += ["--dev-bind", dev_n, dev_n]
+        for d in sorted(keep_devs | keep_hidraws):
+            if os.path.exists(d): bwrap_args += ["--dev-bind", d, d]
+    else:
+        mask_devs -= (keep_devs | keep_hidraws)
+        for d in sorted(mask_devs):
+            if os.path.exists(d): bwrap_args += ["--bind", "/dev/null", d]
+
+    if inst.get("native", False):
+        if inst.get("use_gamescope", True) and not exp_wl:
+            for vk, vv in (("GDK_BACKEND", "x11"), ("QT_QPA_PLATFORM", "xcb"), ("WINIT_UNIX_BACKEND", "x11"), ("EGL_PLATFORM", "x11")):
+                if vk not in env_user:
+                    os.environ.setdefault(vk, vv)
+        real_home = os.path.expanduser("~")
+        linux_home = inst.get("linux_home", "")
+        if linux_home and os.path.isdir(linux_home):
+            os.environ["HOME"] = real_home
+            for xk, xs in (("XDG_DATA_HOME", ".local/share"), ("XDG_CONFIG_HOME", ".config"), ("XDG_CACHE_HOME", ".cache"), ("XDG_STATE_HOME", ".local/state")):
+                if xk not in env_user:
+                    os.environ[xk] = os.path.join(real_home, xs)
+            bwrap_args += ["--bind", linux_home, real_home]
+            for rel_ro in (".config/vkBasalt", ".config/MangoHud", ".config/fontconfig", ".local/share/fonts"):
+                src_ro = os.path.join(real_home, rel_ro)
+                dst_ro = os.path.join(linux_home, rel_ro)
+                if os.path.exists(src_ro) and (not os.path.exists(dst_ro) or (os.path.isdir(dst_ro) and not os.listdir(dst_ro))):
+                    bwrap_args += ["--ro-bind", src_ro, src_ro]
+            for bkey, bflag in (("mount_dir", "--bind"), ("gse_dir", "--bind"), ("gse_app", "--ro-bind")):
+                bp = inst.get(bkey, "")
+                if bp and os.path.isdir(bp) and (bp == real_home or bp.startswith(real_home + os.sep)):
+                    bwrap_args += [bflag, bp, bp]
+        for bp in inst.get("host_ro_binds", []):
+            if bp and os.path.exists(bp):
+                bwrap_args += ["--ro-bind", bp, bp]
+        for bp in inst.get("host_binds", []):
+            if bp and os.path.exists(bp):
+                bwrap_args += ["--bind", bp, bp]
+        if inst.get("goldberg_mode") == "steamclient":
+            gb_ld = inst.get("goldberg_linux_dir") or os.path.join(resolve_goldberg_root(), "releaselinux", "regular")
+            if not os.path.isdir(gb_ld): gb_ld = os.path.join(resolve_goldberg_root(), "releaselinux", "regular")
+            if os.path.isdir(gb_ld):
+                steam_base = linux_home if (linux_home and os.path.isdir(linux_home)) else real_home
+                for dsub in ("sdk32", "sdk64"):
+                    os.makedirs(os.path.join(steam_base, ".steam", dsub), exist_ok=True)
+                try:
+                    open(os.path.join(steam_base, ".steam", "steam.pid"), "w").write(str(os.getpid()) + chr(10))
+                except Exception:
+                    pass
+                for arch_s, sdk_s in (("x86", "sdk32"), ("x64", "sdk64")):
+                    sc_src = os.path.join(gb_ld, arch_s, "steamclient.so")
+                    if os.path.isfile(sc_src):
+                        bwrap_args += ["--ro-bind", sc_src, os.path.join(real_home, ".steam", sdk_s, "steamclient.so")]
+                ld_parts = []
+                for lp in (inst.get("steamclient_ld_dir", ""), os.path.dirname(cmd[0]) if cmd else "", inst.get("cwd", "")):
+                    if lp and os.path.isdir(lp) and lp not in ld_parts:
+                        ld_parts.append(lp)
+                cur_ld = os.environ.get("LD_LIBRARY_PATH", "")
+                if cur_ld:
+                    ld_parts.append(cur_ld)
+                if ld_parts:
+                    os.environ["LD_LIBRARY_PATH"] = ":".join(ld_parts)
+        if cmd and cmd[0].lower().endswith(".appimage"):
+            if "APPIMAGE_EXTRACT_AND_RUN" not in env_user:
+                os.environ.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")
+            if "TMPDIR" not in env_user and not inst.get("isolate_tmp", False):
+                os.makedirs(sdir, mode=0o700, exist_ok=True)
+                app_lbl = gslug or "app"
+                slot_tmp = os.path.join(sdir, f"tmp-{app_lbl}-{slot}")
+                os.makedirs(slot_tmp, mode=0o700, exist_ok=True)
+                os.environ["TMPDIR"] = slot_tmp
+        cwd_p = inst.get("cwd", "")
+        if cwd_p and os.path.isdir(cwd_p):
+            bwrap_args += ["--chdir", cwd_p]
+    else:
+        pfx = inst.get("prefix") or os.environ.get("WINEPREFIX")
+        windata = inst.get("windata")
+        if pfx and windata and os.path.isdir(windata):
+            pfx_user = os.path.join(pfx, "drive_c", "users", "steamuser")
+            if os.path.isdir(pfx_user) and not os.path.islink(pfx_user):
+                bwrap_args += ["--bind", windata, pfx_user]
+            else:
+                sys.stderr.write(f"[split-wrap] UYARI: {pfx_user} gecerli klasor degil, windata baglanamadi!" + chr(10))
+        if pfx and inst.get("goldberg_mode") == "steamclient":
+            os.environ["PROTON_DISABLE_LSTEAMCLIENT"] = "1"
+            cur_ov = os.environ.get("WINEDLLOVERRIDES", "")
+            if "steamclient" not in cur_ov.lower():
+                os.environ["WINEDLLOVERRIDES"] = (cur_ov + ";" if cur_ov else "") + "steamclient,steamclient64=n,b"
+            gb_win = inst.get("goldberg_win_dir") or os.path.join(resolve_goldberg_root(), "steamclient_experimental")
+            if not os.path.isdir(gb_win): gb_win = os.path.join(resolve_goldberg_root(), "steamclient_experimental")
+            if os.path.isdir(gb_win):
+                dst = os.path.join(pfx, "drive_c", "Program Files (x86)", "Steam")
+                os.makedirs(dst, exist_ok=True)
+                cc_ini = inst.get("coldclient_ini", "")
+                gse_st = os.path.join(inst.get("gse_app", ""), "steam_settings") if inst.get("gse_app") else ""
+                if cc_ini and os.path.isfile(cc_ini):
+                    os.makedirs(sdir, mode=0o700, exist_ok=True); cc_stage = os.path.join(sdir, f"cc-{gslug or chr(97)*3}-{slot}")
+                    if os.path.exists(cc_stage):
+                        for _r, _ds, _fs in os.walk(cc_stage, topdown=False):
+                            for _fn in _fs:
+                                try: os.chmod(os.path.join(_r, _fn), 0o600)
+                                except OSError: pass
+                            for _dn in _ds:
+                                try: os.chmod(os.path.join(_r, _dn), 0o700)
+                                except OSError: pass
+                        shutil.rmtree(cc_stage)
+                    os.makedirs(cc_stage, mode=0o700, exist_ok=True)
+                    skip_fn = {"coldclientloader.ini", "steamclient_loader_x64.ini", "steamclient_loader_x32.ini", "steamclient_loader_x86.ini", "appcache", "config", "steamapps"}
+                    if gse_st and os.path.isdir(gse_st): skip_fn.add("steam_settings")
+                    for fn in os.listdir(gb_win):
+                        if fn.lower() not in skip_fn:
+                            sp_f = os.path.join(gb_win, fn); dp_f = os.path.join(cc_stage, fn)
+                            if os.path.isdir(sp_f): shutil.copytree(sp_f, dp_f, symlinks=True)
+                            else: shutil.copy2(sp_f, dp_f)
+                    for ini_nm in ("ColdClientLoader.ini", "steamclient_loader_x64.ini", "steamclient_loader_x32.ini", "steamclient_loader_x86.ini"):
+                        shutil.copy2(cc_ini, os.path.join(cc_stage, ini_nm))
+                    if gse_st and os.path.isdir(gse_st):
+                        shutil.copytree(gse_st, os.path.join(cc_stage, "steam_settings"), symlinks=True)
+                    bwrap_args += ["--ro-bind", cc_stage, dst]
+                else:
+                    bwrap_args += ["--ro-bind", gb_win, dst]
+
+    if inst.get("isolate_dbus", False):
+        dbus_bin = shutil.which("dbus-run-session")
+        if dbus_bin:
+            os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            os.environ.pop("DBUS_SESSION_BUS_PID", None)
+            cmd = [dbus_bin, "--"] + cmd
+    ld_preload_val = os.environ.pop("LD_PRELOAD", "")
+    if ld_preload_val:
+        bwrap_args += ["--setenv", "LD_PRELOAD", ld_preload_val]
+    final = bwrap_args + ["--"] + cmd
+    if inst.get("netns", False):
+        env_name = f"env-{gslug}-{slot}.json" if gslug else f"env-{slot}.json"
+        env_fp = os.path.join(sdir, env_name)
+        env_out = dict(os.environ)
+        if gs_pid > 1:
+            env_out["SPLIT_WATCH_PID"] = str(gs_pid)
+        open(env_fp, "w").write(json.dumps(env_out))
+        os.execvp("sudo", ["sudo", "-n", "/usr/local/sbin/split-netexec", str(slot), env_fp] + final)
+    os.execvp(final[0], final)
+
+if len(sys.argv) >= 4 and sys.argv[1] == "--inner":
+    slot = int(sys.argv[2])
+    run_inner(slot, sys.argv[3:], load_inst(slot))
+    sys.exit(0)
+
+if len(sys.argv) < 3:
+    sys.exit(1)
+slot = int(sys.argv[1])
+cmd = sys.argv[2:]
+inst = load_inst(slot)
+
+os.environ["SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS"] = "0"
+if inst.get("use_gamescope", True):
+    for _ck in ("ENABLE_VKBASALT", "MANGOHUD", "MANGOHUD_CONFIG", "MANGOHUD_DLSYM", "LD_PRELOAD", "VK_INSTANCE_LAYERS", "MESA_LOADER_DRIVER_OVERRIDE", "GALLIUM_DRIVER"):
+        os.environ.pop(_ck, None)
+for k, v in inst.get("env", {}).items():
+    ks = str(k)
+    if inst.get("use_gamescope", True) and ks not in ("SPLIT_SESSION", "SPLIT_GAME"):
+        continue
+    os.environ[ks] = str(v)
+
+gp = shutil.which("game-performance")
+inh = shutil.which("systemd-inhibit")
+if gp and (shutil.which("powerprofilesctl") or shutil.which("tlpctl")):
+    os.environ["GAME_PERFORMANCE_SCREENSAVER_ON"] = "1"
+    prefix = ([inh, "--what=idle:sleep", "--who=split-screen", "--why=Split-Screen oyunu calisiyor"] if inh else []) + [gp]
+else:
+    prefix = []
+
+if inst.get("use_gamescope", True):
+    os.environ["ENABLE_GAMESCOPE_WSI"] = "0"
+    iw = int(inst.get("iw", 960))
+    ih = int(inst.get("ih", 1080))
+    ow = int(inst.get("ow", 960))
+    oh = int(inst.get("oh", 1080))
+    gs_bin = "/usr/bin/gamescope" if os.path.isfile("/usr/bin/gamescope") else "gamescope"
+    gs = [gs_bin, "-w", str(iw), "-h", str(ih), "-W", str(ow), "-H", str(oh)]
+    if inst.get("scaler"):
+        gs += ["-S", str(inst["scaler"])]
+    elif inst.get("stretch", False):
+        gs += ["-S", "stretch"]
+    if inst.get("expose_wayland", False):
+        gs.append("--expose-wayland")
+    if inst.get("grab_cursor", False):
+        gs.append("--force-grab-cursor")
+    final = prefix + gs + ["--", os.path.abspath(__file__), "--inner", str(slot)] + cmd
+    os.execvp(final[0], final)
+else:
+    if prefix:
+        final = prefix + [os.path.abspath(__file__), "--inner", str(slot)] + cmd
+        os.execvp(final[0], final)
+    run_inner(slot, cmd, inst)

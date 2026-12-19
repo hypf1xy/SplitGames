@@ -1,0 +1,12 @@
+[Unit]
+Description=Split-Screen Sanal LAN Agi (br-split + split-p1..p4)
+After=network.target ufw.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/split-net-setup start
+ExecStop=/usr/local/sbin/split-net-setup stop
+
+[Install]
+WantedBy=multi-user.target

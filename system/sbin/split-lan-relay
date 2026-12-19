@@ -1,0 +1,205 @@
+#!/usr/bin/python3
+import ctypes, os, re, select, signal, socket, struct, sys, time
+
+SLOTS = (1, 2, 3, 4)
+PEER_IPS = {i: f"127.0.0.1{i}" for i in SLOTS}
+LAN_IPS = {i: f"10.200.1.{i}" for i in SLOTS}
+IP_TO_SLOT = {v: k for k, v in PEER_IPS.items()}
+NOISE_PORTS = {53, 67, 68, 123, 137, 138, 1900, 5353, 5355}
+CAND_RE = re.compile(("(a=candidate:[^" + chr(13) + chr(10) + chr(34) + chr(92)*2 + "]*? )127" + chr(92) + ".0" + chr(92) + ".0" + chr(92) + ".1( [0-9]+ )").encode("ascii"))
+
+class SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+def attach_udp_bpf(ps):
+    insns = [
+        (0x28, 0, 0, 12),
+        (0x15, 0, 14, 0x0800),
+        (0x30, 0, 0, 23),
+        (0x15, 0, 12, 17),
+        (0x28, 0, 0, 20),
+        (0x45, 10, 0, 0x3FFF),
+        (0x20, 0, 0, 30),
+        (0x15, 7, 0, 0x7FFFFFFF),
+        (0x35, 0, 1, 0x7F00000B),
+        (0x25, 6, 5, 0x7F00000E),
+        (0x15, 0, 5, 0x7F000001),
+        (0xB1, 0, 0, 14),
+        (0x48, 0, 0, 16),
+        (0x35, 0, 2, 47584),
+        (0x25, 1, 0, 47599),
+        (0x06, 0, 0, 0x00040000),
+        (0x06, 0, 0, 0),
+    ]
+    raw = b"".join(struct.pack("HBBI", c, jt, jf, k) for c, jt, jf, k in insns)
+    buf = ctypes.create_string_buffer(raw)
+    fprog = SockFprog(len(insns), ctypes.addressof(buf))
+    ps.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_ATTACH_FILTER", 26), bytes(fprog))
+
+def sd_notify(msg):
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr: return
+    if addr.startswith("@"): addr = chr(0) + addr[1:]
+    ns = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try: ns.sendto(msg.encode("utf-8"), addr)
+    finally: ns.close()
+
+def csum(data):
+    if len(data) & 1: data += bytes([0])
+    s = sum(struct.unpack(f"!{len(data)//2}H", data))
+    s = (s >> 16) + (s & 0xFFFF)
+    s += s >> 16
+    return (~s) & 0xFFFF
+
+_IP_ID = 0
+def build_udp_ip(src_ip, dst_ip, sport, dport, payload):
+    global _IP_ID
+    if len(payload) > 65507: return None
+    _IP_ID = (_IP_ID + 1) & 0xFFFF
+    ip_id = _IP_ID
+    src_b = socket.inet_aton(src_ip); dst_b = socket.inet_aton(dst_ip)
+    ulen = 8 + len(payload); tlen = 20 + ulen
+    udp0 = struct.pack("!HHHH", sport, dport, ulen, 0)
+    uc = csum(src_b + dst_b + struct.pack("!BBH", 0, 17, ulen) + udp0 + payload)
+    if uc == 0: uc = 0xFFFF
+    udp_hdr = struct.pack("!HHHH", sport, dport, ulen, uc)
+    ip0 = struct.pack("!BBHHHBBH4s4s", 0x45, 0, tlen, ip_id, 0, 64, 17, 0, src_b, dst_b)
+    ic = csum(ip0)
+    ip_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, tlen, ip_id, 0, 64, 17, ic, src_b, dst_b)
+    return ip_hdr + udp_hdr + payload
+
+def rewrite_eos_candidate(payload, src_slot):
+    if b"a=candidate:" in payload and b"127.0.0.1" in payload:
+        peer_b = PEER_IPS[src_slot].encode("ascii")
+        return CAND_RE.sub(lambda m: m.group(1) + peer_b + m.group(2), payload)
+    return payload
+
+def open_ns_sockets():
+    root_fd = os.open("/proc/self/ns/net", os.O_RDONLY)
+    pkts = {}; raws = {}
+    try:
+        for i in SLOTS:
+            nspath = f"/run/netns/split-p{i}"
+            if not os.path.exists(nspath): continue
+            fd = os.open(nspath, os.O_RDONLY)
+            os.setns(fd, os.CLONE_NEWNET); os.close(fd)
+            ps = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+            ps.bind(("lo", 0))
+            ps.setblocking(False)
+            try: attach_udp_bpf(ps)
+            except Exception as e: sys.stderr.write(f"[split-lan-relay] BPF uyarisi (p{i}): {e}" + chr(10))
+            rs = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+            rs.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+            rs.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10), getattr(socket, "IP_PMTUDISC_DONT", 0))
+            rs.setblocking(False)
+            pkts[i] = ps; raws[i] = rs
+    finally:
+        os.setns(root_fd, os.CLONE_NEWNET); os.close(root_fd)
+    return pkts, raws
+
+def main():
+    running = True; dump_req = False
+    def stop_sig(signum, frame):
+        nonlocal running
+        running = False
+    def usr1_sig(signum, frame):
+        nonlocal dump_req
+        dump_req = True
+    signal.signal(signal.SIGTERM, stop_sig)
+    signal.signal(signal.SIGINT, stop_sig)
+    signal.signal(signal.SIGUSR1, usr1_sig)
+    pkts, raws = open_ns_sockets()
+    if not pkts:
+        sys.stderr.write("split-lan-relay: aktif split-p* ag alani bulunamadi." + chr(10))
+        sys.exit(1)
+    stats = {s: {"rx": 0, "eos_bc": 0, "eos_peer": 0, "gb_lan": 0, "err": 0} for s in pkts}
+    err_last = {}
+    def log_tx_err(src_s, dst_lbl, exc):
+        stats[src_s]["err"] += 1
+        now = time.monotonic(); k = (src_s, dst_lbl, getattr(exc, "errno", 0))
+        if now - err_last.get(k, 0.0) >= 10.0:
+            err_last[k] = now
+            sys.stderr.write(f"[split-lan-relay] TX hata p{src_s}->{dst_lbl}: errno={k[2]} ({exc})" + chr(10))
+            sys.stderr.flush()
+    def dump_stats():
+        fmt = "p{}:rx={},eos_bc={},eos_p={},gb={},err={}"
+        parts = [fmt.format(s, d["rx"], d["eos_bc"], d["eos_peer"], d["gb_lan"], d["err"]) for s, d in sorted(stats.items())]
+        sys.stderr.write("[split-lan-relay] Sayaclar: " + " | ".join(parts) + chr(10))
+        sys.stderr.flush()
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False); os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    ep = select.epoll(); fd_to_slot = {}
+    ep.register(wake_r, select.EPOLLIN)
+    for slot, ps in pkts.items():
+        ep.register(ps.fileno(), select.EPOLLIN); fd_to_slot[ps.fileno()] = slot
+    sd_notify("READY=1")
+    while running:
+        if dump_req: dump_req = False; dump_stats()
+        try: events = ep.poll(1.0)
+        except InterruptedError: continue
+        for fd, _ in events:
+            if fd == wake_r:
+                while True:
+                    try:
+                        if not os.read(wake_r, 1024): break
+                    except BlockingIOError: break
+                continue
+            src_slot = fd_to_slot[fd]; ps = pkts[src_slot]
+            while True:
+                try: pkt, addr = ps.recvfrom(65535)
+                except (BlockingIOError, OSError): break
+                if addr[2] != 4 or len(pkt) < 34: continue
+                if pkt[12:14] != bytes([8, 0]): continue
+                ver_ihl = pkt[14]
+                if (ver_ihl >> 4) != 4: continue
+                ihl = (ver_ihl & 0x0F) * 4
+                if ihl < 20 or pkt[14 + 9] != 17 or len(pkt) < 14 + ihl + 8: continue
+                if (struct.unpack("!H", pkt[20:22])[0] & 0x3FFF) != 0: continue
+                tot_len = struct.unpack("!H", pkt[16:18])[0]
+                src_ip = socket.inet_ntoa(pkt[14 + 12:14 + 16])
+                dst_ip = socket.inet_ntoa(pkt[14 + 16:14 + 20])
+                if src_ip in IP_TO_SLOT: continue
+                sport, dport, ulen = struct.unpack("!HHH", pkt[14 + ihl:14 + ihl + 6])
+                if ulen < 8 or dport in NOISE_PORTS: continue
+                if tot_len < ihl + ulen or len(pkt) < 14 + ihl + ulen: continue
+                end_off = 14 + ihl + ulen
+                if end_off < 14 + ihl + 8: continue
+                stats[src_slot]["rx"] += 1
+                payload = pkt[14 + ihl + 8:end_off]
+                if src_ip == "127.0.0.1" and dst_ip in ("127.0.0.1", "127.255.255.255") and 47584 <= dport <= 47599:
+                    for t in raws:
+                        if t == src_slot: continue
+                        lan_pkt = build_udp_ip(LAN_IPS[src_slot], LAN_IPS[t], sport, dport, payload)
+                        if not lan_pkt: continue
+                        try:
+                            raws[src_slot].sendto(lan_pkt, (LAN_IPS[t], 0))
+                            stats[src_slot]["gb_lan"] += 1
+                        except OSError as e: log_tx_err(src_slot, f"lan-p{t}", e)
+                    continue
+                targets = None; is_bc = False
+                if dst_ip == "127.255.255.255":
+                    targets = [t for t in raws if t != src_slot]; is_bc = True
+                elif dst_ip in IP_TO_SLOT:
+                    tslot = IP_TO_SLOT[dst_ip]
+                    if tslot != src_slot and tslot in raws: targets = [tslot]
+                if not targets: continue
+                payload = rewrite_eos_candidate(payload, src_slot)
+                out_pkt = build_udp_ip(PEER_IPS[src_slot], "127.0.0.1", sport, dport, payload)
+                if not out_pkt: continue
+                for t in targets:
+                    try:
+                        raws[t].sendto(out_pkt, ("127.0.0.1", 0))
+                        stats[src_slot]["eos_bc" if is_bc else "eos_peer"] += 1
+                    except OSError as e: log_tx_err(src_slot, f"eos-p{t}", e)
+    sd_notify("STOPPING=1")
+    dump_stats()
+    signal.set_wakeup_fd(-1)
+    ep.close()
+    for fdx in (wake_r, wake_w):
+        try: os.close(fdx)
+        except OSError: pass
+    for s in list(pkts.values()) + list(raws.values()): s.close()
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+import copy, glob, hashlib, json, os, re, shlex, shutil, sqlite3, struct, subprocess, sys
+try:
+    import yaml
+except Exception:
+    yaml = None
+
+base = os.path.expanduser("~/.local/share/split-screen")
+lutris_games = os.path.expanduser("~/.local/share/lutris/games")
+db_path = os.path.expanduser("~/.local/share/lutris/pga.db")
+def resolve_goldberg_root():
+    eg = os.environ.get("SPLIT_GOLDBERG_DIR", "").strip()
+    if eg and os.path.isdir(eg): return eg
+    lg = os.path.expanduser("~/.local/share/split-screen/goldberg")
+    if os.path.isdir(lg): return lg
+    return os.path.expanduser("~/.local/share/split-screen/goldberg")
+gb_root = resolve_goldberg_root()
+
+def parse_yml_tree(path):
+    if yaml is not None:
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                d = yaml.safe_load(f)
+            if isinstance(d, dict): return d
+        except Exception: pass
+    root = {}; stack = [(-1, root)]
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        for raw in f:
+            s = raw.rstrip(chr(10)); st = s.strip()
+            if not st or st.startswith("#") or st.startswith("-"): continue
+            ind = len(s) - len(s.lstrip(" "))
+            while len(stack) > 1 and ind <= stack[-1][0]: stack.pop()
+            cur = stack[-1][1]
+            if ":" in st:
+                k, v = st.split(":", 1); k, v = k.strip(), v.strip()
+                if v == "": sub = {}; cur[k] = sub; stack.append((ind, sub))
+                else:
+                    if len(v) >= 2 and ((v[0] == v[-1] == chr(39)) or (v[0] == v[-1] == chr(34))): v = v[1:-1]
+                    cur[k] = v
+    return root
+
+def detect_binary(exe_path):
+    try:
+        with open(exe_path, "rb") as f:
+            hdr = f.read(64)
+        if hdr[:4] == bytes([0x7F]) + b"ELF" and len(hdr) >= 20:
+            ei_cls = hdr[4]
+            endian = "<" if hdr[5] == 1 else ">"
+            mach = struct.unpack(endian + "H", hdr[18:20])[0]
+            if mach == 0xB7: return True, "ARM64"
+            if mach == 0x03 or ei_cls == 1: return True, "x86"
+            return True, "x64"
+        if hdr[:2] == b"MZ":
+            with open(exe_path, "rb") as f2:
+                f2.seek(0x3C); pe = struct.unpack("<I", f2.read(4))[0]; f2.seek(pe)
+                if f2.read(4) == b"PE" + bytes([0, 0]):
+                    mach = struct.unpack("<H", f2.read(2))[0]
+                    if mach == 0x8664: return False, "x64"
+                    if mach == 0xAA64: return False, "ARM64"
+                    return False, "x86"
+            return False, "x64"
+        if hdr[:2] == b"#!" or exe_path.lower().endswith(".sh"):
+            m = os.uname().machine.lower()
+            return True, ("ARM64" if ("aarch64" in m or "arm64" in m) else "x64")
+    except Exception: pass
+    return False, "x64"
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1048576)
+            if not b: break
+            h.update(b)
+    return h.hexdigest()
+
+def is_ue_root(d):
+    return os.path.isdir(os.path.join(d, "Engine", "Binaries")) or os.path.isdir(os.path.join(d, "Engine", "Content"))
+
+def resolve_gameroot(gameroot, exe_abs):
+    cur = os.path.abspath(gameroot)
+    if is_ue_root(cur): return gameroot
+    exedir = os.path.dirname(os.path.abspath(exe_abs)); parts = exedir.rstrip(os.sep).split(os.sep)
+    if len(parts) >= 2 and parts[-1].lower() in ("win64", "win32") and parts[-2].lower() == "binaries":
+        for cand in (os.path.dirname(os.path.dirname(exedir)), os.path.dirname(os.path.dirname(os.path.dirname(exedir)))):
+            try:
+                if is_ue_root(cand) and os.path.commonpath([cur, cand]) == cand: return cand
+            except ValueError: pass
+    return gameroot
+
+def find_all_dlls(root, exe_abs, want_name, other_name):
+    exe_dir = os.path.abspath(os.path.dirname(exe_abs)); hits_want, hits_other = [], []
+    bad_segs = {"server", "redist", "tools", "sdk", "_commonredist", "__installer"}
+    for r, dirs, files in os.walk(root):
+        rel = os.path.relpath(r, root)
+        if rel != "." and rel.count(os.sep) >= 9: dirs[:] = []; continue
+        for fn in files:
+            low = fn.lower()
+            if low == want_name: hits_want.append((r, fn))
+            elif low == other_name: hits_other.append((r, fn))
+    def is_bad(r):
+        return bool(set(os.path.relpath(r, root).lower().split(os.sep)) & bad_segs)
+    def score(item):
+        r, _ = item; rel = os.path.relpath(r, root).lower()
+        same = 0 if os.path.abspath(r) == exe_dir else 1
+        return (same, 1 if is_bad(r) else 0, len(os.path.relpath(r, exe_dir).split(os.sep)), len(rel))
+    hits = sorted(hits_want, key=score) if hits_want else sorted(hits_other, key=score)
+    if not hits: return []
+    good = [h for h in hits if not is_bad(h[0])]
+    return good if good else [hits[0]]
+
+def is_valid_eos_bin(path, is_linux):
+    try:
+        with open(path, "rb") as f: hdr = f.read(4)
+        return hdr[:4] == (bytes([0x7F]) + b"ELF") if is_linux else hdr[:2] == b"MZ"
+    except Exception: return False
+
+def find_nucleus_eos_dll(dll_name, arch="x64"):
+    nuc_dir = os.path.join(gb_root, "nucleus")
+    roots = [nuc_dir, gb_root] if os.path.isdir(nuc_dir) else [gb_root]
+    target = dll_name.lower()
+    is_linux = target.endswith(".so")
+    is64 = ("win64" in target) or ("linux" in target and arch == "x64")
+    is_arm = ("arm64" in target) or (arch == "ARM64")
+    cands = []; skipped = []
+    for sr in roots:
+        if not os.path.isdir(sr): continue
+        for r, dirs, files in os.walk(sr):
+            if sr == gb_root:
+                dirs[:] = [d for d in dirs if d != "nucleus" and ".bak." not in d]
+            for fn in files:
+                if fn.lower() == target:
+                    fp = os.path.join(r, fn)
+                    if is_valid_eos_bin(fp, is_linux): cands.append(fp)
+                    else: skipped.append(fp)
+        if cands: break
+    if not cands:
+        for sp in skipped:
+            print(f"[split-add] UYARI: Gecersiz/sifreli EOS dosyasi atlandi: {sp}")
+        return None
+    def score(p):
+        low = p.lower(); dlow = os.path.dirname(low)
+        is_dbg = 1 if ("debug" in low) else 0; is_rel = 0 if ("release" in low) else 1
+        if is_arm: arch_ok = 0 if ("arm64" in dlow or "aarch64" in dlow) else 1
+        else: arch_ok = 0 if ((is64 and ("64" in dlow)) or ((not is64) and ("32" in dlow or "86" in dlow))) else 1
+        return (is_dbg, is_rel, arch_ok, len(p))
+    return min(cands, key=score)
+
+def find_existing_eos_cfg(root, exe_abs, eos_dir):
+    exe_dir = os.path.abspath(os.path.dirname(exe_abs)); abs_root = os.path.abspath(root)
+    pref = [os.path.join(exe_dir, "nepice_settings", "NemirtingasEpicEmu.json")]
+    if eos_dir: pref.append(os.path.join(os.path.abspath(eos_dir), "nepice_settings", "NemirtingasEpicEmu.json"))
+    found, seen = [], set()
+    for p in pref:
+        ap = os.path.abspath(p)
+        if os.path.isfile(ap) and ap not in seen: seen.add(ap); found.append(ap)
+    for r, dirs, files in os.walk(abs_root):
+        rel = os.path.relpath(r, abs_root)
+        if rel != "." and rel.count(os.sep) >= 9: dirs[:] = []; continue
+        if os.path.basename(r).lower() != "nepice_settings": continue
+        for fn in files:
+            if fn.lower() == "nemirtingasepicemu.json":
+                ap = os.path.abspath(os.path.join(r, fn))
+                if ap not in seen: seen.add(ap); found.append(ap)
+    cfg_data, rel_dirs = None, []
+    for p in found:
+        pdir = os.path.dirname(os.path.dirname(p))
+        try:
+            if os.path.commonpath([pdir, abs_root]) == abs_root:
+                rd = os.path.relpath(pdir, abs_root)
+                if rd not in rel_dirs: rel_dirs.append(rd)
+        except ValueError: pass
+        if cfg_data is None:
+            try:
+                d = json.load(open(p, encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict): cfg_data = d
+            except Exception: pass
+    return cfg_data, rel_dirs
+
+def resolve_eos_appid(eos_appid_opt, cfg_data, extra_args, gname, slug):
+    if eos_appid_opt: return str(eos_appid_opt)
+    if isinstance(cfg_data, dict):
+        cand = str(cfg_data.get("EOSEmu", {}).get("Application", {}).get("AppId", "") or cfg_data.get("appid", "")).strip()
+        if cand and cand.lower() not in ("invalidappid", "defaultappid", "00000000000000000000000000000000"): return cand
+    try:
+        for tok in shlex.split(extra_args or ""):
+            if tok.lower().startswith("-epicapp=") and len(tok) > 9:
+                val = tok.split("=", 1)[1].strip()
+                if val: return val
+    except Exception: pass
+    return re.sub("[^A-Za-z0-9_-]", "", gname) or re.sub("[^A-Za-z0-9_-]", "", slug) or "InvalidAppid"
+
+def make_eos_cfg(base_cfg, appid, pname, epic_id, puid):
+    is_new = isinstance(base_cfg, dict) and "EOSEmu" in base_cfg
+    cfg_e = copy.deepcopy(base_cfg) if is_new else {}
+    emu = cfg_e.setdefault("EOSEmu", {})
+    emu.setdefault("Achievements", {}).setdefault("OnlineDatabase", "")
+    app = emu.setdefault("Application", {})
+    app["AppId"] = str(appid); app.setdefault("DisableCrashDump", False)
+    app["DisableOnlineNetworking"] = False; app["LogLevel"] = "off"; app["SavePath"] = "appdata"
+    ecom = emu.setdefault("Ecom", {})
+    if isinstance(base_cfg, dict) and "unlock_dlcs" in base_cfg and not is_new: ecom["UnlockDlcs"] = bool(base_cfg["unlock_dlcs"])
+    else: ecom.setdefault("UnlockDlcs", False)
+    ovl = emu.setdefault("Plugins", {}).setdefault("Overlay", {})
+    ovl.setdefault("DelayDetection", "5s"); ovl["Enabled"] = False
+    usr = emu.setdefault("User", {})
+    usr.setdefault("EnableVoiceChat", False); usr["EpicId"] = epic_id
+    if isinstance(base_cfg, dict) and base_cfg.get("language") and not is_new: usr["Language"] = str(base_cfg["language"])
+    else: usr.setdefault("Language", "en")
+    usr["ProductUserId"] = puid; usr.setdefault("SteamCrossplayIdOverride", 0); usr["UserName"] = pname
+    net = cfg_e.setdefault("Network", {}); net["IceServers"] = []
+    nplg = net.setdefault("Plugins", {})
+    brd = nplg.setdefault("Broadcast", {}); brd["EnableLog"] = False; brd["Enabled"] = True
+    ws = nplg.setdefault("WebSocket", {}); ws["EnableLog"] = False; ws["SignalingServers"] = []
+    return cfg_e
+
+def add_dll_override(cur_ov, dll_key):
+    low_key = dll_key.lower()
+    if not cur_ov: return dll_key + "=n,b"
+    out, already_nb = [], False
+    for item in cur_ov.split(";"):
+        item = item.strip()
+        if not item: continue
+        if "=" in item:
+            kpart, vpart = item.split("=", 1); kept = []
+            for n in [x.strip() for x in kpart.split(",") if x.strip()]:
+                if n.lower() == low_key:
+                    if vpart.strip().lower() in ("n,b", "native,builtin"): already_nb = True; kept.append(n)
+                else: kept.append(n)
+            if kept: out.append(",".join(kept) + "=" + vpart)
+        elif item.lower() != low_key: out.append(item)
+    if not already_nb: out.append(dll_key + "=n,b")
+    return ";".join(out)
+
+def remove_dll_override(cur_ov, dll_key):
+    if not cur_ov: return ""
+    low_key = dll_key.lower(); out = []
+    for item in cur_ov.split(";"):
+        item = item.strip()
+        if not item: continue
+        if "=" in item:
+            kpart, vpart = item.split("=", 1)
+            kept = [x.strip() for x in kpart.split(",") if x.strip() and x.strip().lower() != low_key]
+            if kept: out.append(",".join(kept) + "=" + vpart)
+        elif item.lower() != low_key: out.append(item)
+    return ";".join(out)
+
+def _read_appid_dir(d):
+    if not d or not os.path.isdir(d): return None
+    fallback_480 = None
+    apf = os.path.join(d, "steam_appid.txt")
+    if os.path.isfile(apf):
+        t = open(apf, encoding="utf-8-sig", errors="ignore").read().strip().split()
+        if t and t[0].isdigit():
+            val = int(t[0])
+            if val != 480: return val
+            fallback_480 = val
+    for ini in ("steam_emu.ini", "ColdClientLoader.ini"):
+        ip = os.path.join(d, ini)
+        if os.path.isfile(ip):
+            for ln in open(ip, encoding="utf-8-sig", errors="ignore"):
+                low = ln.strip().lower()
+                if "=" in low and low.split("=", 1)[0].strip() in ("appid", "realappid"):
+                    t = ln.split("=", 1)[1].split(";")[0].split("#")[0].strip()
+                    if t.isdigit():
+                        val = int(t)
+                        if val > 0 and val != 480: return val
+                        if val == 480: fallback_480 = val
+    return fallback_480
+
+def guess_appid(root, exe_abs=None, api_dir=None):
+    prio = []
+    if api_dir: prio += [api_dir, os.path.join(api_dir, "steam_settings")]
+    if exe_abs:
+        exd = os.path.dirname(os.path.abspath(exe_abs))
+        prio += [exd, os.path.join(exd, "steam_settings")]
+    prio += [root, os.path.join(root, "steam_settings")]
+    for pd in prio:
+        aid = _read_appid_dir(pd)
+        if aid is not None: return aid
+    for r, dirs, _files in os.walk(root):
+        rel = os.path.relpath(r, root)
+        if rel != "." and rel.count(os.sep) >= 9: dirs[:] = []; continue
+        aid = _read_appid_dir(r)
+        if aid is not None: return aid
+    return None
+
+def write_configs_main(dst, orig_main):
+    req = {
+        "[main::general]": {"new_app_ticket": "1", "gc_token": "1"},
+        "[main::connectivity]": {"disable_lan_only": "1", "disable_networking": "0", "listen_port": "47584", "offline": "0"},
+    }
+    if not orig_main or not os.path.isfile(orig_main):
+        lines_m = ["[main::general]", "new_app_ticket=1", "gc_token=1", "", "[main::connectivity]", "disable_lan_only=1", "disable_networking=0", "listen_port=47584", "offline=0"]
+        open(dst, "w", encoding="utf-8").write(chr(10).join(lines_m) + chr(10))
+        return
+    src_lines = open(orig_main, encoding="utf-8-sig", errors="ignore").read().splitlines()
+    out = []; cur_sec = ""; seen_keys = {s: set() for s in req}; seen_secs = set()
+    for ln in src_lines:
+        st = ln.strip()
+        if st.startswith("[") and st.endswith("]"):
+            if cur_sec in req:
+                for rk, rv in req[cur_sec].items():
+                    if rk not in seen_keys[cur_sec]: out.append(f"{rk}={rv}"); seen_keys[cur_sec].add(rk)
+            cur_sec = st.lower(); seen_secs.add(cur_sec); out.append(ln); continue
+        if cur_sec in req and st and not st.startswith(("#", ";")) and "=" in st:
+            k = st.split("=", 1)[0].strip().lower()
+            if k in req[cur_sec]:
+                if k not in seen_keys[cur_sec]: out.append(f"{k}={req[cur_sec][k]}"); seen_keys[cur_sec].add(k)
+                continue
+        out.append(ln)
+    if cur_sec in req:
+        for rk, rv in req[cur_sec].items():
+            if rk not in seen_keys[cur_sec]: out.append(f"{rk}={rv}"); seen_keys[cur_sec].add(rk)
+    for s_name, kv in req.items():
+        if s_name not in seen_secs:
+            out.append(""); out.append(s_name)
+            for rk, rv in kv.items(): out.append(f"{rk}={rv}")
+    open(dst, "w", encoding="utf-8").write(chr(10).join(out) + chr(10))
+
+def write_steam_settings(st, appid, api_dir, native=False):
+    os.makedirs(st, exist_ok=True)
+    orig_st = os.path.join(api_dir, "steam_settings") if api_dir else ""
+    if api_dir:
+        for cif in (os.path.join(orig_st, "steam_interfaces.txt"), os.path.join(api_dir, "steam_interfaces.txt")):
+            if os.path.isfile(cif): shutil.copy2(cif, os.path.join(st, "steam_interfaces.txt")); break
+        skip_st = {"steam_interfaces.txt", "configs.main.ini", "configs.user.ini", "configs.app.ini", "configs.overlay.ini", "custom_broadcasts.txt", "steam_appid.txt", "auto_accept_invite.txt", "auto_send_invite.txt", "local_save.txt", "force_account_name.txt", "force_steamid.txt", "disable_networking.txt", "offline.txt"}
+        if os.path.isdir(orig_st):
+            for ent in os.listdir(orig_st):
+                el = ent.lower()
+                if el in skip_st or el.endswith(".bak"): continue
+                src_e = os.path.join(orig_st, ent); dst_e = os.path.join(st, ent)
+                if os.path.isfile(src_e): shutil.copy2(src_e, dst_e)
+                elif os.path.isdir(src_e): shutil.copytree(src_e, dst_e, dirs_exist_ok=True, symlinks=True)
+        if os.path.isfile(os.path.join(orig_st, "custom_broadcasts.txt")):
+            open(os.path.join(st, "custom_broadcasts.txt"), "w").write("")
+        for warn_f in ("local_save.txt", "force_account_name.txt", "force_steamid.txt", "disable_networking.txt", "offline.txt"):
+            if os.path.isfile(os.path.join(orig_st, warn_f)):
+                print(f"[split-add] UYARI: Oyundaki {orig_st}/{warn_f} split-screen izolasyonunu etkileyebilir (overlay icinde bos dosya ile gizlenemez; gerekirse .bak yapin).")
+    if appid: open(os.path.join(st, "steam_appid.txt"), "w").write(str(appid) + chr(10))
+    open(os.path.join(st, "auto_accept_invite.txt"), "w").write("")
+    open(os.path.join(st, "auto_send_invite.txt"), "w").write("")
+    open(os.path.join(st, "configs.user.ini"), "w").write(chr(10).join(["[user::general]", "#account_name=", "#account_steamid=", "#language=english", "#ip_country=US", "", "[user::saves]", "#local_save_path=./path/relative/to/dll", "saves_folder_name=GSE Saves"]) + chr(10))
+    orig_main = os.path.join(orig_st, "configs.main.ini") if orig_st else ""
+    write_configs_main(os.path.join(st, "configs.main.ini"), orig_main)
+    orig_app = os.path.join(orig_st, "configs.app.ini") if orig_st else ""
+    if orig_app and os.path.isfile(orig_app): shutil.copy2(orig_app, os.path.join(st, "configs.app.ini"))
+    else: open(os.path.join(st, "configs.app.ini"), "w").write(chr(10).join(["[app::dlcs]", "unlock_all=0"]) + chr(10))
+    orig_ovl = os.path.join(orig_st, "configs.overlay.ini") if orig_st else ""
+    if orig_ovl and os.path.isfile(orig_ovl): shutil.copy2(orig_ovl, os.path.join(st, "configs.overlay.ini"))
+    else: open(os.path.join(st, "configs.overlay.ini"), "w").write(chr(10).join(["[overlay::general]", "enable_experimental_overlay=0"]) + chr(10))
+
+if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+    print("Kullanim: split-add <lutris-slug|dosya> [--slug ad] [--players 2] [--appid ID] [--runner wine|linux] [--goldberg dll|steamclient|none] [--gb-variant regular|experimental] [--eos auto|dll|none] [--eos-appid ID] [--600p] [--horizontal] [--no-overlay|--overlay] [--netns|--no-netns] [--isolate-dbus] [--expose-wayland] [--reset-ids] [--no-register]")
+    sys.exit(1)
+
+target = sys.argv[1]; opts = sys.argv[2:]; slug = None; players = None; appid = None; runner_opt = None
+gb_mode = "dll"; gb_explicit = False; gb_variant = None; eos_mode = "auto"; eos_explicit = False; eos_appid_opt = None
+lowres = None; vert = None; reset_ids = False; do_reg = True; no_overlay_opt = False; force_overlay_opt = False; netns_opt = None; iso_dbus_opt = None; exp_wl_opt = None; i = 0
+while i < len(opts):
+    a = opts[i]
+    if a == "--slug" and i + 1 < len(opts): slug = opts[i + 1]; i += 2
+    elif a.startswith("--slug="): slug = a.split("=", 1)[1]; i += 1
+    elif a == "--players" and i + 1 < len(opts):
+        if not opts[i + 1].isdigit() or not (1 <= int(opts[i + 1]) <= 4): print("HATA: --players 1..4 olmali"); sys.exit(1)
+        players = int(opts[i + 1]); i += 2
+    elif a.startswith("--players="):
+        pv = a.split("=", 1)[1]
+        if not pv.isdigit() or not (1 <= int(pv) <= 4): print("HATA: --players 1..4 olmali"); sys.exit(1)
+        players = int(pv); i += 1
+    elif a == "--appid" and i + 1 < len(opts):
+        if not opts[i + 1].isdigit(): print("HATA: --appid sayi olmali"); sys.exit(1)
+        appid = int(opts[i + 1]); i += 2
+    elif a.startswith("--appid="):
+        av = a.split("=", 1)[1]
+        if not av.isdigit(): print("HATA: --appid sayi olmali"); sys.exit(1)
+        appid = int(av); i += 1
+    elif a == "--runner" and i + 1 < len(opts): runner_opt = opts[i + 1].lower(); i += 2
+    elif a.startswith("--runner="): runner_opt = a.split("=", 1)[1].lower(); i += 1
+    elif a == "--goldberg" and i + 1 < len(opts): gb_mode = opts[i + 1]; gb_explicit = True; i += 2
+    elif a.startswith("--goldberg="): gb_mode = a.split("=", 1)[1]; gb_explicit = True; i += 1
+    elif a == "--gb-variant" and i + 1 < len(opts): gb_variant = opts[i + 1].lower(); i += 2
+    elif a.startswith("--gb-variant="): gb_variant = a.split("=", 1)[1].lower(); i += 1
+    elif a == "--eos" and i + 1 < len(opts): eos_mode = opts[i + 1]; eos_explicit = True; i += 2
+    elif a.startswith("--eos="): eos_mode = a.split("=", 1)[1]; eos_explicit = True; i += 1
+    elif a == "--eos-appid" and i + 1 < len(opts): eos_appid_opt = opts[i + 1]; i += 2
+    elif a.startswith("--eos-appid="): eos_appid_opt = a.split("=", 1)[1]; i += 1
+    elif a == "--600p": lowres = True; i += 1
+    elif a == "--horizontal": vert = False; i += 1
+    elif a == "--vertical": vert = True; i += 1
+    elif a == "--no-overlay": no_overlay_opt = True; i += 1
+    elif a == "--overlay": force_overlay_opt = True; i += 1
+    elif a == "--netns": netns_opt = True; i += 1
+    elif a == "--no-netns": netns_opt = False; i += 1
+    elif a == "--isolate-dbus": iso_dbus_opt = True; i += 1
+    elif a == "--no-isolate-dbus": iso_dbus_opt = False; i += 1
+    elif a == "--expose-wayland": exp_wl_opt = True; i += 1
+    elif a == "--no-expose-wayland": exp_wl_opt = False; i += 1
+    elif a == "--reset-ids": reset_ids = True; i += 1
+    elif a == "--no-register": do_reg = False; i += 1
+    else: i += 1
+
+if not slug:
+    slug = (re.sub("[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(target))[0].lower()).strip("._-") or "oyun") if os.path.isfile(target) else target
+if not slug or slug.startswith((".", "-")) or not re.match("^[A-Za-z0-9._-]+$", slug):
+    print(f"HATA: Gecersiz oyun slug: {slug}"); sys.exit(1)
+
+direct_exe = os.path.abspath(target) if (os.path.isfile(target) and not target.lower().endswith((".yml", ".yaml"))) else None
+yml_path = target if (os.path.isfile(target) and not direct_exe) else None; orig_slug = slug; db_name = None; db_runner = None
+if not direct_exe and not yml_path and os.path.isfile(db_path):
+    try:
+        con = sqlite3.connect(db_path, timeout=10.0)
+        if runner_opt:
+            row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug = ? AND runner = ? ORDER BY installed DESC, id ASC", (target, runner_opt)).fetchone()
+            t_esc = target.replace(chr(92), chr(92)*2).replace("%", chr(92) + "%").replace("_", chr(92) + "_")
+            if not row: row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug LIKE ? ESCAPE '\' AND slug NOT LIKE ? AND runner = ? ORDER BY installed DESC, length(slug) ASC", (f"{t_esc}%", "%-split-screen%", runner_opt)).fetchone()
+        else:
+            row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug = ? ORDER BY installed DESC, (CASE WHEN runner = 'wine' THEN 0 ELSE 1 END), id ASC", (target,)).fetchone()
+            t_esc = target.replace(chr(92), chr(92)*2).replace("%", chr(92) + "%").replace("_", chr(92) + "_")
+            if not row: row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug LIKE ? ESCAPE '\' AND slug NOT LIKE ? ORDER BY installed DESC, (CASE WHEN runner = 'wine' THEN 0 ELSE 1 END), length(slug) ASC", (f"{t_esc}%", "%-split-screen%")).fetchone()
+        con.close()
+        if row and row[2]:
+            cy = os.path.join(lutris_games, f"{row[2]}.yml")
+            if os.path.isfile(cy): yml_path = cy; db_name = row[0]; orig_slug = row[1]; db_runner = row[3]
+    except Exception: pass
+
+if not direct_exe and not yml_path:
+    cands = sorted(glob.glob(os.path.join(lutris_games, f"{target}*.yml")))
+    cands = [c for c in cands if not c.endswith(".bak") and "-split-screen-" not in c]
+    exact_c = [c for c in cands if re.match(f"^{re.escape(target)}-[0-9]+[.]yml$", os.path.basename(c))]
+    if exact_c: cands = exact_c
+    if not cands: print(f"HATA: Lutris icinde {target} YAML bulunamadi."); sys.exit(1)
+    yml_path = cands[0]
+
+if direct_exe:
+    gsec, ssec = {}, {}; exe_abs = direct_exe; has_wdir = False
+    gameroot = os.path.dirname(exe_abs); seed_pfx = ""; extra_args = ""
+else:
+    tree = parse_yml_tree(yml_path)
+    gsec = tree.get("game", {}) if isinstance(tree.get("game"), dict) else {}
+    ssec = tree.get("system", {}) if isinstance(tree.get("system"), dict) else {}
+    exe_abs = str(gsec.get("exe", "")); has_wdir = bool(gsec.get("working_dir"))
+    gameroot = str(gsec.get("working_dir") or os.path.dirname(exe_abs))
+    seed_pfx = str(gsec.get("prefix", "")); extra_args = str(gsec.get("args", ""))
+if not exe_abs or not os.path.isfile(exe_abs) or not os.path.isdir(gameroot):
+    print(f"HATA: Oyun exe veya klasoru bulunamadi: {exe_abs} / {gameroot}"); sys.exit(1)
+gameroot = resolve_gameroot(gameroot, exe_abs); abs_exe, abs_root = os.path.abspath(exe_abs), os.path.abspath(gameroot)
+try: in_root = (os.path.commonpath([abs_exe, abs_root]) == abs_root)
+except ValueError: in_root = False
+if not in_root:
+    print(f"HATA: EXE ({abs_exe}) oyun kokunun ({abs_root}) disinda. Lutris working_dir ayarini duzeltin."); sys.exit(1)
+rel_exe = os.path.relpath(abs_exe, abs_root)
+
+gname = db_name or slug.replace(chr(45), chr(32)).title()
+if not direct_exe and not db_name and yml_path:
+    try:
+        con = sqlite3.connect(db_path, timeout=10.0); cfg_stem = os.path.basename(yml_path).rsplit(".", 1)[0]
+        row = con.execute("SELECT name, slug, runner FROM games WHERE configpath = ?", (cfg_stem,)).fetchone()
+        if row:
+            if row[0]: gname = row[0]
+            if row[1]: orig_slug = row[1]
+            if row[2]: db_runner = row[2]
+        con.close()
+    except Exception: pass
+
+cfg_out = os.path.join(base, "games", f"{slug}.json")
+prev_cfg = {}
+if os.path.isfile(cfg_out):
+    try:
+        _d = json.load(open(cfg_out, encoding="utf-8"))
+        if isinstance(_d, dict): prev_cfg = _d
+    except Exception: pass
+
+native, arch = detect_binary(exe_abs)
+if (db_runner == "linux" or runner_opt == "linux") and not exe_abs.lower().endswith((".exe", ".bat", ".cmd", ".msi")):
+    native = True
+if native and not os.access(exe_abs, os.X_OK):
+    print(f"[split-add] UYARI: {exe_abs} calistirilabilir (+x) degil.")
+sys_dirs = {"/", "/bin", "/sbin", "/usr", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt"}
+in_sys_dir = abs_root in sys_dirs
+apps_dir_u = os.path.abspath(os.path.expanduser("~/Applications"))
+shared_app_dir = (not has_wdir) and (in_sys_dir or abs_root == apps_dir_u or exe_abs.lower().endswith(".appimage"))
+no_overlay = no_overlay_opt or ((not force_overlay_opt) and (bool(prev_cfg.get("no_overlay", False)) or in_sys_dir or (not has_wdir and (abs_root == apps_dir_u or exe_abs.lower().endswith(".appimage")))))
+want_64 = (arch == "x64")
+
+if shared_app_dir:
+    api_hits, eos_hits = [], []
+elif native:
+    api_hits = find_all_dlls(gameroot, exe_abs, "libsteam_api.so", "libsteam_api64.so")
+    eos_w = "libeossdk-linuxarm64-shipping.so" if arch == "ARM64" else "libeossdk-linux-shipping.so"
+    eos_hits = find_all_dlls(gameroot, exe_abs, eos_w, "libeossdk-linux-shipping.so")
+else:
+    api_hits = find_all_dlls(gameroot, exe_abs, "steam_api64.dll" if want_64 else "steam_api.dll", "steam_api.dll" if want_64 else "steam_api64.dll")
+    eos_hits = find_all_dlls(gameroot, exe_abs, "eossdk-win64-shipping.dll" if want_64 else "eossdk-win32-shipping.dll", "eossdk-win32-shipping.dll" if want_64 else "eossdk-win64-shipping.dll")
+
+api_dir, api_dll = api_hits[0] if api_hits else (None, None)
+if appid is None and not shared_app_dir: appid = guess_appid(gameroot, exe_abs, api_dir)
+if appid is None and "steam_appid" in prev_cfg: appid = prev_cfg["steam_appid"]
+if native:
+    if api_dir and api_dll: _, arch = detect_binary(os.path.join(api_dir, api_dll))
+    is64 = (arch == "x64")
+elif api_dll:
+    is64 = (api_dll.lower() == "steam_api64.dll")
+    if is64 != want_64: print(f"[split-add] UYARI: EXE 64bit={want_64} ama yalnizca {api_dll} bulundu.")
+else: is64 = want_64
+
+eos_dir, eos_dll = eos_hits[0] if eos_hits else (None, None)
+if eos_mode == "auto":
+    if not eos_explicit and "eos_mode" in prev_cfg: eos_mode = prev_cfg["eos_mode"]
+    else: eos_mode = "dll" if eos_dll else "none"
+if no_overlay and (gb_mode == "dll" or eos_mode == "dll"):
+    print("[split-add] UYARI: no_overlay=True iken overlay DLL dosyalari baglanmaz! Gerekirse --overlay veya --goldberg steamclient kullanin.")
+if not gb_explicit:
+    if "goldberg_mode" in prev_cfg: gb_mode = prev_cfg["goldberg_mode"]
+    elif not api_dll: gb_mode = "none"
+if not gb_variant: gb_variant = prev_cfg.get("goldberg_variant") or ("regular" if native else "experimental")
+gb_linux_dir = os.path.join(gb_root, "releaselinux", gb_variant)
+if not os.path.isdir(gb_linux_dir):
+    alt_v = "experimental" if gb_variant == "regular" else "regular"
+    if os.path.isdir(os.path.join(gb_root, "releaselinux", alt_v)): gb_linux_dir = os.path.join(gb_root, "releaselinux", alt_v)
+
+r_name = db_runner or runner_opt or ("linux" if native else "wine")
+inh_env = {}; runner_wsec = {}
+for lroot in (os.path.expanduser("~/.config/lutris"), os.path.expanduser("~/.local/share/lutris")):
+    for yfp, is_run in ((os.path.join(lroot, "system.yml"), False), (os.path.join(lroot, "runners", f"{r_name}.yml"), True)):
+        if os.path.isfile(yfp):
+            lt = parse_yml_tree(yfp)
+            ls = lt.get("system", {}) if isinstance(lt.get("system"), dict) else {}
+            le = ls.get("env", {})
+            if isinstance(le, dict):
+                for ek, ev in le.items(): inh_env[str(ek)] = str(ev)
+            if is_run and isinstance(lt.get("wine"), dict):
+                runner_wsec.update(lt.get("wine", {}))
+env_d = {}; skip_env = {"WINEPREFIX", "PROTONPATH", "MANGOHUD", "MANGOHUD_CONFIG", "ENABLE_VKBASALT", "PROTON_USE_WOW64", "PROTON_ENABLE_WAYLAND"}
+inh_skip = skip_env | {"MESA_LOADER_DRIVER_OVERRIDE", "GALLIUM_DRIVER", "LD_PRELOAD", "MANGOHUD_DLSYM", "ENABLE_GAMESCOPE_WSI", "GAMEID"}
+for ek, ev in inh_env.items():
+    if ek not in inh_skip and not ek.startswith("STEAM_"): env_d[ek] = ev
+prev_env = prev_cfg.get("env", {})
+if isinstance(prev_env, dict):
+    for ek, ev in prev_env.items():
+        eks = str(ek)
+        if eks not in skip_env and not eks.startswith("STEAM_"): env_d[eks] = str(ev)
+base_env = ssec.get("env", {})
+if isinstance(base_env, dict):
+    for ek, ev in base_env.items():
+        eks = str(ek)
+        if eks not in skip_env and not eks.startswith("STEAM_"): env_d[eks] = str(ev)
+all_env_raw = dict(inh_env)
+if isinstance(base_env, dict):
+    for ek, ev in base_env.items(): all_env_raw[str(ek)] = str(ev)
+lutris_vkbasalt = (all_env_raw["ENABLE_VKBASALT"] == "1") if "ENABLE_VKBASALT" in all_env_raw else True
+lutris_wow64 = (all_env_raw["PROTON_USE_WOW64"] == "1") if "PROTON_USE_WOW64" in all_env_raw else True
+game_wsec = (tree.get("wine", {}) if (not direct_exe and isinstance(tree, dict) and isinstance(tree.get("wine"), dict)) else {})
+proton_ver = str(game_wsec.get("version") or prev_cfg.get("proton") or runner_wsec.get("version") or "Proton-CachyOS Latest-x86_64_v3")
+if native: env_d.pop("WINEDLLOVERRIDES", None)
+
+gdir = os.path.join(base, "games", slug)
+ovl_root = os.path.join(gdir, "overlay")
+if gb_mode == "dll":
+    if native:
+        so_targets = api_hits if api_hits else [(None, "libsteam_api.so")]
+        for h_dir, h_dll in so_targets:
+            h_arch = detect_binary(os.path.join(h_dir, h_dll))[1] if h_dir else arch
+            src_so = os.path.join(gb_linux_dir, h_arch, "libsteam_api.so")
+            if not os.path.isfile(src_so): src_so = os.path.join(gb_linux_dir, "x64", "libsteam_api.so")
+            ovl_sub = os.path.relpath(h_dir, gameroot) if h_dir else os.path.dirname(rel_exe)
+            ovl_target = ovl_root if ovl_sub in (".", "") else os.path.join(ovl_root, ovl_sub)
+            st = os.path.join(ovl_target, "steam_settings"); os.makedirs(ovl_target, exist_ok=True)
+            if os.path.isfile(src_so): shutil.copy2(src_so, os.path.join(ovl_target, h_dll))
+            else: print(f"[split-add] UYARI: {src_so} bulunamadi!")
+            write_steam_settings(st, appid, h_dir, native=True)
+    else:
+        dll_targets = api_hits if api_hits else [(None, "steam_api64.dll" if is64 else "steam_api.dll")]
+        ovr_names = set()
+        for h_dir, h_dll in dll_targets:
+            h_64 = (h_dll.lower() == "steam_api64.dll")
+            win_var = "regular" if (gb_variant == "regular" and os.path.isdir(os.path.join(gb_root, "regular"))) else "experimental"
+            src_dll = os.path.join(gb_root, win_var, "x64" if h_64 else "x86", h_dll)
+            ovl_sub = os.path.relpath(h_dir, gameroot) if h_dir else os.path.dirname(rel_exe)
+            ovl_target = ovl_root if ovl_sub in (".", "") else os.path.join(ovl_root, ovl_sub)
+            st = os.path.join(ovl_target, "steam_settings"); os.makedirs(ovl_target, exist_ok=True)
+            if os.path.isfile(src_dll): shutil.copy2(src_dll, os.path.join(ovl_target, h_dll))
+            else: print(f"[split-add] UYARI: {src_dll} bulunamadi!")
+            write_steam_settings(st, appid, h_dir, native=False)
+            ovr_names.add(h_dll[:-4])
+        for onm in sorted(ovr_names):
+            env_d["WINEDLLOVERRIDES"] = add_dll_override(env_d.get("WINEDLLOVERRIDES", ""), onm)
+elif gb_mode == "steamclient":
+    write_steam_settings(os.path.join(gdir, "goldberg_data", "steam_settings"), appid, api_dir, native=native)
+    for onm in ("steam_api64", "steam_api"):
+        if "WINEDLLOVERRIDES" in env_d:
+            nv = remove_dll_override(env_d["WINEDLLOVERRIDES"], onm)
+            if nv: env_d["WINEDLLOVERRIDES"] = nv
+            else: env_d.pop("WINEDLLOVERRIDES", None)
+    if native:
+        sc_dir = os.path.join(gdir, "goldberg_steamclient", arch); os.makedirs(sc_dir, exist_ok=True)
+        sc_src = os.path.join(gb_linux_dir, arch, "steamclient.so")
+        if os.path.isfile(sc_src): shutil.copy2(sc_src, os.path.join(sc_dir, "steamclient.so"))
+    for old_api in glob.glob(os.path.join(ovl_root, "**", "libsteam_api*.so" if native else "steam_api*.dll"), recursive=True):
+        try: os.remove(old_api)
+        except Exception: pass
+    for old_st in glob.glob(os.path.join(ovl_root, "**", "steam_settings"), recursive=True):
+        if os.path.isdir(old_st): shutil.rmtree(old_st, ignore_errors=True)
+else:
+    for old_st in glob.glob(os.path.join(ovl_root, "**", "steam_settings"), recursive=True):
+        if os.path.isdir(old_st): shutil.rmtree(old_st, ignore_errors=True)
+    for pat_rm in ("steam_api*.dll", "libsteam_api*.so"):
+        for old_api in glob.glob(os.path.join(ovl_root, "**", pat_rm), recursive=True):
+            try: os.remove(old_api)
+            except Exception: pass
+    for onm in ("steam_api64", "steam_api"):
+        if "WINEDLLOVERRIDES" in env_d:
+            nv = remove_dll_override(env_d["WINEDLLOVERRIDES"], onm)
+            if nv: env_d["WINEDLLOVERRIDES"] = nv
+            else: env_d.pop("WINEDLLOVERRIDES", None)
+
+profiles = prev_cfg.get("profiles") or ["Player1", "Player2", "Player3", "Player4"]
+eos_info = None
+if eos_mode == "dll":
+    if native:
+        def_eos = "libEOSSDK-LinuxArm64-Shipping.so" if arch == "ARM64" else "libEOSSDK-Linux-Shipping.so"
+    else:
+        def_eos = "EOSSDK-Win64-Shipping.dll" if want_64 else "EOSSDK-Win32-Shipping.dll"
+    eos_targets = eos_hits if eos_hits else [(None, def_eos)]
+    eos_target_dll = eos_targets[0][1]
+    if not native and eos_dll and (("win64" in eos_dll.lower()) != want_64): print(f"[split-add] UYARI: EXE 64bit={want_64} ama yalnizca {eos_dll} bulundu.")
+    eos_stats = []; eos_ovr = set(); ovl_eos_rels = []
+    for e_dir, e_dll in eos_targets:
+        src_eos = find_nucleus_eos_dll(e_dll, arch)
+        ovl_eos_rel = os.path.relpath(e_dir, gameroot) if e_dir else os.path.dirname(rel_exe)
+        ovl_eos_rels.append(ovl_eos_rel)
+        ovl_eos_dir = ovl_root if ovl_eos_rel in (".", "") else os.path.join(ovl_root, ovl_eos_rel)
+        ovl_eos_file = os.path.join(ovl_eos_dir, e_dll)
+        orig_eos_file = os.path.join(e_dir, e_dll) if e_dir else None
+        if src_eos:
+            if orig_eos_file and os.path.isfile(orig_eos_file) and file_sha256(src_eos) == file_sha256(orig_eos_file):
+                eos_stats.append("oyundaki ile ayni (kopyalanmadi)")
+                if os.path.isfile(ovl_eos_file): os.remove(ovl_eos_file)
+            else: os.makedirs(ovl_eos_dir, exist_ok=True); shutil.copy2(src_eos, ovl_eos_file); eos_stats.append("overlay/ altina kopyalandi")
+        else:
+            eos_stats.append("nucleus icinde bulunamadi"); print(f"[split-add] UYARI: nucleus icinde {e_dll} bulunamadi; oyundaki dosya korunacak.")
+        if not native: eos_ovr.add(e_dll[:-4])
+    if not native:
+        for onm in sorted(eos_ovr):
+            env_d["WINEDLLOVERRIDES"] = add_dll_override(env_d.get("WINEDLLOVERRIDES", ""), onm)
+    existing_cfg, existing_rels = (None, []) if shared_app_dir else find_existing_eos_cfg(gameroot, exe_abs, eos_dir)
+    resolved_eos_appid = resolve_eos_appid(eos_appid_opt, existing_cfg, extra_args, gname, slug)
+    nepice_rels = list(dict.fromkeys([os.path.dirname(rel_exe) or "."] + [r or "." for r in ovl_eos_rels] + existing_rels))
+    for slot in (1, 2, 3, 4):
+        pname = profiles[slot - 1] if slot - 1 < len(profiles) else f"Oyuncu{slot}"
+        old_ep, old_pu = "", ""
+        if not reset_ids:
+            for old_nf in sorted(glob.glob(os.path.join(gdir, f"overlay_p{slot}", "**", "NemirtingasEpicEmu.json"), recursive=True)):
+                try:
+                    _od = json.load(open(old_nf, encoding="utf-8"))
+                    _u = _od.get("EOSEmu", {}).get("User", {})
+                    if _u.get("EpicId") and _u.get("ProductUserId"):
+                        old_ep, old_pu = _u["EpicId"], _u["ProductUserId"]; break
+                except Exception: pass
+        epic_id = old_ep or hashlib.sha256(f"split-eos-epic:{slot}:{pname}".encode("utf-8")).hexdigest()[:32]
+        puid = old_pu or ("0002" + hashlib.sha256(f"split-eos-puid:{slot}:{pname}".encode("utf-8")).hexdigest()[:28])
+        eos_cfg = make_eos_cfg(existing_cfg, resolved_eos_appid, pname, epic_id, puid)
+        for nrel in nepice_rels:
+            base_ovl = os.path.join(gdir, f"overlay_p{slot}")
+            ndir = os.path.join(base_ovl, "nepice_settings") if nrel in (".", "") else os.path.join(base_ovl, nrel, "nepice_settings")
+            os.makedirs(ndir, exist_ok=True)
+            open(os.path.join(ndir, "NemirtingasEpicEmu.json"), "w", encoding="utf-8").write(json.dumps(eos_cfg, indent=2) + chr(10))
+    eos_info = f"{eos_target_dll} ({eos_stats[0]}, EosAppId={resolved_eos_appid})"
+else:
+    for pat_e in ("EOSSDK-Win*-Shipping.dll", "libEOSSDK-Linux*-Shipping.so"):
+        for old_eos_dll in glob.glob(os.path.join(ovl_root, "**", pat_e), recursive=True):
+            try: os.remove(old_eos_dll)
+            except Exception: pass
+    for old_eos in glob.glob(os.path.join(gdir, "overlay_p*", "**", "NemirtingasEpicEmu.json"), recursive=True):
+        try: os.remove(old_eos)
+        except Exception: pass
+    for onm in ("EOSSDK-Win64-Shipping", "EOSSDK-Win32-Shipping"):
+        if "WINEDLLOVERRIDES" in env_d:
+            nv = remove_dll_override(env_d["WINEDLLOVERRIDES"], onm)
+            if nv: env_d["WINEDLLOVERRIDES"] = nv
+            else: env_d.pop("WINEDLLOVERRIDES", None)
+
+prev_args = prev_cfg.get("args", "")
+if extra_args and prev_args and extra_args != prev_args:
+    print(f"[split-add] UYARI: Lutris args ({extra_args}) onceki ozel args ({prev_args}) degerini eziyor!")
+_eff_netns = (netns_opt if netns_opt is not None else bool(prev_cfg.get("netns", gb_mode != "none" or eos_mode != "none")))
+if (not _eff_netns) and gb_mode != "none": print("[split-add] UYARI: netns=False ve Goldberg aktif; configs.main.ini disable_lan_only=1 dis ag isteklerine izin verebilir.")
+cfg = dict(prev_cfg)
+cfg.update({
+    "name": gname, "lutris_slug": orig_slug, "native": native, "arch": arch, "no_overlay": no_overlay,
+    "exe": rel_exe, "gameroot": gameroot,
+    "seed_prefix": ("" if native else seed_pfx),
+    "proton": ("" if native else proton_ver),
+    "players": players if players is not None else int(prev_cfg.get("players", 2)),
+    "profiles": profiles,
+    "vertical_2p": vert if vert is not None else bool(prev_cfg.get("vertical_2p", True)),
+    "lowres_600p": lowres if lowres is not None else bool(prev_cfg.get("lowres_600p", False)),
+    "stretch_wide": bool(prev_cfg.get("stretch_wide", False)),
+    "wow64": (False if native else (bool(prev_cfg["wow64"]) if "wow64" in prev_cfg else lutris_wow64)),
+    "sony_xinput": (False if native else bool(prev_cfg.get("sony_xinput", True))),
+    "grab_cursor": bool(prev_cfg.get("grab_cursor", False)),
+    "isolate_tmp": bool(prev_cfg.get("isolate_tmp", False)),
+    "isolate_dbus": (iso_dbus_opt if iso_dbus_opt is not None else bool(prev_cfg.get("isolate_dbus", False))),
+    "expose_wayland": (exp_wl_opt if exp_wl_opt is not None else bool(prev_cfg.get("expose_wayland", False))),
+    "netns": (netns_opt if netns_opt is not None else bool(prev_cfg.get("netns", gb_mode != "none" or eos_mode != "none"))),
+    "fps_limit": int(prev_cfg.get("fps_limit", 60)), "vkbasalt": (bool(prev_cfg["vkbasalt"]) if "vkbasalt" in prev_cfg else lutris_vkbasalt), "mangohud_af": int(prev_cfg.get("mangohud_af", 16)),
+    "steam_appid": appid, "goldberg_mode": gb_mode, "eos_mode": eos_mode, "no_register": (not do_reg),
+    "goldberg_win_dir": os.path.join(gb_root, "steamclient_experimental"),
+    "goldberg_linux_dir": gb_linux_dir, "goldberg_variant": gb_variant,
+    "args": extra_args or prev_cfg.get("args", ""), "env": env_d,
+})
+os.makedirs(os.path.join(base, "games"), exist_ok=True)
+open(cfg_out, "w").write(json.dumps(cfg, indent=2) + chr(10))
+print(f"[split-add] {gname} -> {cfg_out} (native={native}, arch={arch}, AppID={appid}, Goldberg={gb_mode}, EOS={eos_mode})")
+if eos_info: print(f"  EOS: {eos_info}")
+if do_reg: subprocess.run([os.path.expanduser("~/.local/bin/split-register"), slug])

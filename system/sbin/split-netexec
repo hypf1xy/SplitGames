@@ -1,0 +1,105 @@
+#!/usr/bin/python3
+import json, os, pwd, select, signal, stat, subprocess, sys, time
+
+if len(sys.argv) < 4: sys.exit(1)
+slot, env_fp, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+if slot not in ("1", "2", "3", "4"): sys.exit(2)
+
+sudo_user = os.environ.get("SUDO_USER", "").strip()
+sudo_uid_s = os.environ.get("SUDO_UID", "").strip()
+if not sudo_user or sudo_user == "root" or not sudo_uid_s.isdigit():
+    sys.stderr.write("[split-netexec] Valid SUDO_USER/SUDO_UID required (refusing root)." + chr(10))
+    sys.exit(2)
+pw = pwd.getpwnam(sudo_user)
+if pw.pw_uid < 1000 or pw.pw_uid != int(sudo_uid_s):
+    sys.stderr.write("[split-netexec] SUDO_USER/SUDO_UID mismatch or system user." + chr(10))
+    sys.exit(2)
+
+fd = os.open(f"/run/netns/split-p{slot}", os.O_RDONLY)
+os.setns(fd, os.CLONE_NEWNET)
+os.close(fd)
+
+os.initgroups(pw.pw_name, pw.pw_gid)
+os.setgid(pw.pw_gid)
+os.setuid(pw.pw_uid)
+
+try:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    efd = os.open(env_fp, flags)
+    with os.fdopen(efd, "r", encoding="utf-8") as ef:
+        st = os.fstat(ef.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != pw.pw_uid:
+            raise PermissionError("env file must be a regular file owned by caller")
+        env_data = json.load(ef)
+    if not isinstance(env_data, dict):
+        raise ValueError("env JSON must be a dict")
+except Exception as e:
+    sys.stderr.write(f"[split-netexec] Failed to read env ({env_fp}): {e}" + chr(10))
+    sys.exit(1)
+
+watch_s = str(env_data.pop("SPLIT_WATCH_PID", "")).strip()
+watch_pid = int(watch_s) if watch_s.isdigit() else 0
+os.environ.clear()
+os.environ.update({str(k): str(v) for k, v in env_data.items()})
+if watch_pid <= 1: os.execvp(cmd[0], cmd)
+try: os.kill(watch_pid, 0)
+except ProcessLookupError: sys.exit(1)
+except PermissionError: pass
+
+p = subprocess.Popen(cmd, start_new_session=True)
+stop_req = False
+def on_sig(_signum, _frame):
+    global stop_req
+    stop_req = True
+signal.signal(signal.SIGTERM, on_sig)
+signal.signal(signal.SIGINT, on_sig)
+
+def stop_child(code):
+    if p.poll() is None:
+        try: os.killpg(p.pid, signal.SIGTERM)
+        except Exception:
+            try: p.terminate()
+            except Exception: pass
+        for _ in range(60):
+            if p.poll() is not None: break
+            time.sleep(0.1)
+    if p.poll() is None:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except Exception:
+            try: p.kill()
+            except Exception: pass
+        try: p.wait(timeout=1.0)
+        except Exception: pass
+    sys.exit(code)
+
+pfd_c = None; pfd_w = None
+try:
+    pfd_c = os.pidfd_open(p.pid)
+    pfd_w = os.pidfd_open(watch_pid)
+    pl = select.poll()
+    pl.register(pfd_c, select.POLLIN)
+    pl.register(pfd_w, select.POLLIN)
+    while True:
+        if stop_req: stop_child(143)
+        try: evs = pl.poll(500)
+        except InterruptedError: continue
+        for ev_fd, _ in evs:
+            if ev_fd == pfd_c:
+                rc = p.wait()
+                sys.exit(rc if rc >= 0 else 128 - rc)
+            if ev_fd == pfd_w:
+                stop_child(1)
+except (AttributeError, OSError):
+    while True:
+        if stop_req: stop_child(143)
+        rc = p.poll()
+        if rc is not None: sys.exit(rc if rc >= 0 else 128 - rc)
+        try: os.kill(watch_pid, 0)
+        except ProcessLookupError: stop_child(1)
+        except PermissionError: pass
+        time.sleep(0.3)
+finally:
+    for fdx in (pfd_c, pfd_w):
+        if fdx is not None:
+            try: os.close(fdx)
+            except OSError: pass
