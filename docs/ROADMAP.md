@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-20
 Repository: https://github.com/hypf1xy/SplitGames
-Default branch: `v3-rust` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
+Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
 
 ## Verified baseline (v3.0.0)
 

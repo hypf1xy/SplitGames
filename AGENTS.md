@@ -2,7 +2,7 @@
 
 ## Overview
 - Repository: https://github.com/hypf1xy/SplitGames
-- Default branch: `v3-rust` (legacy Python/PySide6 v2.0.1 stays on `legacy-python`; do not delete or rewrite `legacy-python` or tags `v1.0.0..v2.0.1`).
+- Default branch: `main` (legacy Python/PySide6 v2.0.1 stays on `legacy-python`; do not delete or rewrite `legacy-python` or tags `v1.0.0..v2.0.1`).
 - Stack: Rust Edition 2024 (Cargo resolver 3), `CXX-Qt 0.10` + QML/Kirigami (`Qt 6.12`), `smithay-client-toolkit 0.21`, `ratatui 0.30`, `zbus =6.6.0`, `nix 0.32`.
 - Target OS: CachyOS (Arch-based), KDE Plasma 6.8 Wayland.
 

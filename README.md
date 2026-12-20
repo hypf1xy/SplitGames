@@ -4,7 +4,7 @@
 
 Run 1–4 player local split-screen co-op on one Linux PC from a single game install.
 
-[![CI](https://github.com/hypf1xy/SplitGames/actions/workflows/ci.yml/badge.svg?branch=v3-rust)](https://github.com/hypf1xy/SplitGames/actions/workflows/ci.yml)
+[![CI](https://github.com/hypf1xy/SplitGames/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hypf1xy/SplitGames/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/hypf1xy/SplitGames)](https://github.com/hypf1xy/SplitGames/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20KWin%20%C2%B7%20Hyprland%20%C2%B7%20niri-informational)
