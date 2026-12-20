@@ -83,7 +83,17 @@ jobs:
             test -d squashfs-root/usr/qml/org/kde/kirigami
             test -d squashfs-root/usr/qml/org/kde/desktop
             test -x squashfs-root/usr/lib/splitgames/split-netexec
-            LD_LIBRARY_PATH="$CHK_DIR/squashfs-root/usr/lib" ldd squashfs-root/usr/bin/split-gui-rs | grep -i "not found" && exit 1 || true
+            for bin in squashfs-root/usr/bin/split-gui-rs squashfs-root/usr/bin/splitgames squashfs-root/usr/plugins/platforms/libqxcb.so squashfs-root/usr/plugins/platforms/libqwayland.so; do
+              [ -e "$bin" ] || continue
+              LDD_OUT="$(LD_LIBRARY_PATH="$CHK_DIR/squashfs-root/usr/lib" ldd "$bin")"
+              case "$LDD_OUT" in
+                *"not found"*)
+                  echo "ERROR: Missing shared library in $bin:" >&2
+                  echo "$LDD_OUT" >&2
+                  exit 1
+                  ;;
+              esac
+            done
           )
       - name: Upload workflow artifacts (manual run)
         if: github.event_name == 'workflow_dispatch'

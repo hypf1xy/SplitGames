@@ -176,7 +176,8 @@ install -m 0755 "$ROOT_DIR/system/sbin/split-net-diag" "$APPDIR/usr/lib/splitgam
 cp -a "$ROOT_DIR/system" "$APPDIR/usr/lib/splitgames/system"
 install -m 0644 "$ROOT_DIR/assets/icons/split-gui.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/split-gui.svg"
 
-# 8) Ozel AppRun (CLI/TUI'da LD_LIBRARY_PATH sizintisi yok; GUI'de Qt/QML yollari izole)
+# 8) Ozel AppRun (once linuxdeploy symlink'ini sil; yoksa split-gui-rs ustune yazar!)
+rm -f "$APPDIR/AppRun"
 cat <<'APPRUN' > "$APPDIR/AppRun"
 #!/usr/bin/env bash
 set -euo pipefail
@@ -237,7 +238,18 @@ if [ ! -e "$APPDIR/.DirIcon" ]; then
   fi
 fi
 [ -e "$APPDIR/.DirIcon" ] || { echo "ERROR: .DirIcon missing in $APPDIR" >&2; exit 1; }
-[ -x "$APPDIR/AppRun" ] || { echo "ERROR: AppRun not executable in $APPDIR" >&2; exit 1; }
+[ ! -L "$APPDIR/AppRun" ] && [ -f "$APPDIR/AppRun" ] && [ -x "$APPDIR/AppRun" ] || {
+  echo "ERROR: AppRun must be a regular executable file in $APPDIR" >&2
+  exit 1
+}
+SPLIT_GUI_TYPE="$(file -b "$APPDIR/usr/bin/split-gui-rs")"
+case "$SPLIT_GUI_TYPE" in
+  *ELF*) ;;
+  *)
+    echo "ERROR: split-gui-rs is not an ELF binary: $SPLIT_GUI_TYPE" >&2
+    exit 1
+    ;;
+esac
 chmod -R a+rX "$APPDIR"
 
 APPIMAGE_NAME="SplitGames-${VERSION}-x86_64.AppImage"
