@@ -68,7 +68,18 @@ install -m 0755 "$ROOT_DIR/target/release/split-tui" "$APPDIR/usr/bin/split-tui"
 export PATH="$TOOLS_DIR/linuxdeploy-plugin-qt/usr/bin:$PATH"
 export QMAKE="$QMAKE_BIN"
 export QML_SOURCES_PATHS="$ROOT_DIR/crates/split-gui/qml"
-export EXTRA_PLATFORM_PLUGINS="libqwayland-egl.so;libqwayland-generic.so"
+WAYLAND_PLAT_PLUGINS=()
+for p in libqwayland.so libqwayland-egl.so libqwayland-generic.so; do
+  [ -f "$QT_PLUGINS_DIR/platforms/$p" ] && WAYLAND_PLAT_PLUGINS+=("$p")
+done
+if [ "${#WAYLAND_PLAT_PLUGINS[@]}" -gt 0 ]; then
+  EXTRA_PLATFORM_PLUGINS="$(IFS=';'; echo "${WAYLAND_PLAT_PLUGINS[*]}")"
+  export EXTRA_PLATFORM_PLUGINS
+  echo "Using Wayland platform plugin(s): $EXTRA_PLATFORM_PLUGINS"
+else
+  unset EXTRA_PLATFORM_PLUGINS
+  echo "WARNING: No Wayland platform plugin found under $QT_PLUGINS_DIR/platforms" >&2
+fi
 export DISABLE_COPYRIGHT_FILES_DEPLOYMENT=1
 export NO_STRIP=1
 
