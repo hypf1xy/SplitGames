@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Stdlib curses interface for SSH / headless SplitGames control."""
+import curses, glob, json, os, subprocess, sys
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local/share/split-screen")
+BIN_DIR = os.path.join(HOME, ".local/bin")
+WMS = ("auto", "kwin", "hyprland", "niri")
+
+
+def load_games() -> list[dict]:
+    out = []
+    for fp in sorted(glob.glob(os.path.join(BASE, "games", "*.json"))):
+        try:
+            d = json.load(open(fp, encoding="utf-8"))
+            if isinstance(d, dict):
+                d["_slug"] = os.path.basename(fp)[:-5]; out.append(d)
+        except (OSError, json.JSONDecodeError):
+            pass
+    return out
+
+
+def active_slugs() -> set[str]:
+    sdir = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "split-run")
+    return {fn[:-8] for fn in os.listdir(sdir) if fn.endswith(".session")} if os.path.isdir(sdir) else set()
+
+
+def tui_main(stdscr) -> None:
+    curses.curs_set(0); games = load_games()
+    sel, players, vertical, fsplit, use_gs, netns, wm_i, swap_p = 0, 2, True, False, True, False, 0, False
+    msg = "j/k sel | 1-4 P | v layout | s split | g gs | n netns | w wm | p swap | Enter launch | x stop | X all | t tile-swap | r ref | q quit"
+    while True:
+        stdscr.erase(); h, w = stdscr.getmaxyx(); act = active_slugs()
+        stdscr.addnstr(0, 1, "SplitGames TUI", max(1, w - 2), curses.A_BOLD)
+        if not games:
+            stdscr.addnstr(2, 1, "No configured games.", max(1, w - 2))
+        else:
+            sel = max(0, min(sel, len(games) - 1))
+            for idx, g in enumerate(games[: max(1, h - 7)]):
+                sg = g["_slug"]
+                stdscr.addnstr(2 + idx, 1, f"{'>' if idx == sel else ' '} {'[RUN]' if sg in act else '[   ]'} {g.get('name', sg)} ({sg})", max(1, w - 2), curses.A_REVERSE if idx == sel else 0)
+            stdscr.addnstr(max(3, h - 4), 1, f"P:{players} Layout:{'vert' if vertical else 'horiz'} Split:{fsplit} GS:{use_gs} Netns:{netns} WM:{WMS[wm_i]} SwapPads:{swap_p}", max(1, w - 2), curses.A_BOLD)
+        stdscr.addnstr(max(4, h - 2), 1, msg, max(1, w - 2)); stdscr.refresh()
+        ch = stdscr.getch()
+        if ch in (ord("q"), 27): return
+        if ch in (ord("j"), curses.KEY_DOWN, ord("k"), curses.KEY_UP) and games:
+            sel = (sel + (1 if ch in (ord("j"), curses.KEY_DOWN) else -1)) % len(games)
+            netns = bool(games[sel].get("netns", False)); players = int(games[sel].get("players", 2) or 2); vertical = bool(games[sel].get("vertical_2p", True))
+        elif ch in (ord("1"), ord("2"), ord("3"), ord("4")): players = int(chr(ch))
+        elif ch == ord("v"): vertical = not vertical
+        elif ch == ord("s"): fsplit = not fsplit
+        elif ch == ord("g"): use_gs = not use_gs
+        elif ch == ord("n"): netns = not netns
+        elif ch == ord("w"): wm_i = (wm_i + 1) % len(WMS)
+        elif ch == ord("p"): swap_p = not swap_p
+        elif ch == ord("r"): games = load_games(); msg = "Refreshed."
+        elif ch == ord("t"): subprocess.run([os.path.join(BIN_DIR, "split-tile"), "swap"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False); msg = "Screen swap sent."
+        elif ch == ord("X"): subprocess.run([os.path.join(BIN_DIR, "split-stop")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False); msg = "Stopped all."
+        elif ch == ord("x") and games:
+            sg = games[sel]["_slug"]
+            subprocess.run([os.path.join(BIN_DIR, "split-stop"), sg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False); msg = f"Stopped {sg}."
+        elif ch in (10, 13, ord("l")) and games:
+            sg = games[sel]["_slug"]
+            cmd = [os.path.join(BIN_DIR, "split-run"), sg, "--players", str(players), "--vertical" if vertical else "--horizontal"]
+            if fsplit: cmd.append("--split")
+            if not use_gs: cmd.append("--no-gamescope")
+            cmd.append("--netns" if netns else "--no-netns")
+            if swap_p: cmd.append("--swap-pads")
+            if WMS[wm_i] != "auto": cmd += ["--wm", WMS[wm_i]]
+            r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            msg = f"Launched {sg} (rc={r.returncode})" if r.returncode == 0 else f"Failed (rc={r.returncode})"
+
+
+def main() -> None:
+    if "--smoke" in sys.argv:
+        print(f"split-tui OK ({len(load_games())} games)"); return
+    if "-h" in sys.argv or "--help" in sys.argv:
+        print("Usage: split-tui [--smoke]"); return
+    curses.wrapper(tui_main)
+
+
+if __name__ == "__main__":
+    main()

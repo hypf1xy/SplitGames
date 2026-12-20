@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Runtime component checker and SHA256-verified HTTPS archive installer."""
+import hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile, urllib.request, zipfile
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local/share/split-screen")
+TOOLS_DIR = os.path.join(BASE, "tools")
+BIN_DIR = os.path.join(HOME, ".local/bin")
+
+
+def resolve_gb() -> str:
+    eg = os.environ.get("SPLIT_GOLDBERG_DIR", "").strip()
+    return eg if (eg and os.path.isdir(eg)) else os.path.join(BASE, "goldberg")
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1048576):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_evdev(gs_bin: str) -> bool:
+    if not gs_bin: return False
+    try:
+        r = subprocess.run([gs_bin, "--help"], capture_output=True, text=True, timeout=2, check=False)
+        return "--evdev" in (r.stdout + r.stderr)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def check_all() -> dict:
+    gb = resolve_gb()
+    kbm_gs = next((p for p in (os.path.join(BIN_DIR, "gamescope-kbm"), "/usr/local/bin/gamescope-kbm") if os.path.isfile(p)), "")
+    std_gs = "/usr/bin/gamescope" if os.path.isfile("/usr/bin/gamescope") else (shutil.which("gamescope") or "")
+    return {
+        "goldberg_dir": gb,
+        "goldberg_win": os.path.isdir(os.path.join(gb, "steamclient_experimental")),
+        "goldberg_linux": os.path.isfile(os.path.join(gb, "releaselinux/regular/x64/libsteam_api.so")),
+        "eos_store": os.path.isdir(os.path.join(gb, "nucleus")),
+        "umu_run": os.path.isfile(os.path.join(HOME, ".local/share/lutris/runtime/umu/umu-run")) or bool(shutil.which("umu-run")),
+        "gamescope": bool(std_gs), "gamescope_kbm": kbm_gs or None, "gamescope_evdev": check_evdev(kbm_gs or std_gs),
+        "bwrap": bool(shutil.which("bwrap")), "fuse_overlayfs": bool(shutil.which("fuse-overlayfs")),
+        "pasta": bool(shutil.which("pasta")), "pactl": bool(shutil.which("pactl")),
+        "ffmpeg": bool(shutil.which("ffmpeg")), "hyprctl": bool(shutil.which("hyprctl")),
+        "niri": bool(shutil.which("niri")), "sunshine": bool(shutil.which("sunshine")), "apollo": bool(shutil.which("apollo")),
+        "bepinex_x64": os.path.isdir(os.path.join(TOOLS_DIR, "bepinex_x64")),
+        "bepinex_x86": os.path.isdir(os.path.join(TOOLS_DIR, "bepinex_x86")),
+    }
+
+
+def safe_extract(archive: str, dest: str) -> None:
+    os.makedirs(dest, exist_ok=True); dr = os.path.realpath(dest)
+    def _chk(names: list[str]) -> None:
+        for nm in names:
+            s = nm.replace("\\", "/").strip()
+            if s and (s.startswith("/") or re.match(r"^[A-Za-z]:", s) or ".." in [x for x in s.split("/") if x]):
+                raise RuntimeError(f"Unsafe archive path rejected: {nm!r}")
+    if archive.lower().endswith(".zip"):
+        with zipfile.ZipFile(archive, "r") as zf:
+            for info in zf.infolist():
+                if stat.S_ISLNK(info.external_attr >> 16): raise RuntimeError(f"Symlink refused: {info.filename!r}")
+            _chk([i.filename for i in zf.infolist()]); zf.extractall(dr)
+    elif shutil.which("bsdtar"):
+        _chk(subprocess.run(["bsdtar", "-tf", archive], capture_output=True, text=True, check=True).stdout.splitlines())
+        subprocess.run(["bsdtar", "-xf", archive, "-C", dr], check=True)
+    elif shutil.which("tar"):
+        _chk(subprocess.run(["tar", "-tf", archive], capture_output=True, text=True, check=True).stdout.splitlines())
+        subprocess.run(["tar", "-xf", archive, "-C", dr], check=True)
+    else:
+        raise RuntimeError("No safe extractor available.")
+    for r, ds, fs in os.walk(dr):
+        for ent in ds + fs:
+            ep = os.path.join(r, ent)
+            if os.path.islink(ep) and os.path.commonpath([os.path.realpath(ep), dr]) != dr:
+                raise RuntimeError(f"Escaping symlink rejected: {ep}")
+
+
+def install_target(archive: str, dest_kind: str, expected_sha: str = "") -> None:
+    if expected_sha and sha256_file(archive).lower() != expected_sha.strip().lower():
+        raise RuntimeError("SHA256 mismatch.")
+    if dest_kind == "goldberg":
+        subprocess.run([os.path.join(BIN_DIR, "split-upgrade"), "--goldberg", archive, "--all", "--no-context"], check=True); return
+    if dest_kind not in ("bepinex_x64", "bepinex_x86", "tools"):
+        raise ValueError(f"Unsupported dest: {dest_kind}")
+    target = TOOLS_DIR if dest_kind == "tools" else os.path.join(TOOLS_DIR, dest_kind)
+    os.makedirs(TOOLS_DIR, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="sg_dep_", dir=TOOLS_DIR) as stage:
+        safe_extract(archive, stage)
+        if target != TOOLS_DIR and os.path.isdir(target): shutil.rmtree(target)
+        shutil.copytree(stage, target, dirs_exist_ok=(target == TOOLS_DIR), symlinks=True)
+    print(f"[split-deps] Installed {dest_kind} -> {target}")
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: split-deps --check | --install-archive --url https://... --dest goldberg|bepinex_x64|bepinex_x86|tools [--sha256 HEX] | --install-file <path> --dest <kind> [--sha256 HEX] | --build-input-compositor --repo https://...")
+        return
+    if args[0] == "--check":
+        print(json.dumps(check_all(), indent=2)); return
+    opts: dict[str, str] = {}; i = 1
+    while i < len(args):
+        if args[i].startswith("--") and i + 1 < len(args): opts[args[i][2:]] = args[i + 1]; i += 2
+        else: i += 1
+    if args[0] == "--install-archive":
+        url, dest = opts.get("url", ""), opts.get("dest", "")
+        if not url.lower().startswith("https://") or not dest:
+            sys.stderr.write("ERROR: https:// --url and --dest required.\n"); sys.exit(1)
+        suf = ".zip" if url.lower().endswith(".zip") else ".tar.gz"
+        with tempfile.NamedTemporaryFile(prefix="sg_dl_", suffix=suf, delete=False) as tf: tmp_p = tf.name
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "SplitGames-Deps/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_p, "wb") as wf: shutil.copyfileobj(resp, wf)  # nosec B310
+            install_target(tmp_p, dest, opts.get("sha256", ""))
+        finally:
+            if os.path.exists(tmp_p): os.remove(tmp_p)
+        return
+    if args[0] == "--install-file":
+        fp = os.path.expanduser(opts.get("file", "") or (args[1] if len(args) >= 2 and not args[1].startswith("--") else ""))
+        if not fp or not os.path.isfile(fp) or not opts.get("dest"): sys.exit(1)
+        install_target(fp, opts["dest"], opts.get("sha256", "")); return
+    if args[0] == "--build-input-compositor":
+        repo = opts.get("repo", "")
+        if not repo.lower().startswith("https://"):
+            sys.stderr.write("ERROR: Pass --repo https://<git-url>\n"); sys.exit(1)
+        bd = os.path.join(TOOLS_DIR, "gamescope-kbm-src")
+        print(f"git clone --recursive {repo} {bd}\ncd {bd} && meson setup build -Dpipewire=enabled && ninja -C build\ninstall -m 755 build/src/gamescope {os.path.join(BIN_DIR, 'gamescope-kbm')}")
+        return
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

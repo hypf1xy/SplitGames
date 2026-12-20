@@ -341,16 +341,31 @@ def run_reaper(slug, exe_name, sid, use_gs, native=False, exp_players=0, init_gs
                 val = open(gf).read().strip()
                 if val.isdigit(): cur.append(val)
         if len(cur) > init_gs and (len(cur) >= exp_players or time.monotonic() >= late_dl):
-            vert = True; fspl = False
+            vert = True; fspl = False; lm_l = "auto"; dv_l = 0; pm_l = []; hp_l = False; wm_l = "auto"
             st_p = os.path.join(sdir, "tile_state.json")
             if os.path.isfile(st_p):
-                try: st = json.load(open(st_p)); vert = bool(st.get("vertical", True)); fspl = bool(st.get("force_split", False))
+                try:
+                    st = json.load(open(st_p))
+                    vert = bool(st.get("vertical", True)); fspl = bool(st.get("force_split", False))
+                    lm_l = str(st.get("layout_mode", "auto") or "auto"); dv_l = int(st.get("divider_px", 0) or 0)
+                    pm_l = st.get("player_monitors") if isinstance(st.get("player_monitors"), list) else []
+                    hp_l = bool(st.get("hide_panels", False)); wm_l = str(st.get("wm_backend", "auto") or "auto")
                 except Exception: pass
             else:
-                try: cg = json.load(open(os.path.join(base, "games", f"{slug}.json"))); vert = bool(cg.get("vertical_2p", True)); fspl = bool(cg.get("single_monitor_split", False))
+                try:
+                    cg = json.load(open(os.path.join(base, "games", f"{slug}.json")))
+                    vert = bool(cg.get("vertical_2p", True)); fspl = bool(cg.get("single_monitor_split", False))
+                    lm_l = str(cg.get("layout_mode", "auto") or "auto"); dv_l = int(cg.get("divider_px", 0) or 0)
+                    pm_l = cg.get("player_monitors") if isinstance(cg.get("player_monitors"), list) else []
+                    hp_l = bool(cg.get("hide_panels", False)); wm_l = str(cg.get("wm_backend", "auto") or "auto")
                 except Exception: pass
             tcmd = [tile_bin, "--players", str(exp_players), "--vertical" if vert else "--horizontal", "--pids", ",".join(cur)]
             if fspl: tcmd.append("--split")
+            if lm_l in ("3x1", "1x3"): tcmd += ["--layout-mode", lm_l]
+            if dv_l > 0: tcmd += ["--divider", str(min(16, dv_l))]
+            if pm_l: tcmd += ["--player-monitors", ",".join(str(x) for x in pm_l if isinstance(x, int))]
+            if hp_l: tcmd.append("--hide-panels")
+            if wm_l in ("kwin", "hyprland", "niri"): tcmd += ["--wm", wm_l]
             subprocess.run(tcmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             init_gs = len(cur)
             if len(cur) >= exp_players or time.monotonic() >= late_dl: late_done = True
@@ -429,7 +444,7 @@ vertical_2p = bool(cfg.get("vertical_2p", True))
 force_split = bool(cfg.get("single_monitor_split", False))
 use_gs = not ("--no-gamescope" in opts)
 wait_mode = "--wait" in opts
-swap_pads = "--swap-pads" in opts; netns_ovr = None; iso_dbus_ovr = None; exp_wl_ovr = None; iso_dev_ovr = None
+swap_pads = "--swap-pads" in opts; netns_ovr = None; iso_dbus_ovr = None; exp_wl_ovr = None; iso_dev_ovr = None; mon_ovr = None; wm_ovr = ""; border_col_ovr = ""
 pads_arg = None
 i = 0
 while i < len(opts):
@@ -448,6 +463,14 @@ while i < len(opts):
         vertical_2p = False; i += 1
     elif a == "--split":
         force_split = True; i += 1
+    elif a == "--no-split":
+        force_split = False; i += 1
+    elif a == "--monitor" and i + 1 < len(opts) and opts[i + 1].isdigit():
+        mon_ovr = int(opts[i + 1]); i += 2
+    elif a == "--wm" and i + 1 < len(opts):
+        wm_ovr = opts[i + 1].strip().lower(); i += 2
+    elif a == "--border-color" and i + 1 < len(opts):
+        border_col_ovr = opts[i + 1].strip(); i += 2
     elif a == "--netns":
         netns_ovr = True; i += 1
     elif a == "--no-netns":
@@ -528,6 +551,8 @@ except Exception:
 if not mons:
     mons = [(0, 0, 1920, 1080)]
 mons.sort(key=lambda g: (g[0], g[1]))
+if mon_ovr is not None and 0 <= mon_ovr < len(mons):
+    mons = [mons[mon_ovr]]
 mw, mh = mons[0][2], mons[0][3]
 
 def inst_res(idx):
@@ -634,6 +659,8 @@ if not native:
         else (os.path.join(wine_root, proton_exp) if proton_exp else "")
     )
     if not _valid_proton_dir(proton_path):
+        if proton_name:
+            print(f"  [WARN] Configured Proton '{proton_name}' not found; searching fallback runners...")
         cands = [os.path.join(wine_root, x) for x in ("Proton-GE Latest", "Proton-CachyOS Latest-x86_64_v3", "GDK-Proton11-17")]
         if os.path.isdir(wine_root):
             cands += [os.path.join(wine_root, d) for d in sorted(os.listdir(wine_root)) if "proton" in d.lower()]
@@ -938,12 +965,18 @@ try:
                 _hcmd.append("--allow-hooks")
             subprocess.run(_hcmd, check=True)
 
+        _pkbd = cfg.get("player_kbd_events")
+        _slot_kbd = _pkbd[i] if isinstance(_pkbd, list) and i < len(_pkbd) and isinstance(_pkbd[i], list) else (cfg.get("kbd_events", []) if isinstance(cfg.get("kbd_events"), list) else [])
+        _pmou = cfg.get("player_mouse_events")
+        _slot_mou = _pmou[i] if isinstance(_pmou, list) and i < len(_pmou) and isinstance(_pmou[i], list) else (cfg.get("mouse_events", []) if isinstance(cfg.get("mouse_events"), list) else [])
         inst_cfg = {
             "slot": slot, "pad_idx": pad_i, "pad_sig": pad_sig, "pad_event": pad_ev,
             "use_gamescope": use_gs, "native": native, "arch": cfg.get("arch", "x64"),
             "iw": iw, "ih": ih, "ow": ow, "oh": oh, "stretch": stretch, "scaler": cfg.get("scaler", ""),
             "grab_cursor": bool(cfg.get("grab_cursor", False)),
             "sony_xinput": bool(cfg.get("sony_xinput", True)),
+            "hidraw": cfg.get("hidraw", "auto"),
+            "allow_steam_input": bool(cfg.get("allow_steam_input", False)),
             "isolate_tmp": bool(cfg.get("isolate_tmp", False)),
             "isolate_dbus": (bool(cfg.get("isolate_dbus", False)) if iso_dbus_ovr is None else iso_dbus_ovr),
             "expose_wayland": (bool(cfg.get("expose_wayland", False)) if exp_wl_ovr is None else exp_wl_ovr),
@@ -953,8 +986,8 @@ try:
             "gse_dir": gse_dir, "gse_app": gse_app if (gb_mode == "steamclient" and os.path.isdir(gse_app)) else "",
             "steamclient_ld_dir": sc_ld_dir, "host_ro_binds": h_ro, "host_binds": h_rw,
             "goldberg_mode": gb_mode, "netns": use_netns, "net_backend": net_backend,
-            "kbd_events": cfg.get("kbd_events", []) if isinstance(cfg.get("kbd_events"), list) else [],
-            "mouse_events": cfg.get("mouse_events", []) if isinstance(cfg.get("mouse_events"), list) else [],
+            "kbd_events": [str(x) for x in _slot_kbd],
+            "mouse_events": [str(x) for x in _slot_mou],
             "goldberg_win_dir": gb_win, "goldberg_linux_dir": gb_lin,
             "coldclient_ini": coldclient_fp, "env": env_d,
         }
@@ -1028,6 +1061,11 @@ else:
         tile_cmd += ["--player-monitors", ",".join(str(x) for x in cfg["player_monitors"] if isinstance(x, int))]
     if cfg.get("hide_panels", False):
         tile_cmd.append("--hide-panels")
+    _wm_eff = wm_ovr or str(cfg.get("wm_backend", "auto") or "auto").lower()
+    if _wm_eff in ("kwin", "hyprland", "niri"):
+        tile_cmd += ["--wm", _wm_eff]
+    if mon_ovr is not None:
+        tile_cmd += ["--monitor", str(mon_ovr)]
     if use_gs and gs_pids:
         tile_cmd += ["--pids", ",".join(gs_pids)]
     if not use_gs:
@@ -1038,8 +1076,15 @@ else:
 try: fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN); lock_f.close()
 except Exception: pass
 
-if cfg.get("black_backdrop", False) and use_gs and os.path.isfile(backdrop_bin):
-    subprocess.Popen([backdrop_bin, slug, sid], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+_b_div = int(cfg.get("divider_px", 0) or 0) if str(cfg.get("divider_px", 0) or 0).isdigit() else 0
+if (cfg.get("black_backdrop", False) or _b_div > 0) and use_gs and os.path.isfile(backdrop_bin):
+    _bcmd = [backdrop_bin, slug, sid, "--players", str(players), "--vertical" if vertical_2p else "--horizontal"]
+    if _b_div > 0: _bcmd += ["--divider", str(min(16, _b_div))]
+    _bc = border_col_ovr or str(cfg.get("border_color", "#000000") or "#000000")
+    if re.match(r"^#[0-9A-Fa-f]{6}$", _bc): _bcmd += ["--color", _bc]
+    _blm = str(cfg.get("layout_mode", "auto") or "auto").lower()
+    if _blm in ("3x1", "1x3"): _bcmd += ["--layout-mode", _blm]
+    subprocess.Popen(_bcmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 _gptk_p = str(cfg.get("gptokeyb_profile", "") or "").strip()
 if _gptk_p and os.path.isfile(os.path.expanduser(_gptk_p)) and shutil.which("gptokeyb"):

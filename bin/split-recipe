@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Portable SplitGames recipe importer, exporter, and HTTPS catalog client."""
+import hashlib, json, os, re, shutil, stat, sys, tempfile, urllib.request, zipfile
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local/share/split-screen")
+HDIR = os.path.join(BASE, "handlers")
+SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def valid_slug(s: str) -> bool:
+    return bool(s and not s.startswith((".", "-")) and ".." not in s and SLUG_RE.match(s))
+
+
+def sanitize_recipe(raw: dict, keep_hooks: bool = False) -> dict:
+    out: dict = {}
+    for k in ("name", "description", "notes", "steam_appid", "args", "players"):
+        if k in raw: out[k] = raw[k]
+    for lk in ("copy_files", "patches", "delete_on_close"):
+        if isinstance(raw.get(lk), list): out[lk] = raw[lk]
+    if keep_hooks:
+        for hk in ("pre_hooks", "post_hooks"):
+            if isinstance(raw.get(hk), list): out[hk] = raw[hk]
+    return out
+
+
+def safe_unzip_to(zp: str, dst: str) -> None:
+    os.makedirs(dst, exist_ok=True); dr = os.path.realpath(dst)
+    with zipfile.ZipFile(zp, "r") as zf:
+        for info in zf.infolist():
+            nm = info.filename.replace("\\", "/")
+            if not nm or nm.startswith("/") or "\x00" in nm or ".." in [x for x in nm.split("/") if x]:
+                raise RuntimeError(f"Unsafe zip entry: {info.filename!r}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise RuntimeError(f"Symlink refused: {info.filename!r}")
+            if os.path.commonpath([os.path.realpath(os.path.join(dr, nm)), dr]) != dr:
+                raise RuntimeError(f"Path escapes target: {info.filename!r}")
+        zf.extractall(dr)
+
+
+def import_recipe(src: str, slug: str, keep_hooks: bool = False) -> None:
+    os.makedirs(HDIR, exist_ok=True)
+    out_json = os.path.join(HDIR, f"{slug}.json")
+    if src.lower().endswith(".json"):
+        data = json.load(open(src, encoding="utf-8"))
+        if not isinstance(data, dict): raise RuntimeError("Recipe JSON root must be an object.")
+        open(out_json, "w", encoding="utf-8").write(json.dumps(sanitize_recipe(data, keep_hooks), indent=2) + "\n")
+        print(f"[split-recipe] Imported JSON -> {out_json}"); return
+    with tempfile.TemporaryDirectory(prefix="sg_rec_") as stage:
+        safe_unzip_to(src, stage)
+        root = stage
+        for _ in range(3):
+            if os.path.isfile(os.path.join(root, "recipe.json")) or os.path.isfile(os.path.join(root, "handler.json")): break
+            subs = [os.path.join(root, d) for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))]
+            if len(subs) == 1: root = subs[0]
+            else: break
+        assets_dst = os.path.join(HDIR, slug)
+        if os.path.isdir(assets_dst): shutil.rmtree(assets_dst)
+        shutil.copytree(root, assets_dst, symlinks=False)
+        rj = next((os.path.join(assets_dst, nm) for nm in ("recipe.json", "handler.json") if os.path.isfile(os.path.join(assets_dst, nm))), "")
+        if rj:
+            raw = json.load(open(rj, encoding="utf-8"))
+            if isinstance(raw, dict):
+                open(out_json, "w", encoding="utf-8").write(json.dumps(sanitize_recipe(raw, keep_hooks), indent=2) + "\n")
+    print(f"[split-recipe] Imported archive -> {out_json} (+ {assets_dst})")
+
+
+def export_recipe(slug: str, out_zip: str) -> None:
+    gp = os.path.join(BASE, "games", f"{slug}.json"); hp = os.path.join(HDIR, f"{slug}.json")
+    if not os.path.isfile(gp) and not os.path.isfile(hp):
+        raise FileNotFoundError(f"Nothing found to export for {slug}.")
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if os.path.isfile(hp): zf.write(hp, "recipe.json")
+        if os.path.isfile(gp):
+            gd = json.load(open(gp, encoding="utf-8"))
+            for priv in ("gameroot", "seed_prefix", "goldberg_win_dir", "goldberg_linux_dir", "gse_app_path", "host_binds", "host_ro_binds", "profiles"):
+                gd.pop(priv, None)
+            zf.writestr("game_template.json", json.dumps(gd, indent=2) + "\n")
+    print(f"[split-recipe] Exported portable package -> {out_zip}")
+
+
+def fetch_https(url: str) -> bytes:
+    if not url.lower().startswith("https://"): raise ValueError("Only https:// URLs are allowed.")
+    req = urllib.request.Request(url, headers={"User-Agent": "SplitGames-Recipe/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310
+        return resp.read(32 * 1024 * 1024)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: split-recipe --list | --import <json|zip> <slug> [--keep-hooks] | --export <slug> <out.zip> | --fetch-index <https://...> | --install-remote <https://...> <slug> [--sha256 HEX]")
+        return
+    cmd = args[0]
+    if cmd == "--list":
+        os.makedirs(HDIR, exist_ok=True); print(json.dumps(sorted(os.listdir(HDIR)), indent=2)); return
+    if cmd == "--import" and len(args) >= 3 and valid_slug(args[2]):
+        import_recipe(os.path.expanduser(args[1]), args[2], "--keep-hooks" in args); return
+    if cmd == "--export" and len(args) >= 3 and valid_slug(args[1]):
+        export_recipe(args[1], os.path.expanduser(args[2])); return
+    if cmd == "--fetch-index" and len(args) >= 2:
+        print(json.dumps(json.loads(fetch_https(args[1]).decode("utf-8")), indent=2)); return
+    if cmd == "--install-remote" and len(args) >= 3 and valid_slug(args[2]):
+        raw = fetch_https(args[1])
+        if "--sha256" in args and args.index("--sha256") + 1 < len(args):
+            want = args[args.index("--sha256") + 1].strip().lower()
+            if hashlib.sha256(raw).hexdigest().lower() != want: raise RuntimeError("SHA256 mismatch.")
+        suf = ".zip" if args[1].lower().endswith(".zip") else ".json"
+        with tempfile.NamedTemporaryFile(prefix="sg_rr_", suffix=suf, delete=False) as tf:
+            tf.write(raw); tmp_p = tf.name
+        try: import_recipe(tmp_p, args[2], keep_hooks=False)
+        finally:
+            if os.path.exists(tmp_p): os.remove(tmp_p)
+        return
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

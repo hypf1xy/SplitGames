@@ -561,7 +561,10 @@ if inst.get("use_gamescope", True):
     ih = int(inst.get("ih", 1080))
     ow = int(inst.get("ow", 960))
     oh = int(inst.get("oh", 1080))
-    gs_bin = "/usr/bin/gamescope" if os.path.isfile("/usr/bin/gamescope") else "gamescope"
+    _env_gs = os.environ.get("SPLIT_GAMESCOPE_BIN", "").strip()
+    _want_kbm = bool(inst.get("kbd_events") or inst.get("mouse_events"))
+    _kbm_gs = next((p for p in (os.path.expanduser("~/.local/bin/gamescope-kbm"), "/usr/local/bin/gamescope-kbm") if os.path.isfile(p) and os.access(p, os.X_OK)), "")
+    gs_bin = _env_gs if (_env_gs and os.path.isfile(_env_gs)) else (_kbm_gs if (_want_kbm and _kbm_gs) else ("/usr/bin/gamescope" if os.path.isfile("/usr/bin/gamescope") else "gamescope"))
     gs = [gs_bin, "-w", str(iw), "-h", str(ih), "-W", str(ow), "-H", str(oh)]
     if inst.get("scaler"):
         gs += ["-S", str(inst["scaler"])]

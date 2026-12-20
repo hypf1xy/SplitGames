@@ -1,54 +1,72 @@
 #!/usr/bin/env python3
-"""Minimal solid-black backdrop window that auto-exits when the split-run session ends."""
+"""Backdrop curtain and optional colored split-border lines."""
 import os, re, sys
 
 SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
-def valid_slug(s):
-    return bool(s and not s.startswith((".", "-")) and ".." not in s and SLUG_RE.match(s))
-
-
-def main():
+def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: split-backdrop <slug> <sid>")
-        sys.exit(0)
-    if len(args) < 2 or not valid_slug(args[0]):
+        print("Usage: split-backdrop <slug> <sid> [--divider PX] [--color #RRGGBB] [--players N] [--horizontal|--vertical] [--layout-mode auto|3x1|1x3]")
+        return
+    if len(args) < 2 or not args[0] or args[0].startswith((".", "-")) or ".." in args[0] or not SLUG_RE.match(args[0]):
         sys.exit(1)
     slug, sid = args[0], args[1]
+    divider, color, players, vertical, lmode = 0, "#000000", 2, True, "auto"
+    i = 2
+    while i < len(args):
+        a = args[i]
+        if a == "--divider" and i + 1 < len(args) and args[i + 1].isdigit(): divider = max(0, min(16, int(args[i + 1]))); i += 2
+        elif a == "--color" and i + 1 < len(args) and HEX_RE.match(args[i + 1]): color = args[i + 1]; i += 2
+        elif a == "--players" and i + 1 < len(args) and args[i + 1].isdigit(): players = max(1, min(4, int(args[i + 1]))); i += 2
+        elif a == "--horizontal": vertical = False; i += 1
+        elif a == "--vertical": vertical = True; i += 1
+        elif a == "--layout-mode" and i + 1 < len(args): lmode = args[i + 1].strip().lower(); i += 2
+        else: i += 1
     rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     sess_fp = os.path.join(rt, "split-run", f"{slug}.session")
     from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QColor, QPainter
     from PySide6.QtWidgets import QApplication, QWidget
 
+    class Backdrop(QWidget):
+        def paintEvent(self, _ev):
+            p = QPainter(self); p.fillRect(self.rect(), QColor("#000000"))
+            if divider > 0 and players > 1:
+                w, h, col = self.width(), self.height(), QColor(color)
+                if players == 2 and vertical: p.fillRect((w // 2) - divider, 0, divider * 2, h, col)
+                elif players == 2: p.fillRect(0, (h // 2) - divider, w, divider * 2, col)
+                elif players == 3 and lmode == "3x1":
+                    p.fillRect((w // 3) - divider, 0, divider * 2, h, col)
+                    p.fillRect(((w * 2) // 3) - divider, 0, divider * 2, h, col)
+                elif players == 3 and lmode == "1x3":
+                    p.fillRect(0, (h // 3) - divider, w, divider * 2, col)
+                    p.fillRect(0, ((h * 2) // 3) - divider, w, divider * 2, col)
+                elif players == 3:
+                    p.fillRect(0, (h // 2) - divider, w, divider * 2, col)
+                    p.fillRect((w // 2) - divider, h // 2, divider * 2, h // 2, col)
+                else:
+                    p.fillRect((w // 2) - divider, 0, divider * 2, h, col)
+                    p.fillRect(0, (h // 2) - divider, w, divider * 2, col)
+            p.end()
+
     app = QApplication(sys.argv[:1])
-    w = QWidget()
-    w.setWindowTitle("SplitGames Backdrop")
-    w.setStyleSheet("background-color: #000000;")
-    w.setWindowFlags(
-        Qt.WindowType.FramelessWindowHint
-        | Qt.WindowType.WindowStaysOnBottomHint
-        | Qt.WindowType.Tool
-        | Qt.WindowType.WindowDoesNotAcceptFocus
-    )
+    w = Backdrop(); w.setWindowTitle("SplitGames Backdrop")
+    w.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnBottomHint | Qt.WindowType.Tool | Qt.WindowType.WindowDoesNotAcceptFocus)
     w.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
     scr = app.primaryScreen()
-    if scr is not None:
-        w.setGeometry(scr.geometry())
+    if scr is not None: w.setGeometry(scr.geometry())
     w.show()
 
-    def _check():
+    def _chk():
         try:
-            if open(sess_fp, encoding="utf-8").read().strip() != sid:
-                app.quit()
+            if open(sess_fp, encoding="utf-8").read().strip() != sid: app.quit()
         except OSError:
             app.quit()
 
-    tm = QTimer()
-    tm.setInterval(1000)
-    tm.timeout.connect(_check)
-    tm.start()
+    tm = QTimer(); tm.setInterval(1000); tm.timeout.connect(_chk); tm.start()
     sys.exit(app.exec())
 
 
