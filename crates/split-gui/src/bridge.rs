@@ -733,7 +733,6 @@ impl qobject::SplitApp {
         let target = match kind.to_string().as_str() {
             "base" => paths.split_root(),
             "run" => paths.run_dir(),
-            "context" => paths.home.join("SplitScreen-Context.md"),
             "handlers" => { let d = paths.handlers_dir(); let _ = fs::create_dir_all(&d); d }
             "ui_json" => { let _ = fs::create_dir_all(paths.gui_config_dir()); let f = paths.ui_json(); if f.exists() { f } else { paths.gui_config_dir() } }
             "saves" => {

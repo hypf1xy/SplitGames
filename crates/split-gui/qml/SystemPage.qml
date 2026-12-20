@@ -90,8 +90,7 @@ Item {
 
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
-                Controls.Button { text: "Health Check & Update Context"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("split-update", ["split-update"]) } }
-                Controls.Button { text: "Refresh Shortcuts (--sync)"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("split-update --sync", ["split-update", "--sync"]) } }
+                Controls.Button { text: "Run Checks (split-update)"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("split-update", ["split-update"]) } }
                 Controls.Button { text: "Stop & Clean All Sessions"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.stopAll(false) } }
                 Item { Layout.fillWidth: true }
             }
@@ -100,22 +99,8 @@ Item {
                 Layout.fillWidth: true; spacing: 8
                 Controls.Button { text: "Split-Screen Folder"; onClicked: sysPage.backend.openFolder("base") }
                 Controls.Button { text: "Log Folder"; onClicked: sysPage.backend.openFolder("run") }
-                Controls.Button { text: "Context File"; onClicked: sysPage.backend.openFolder("context") }
-                Controls.Button { text: "Copy Sudo Check Command"; onClicked: sysPage.backend.copyText("split-update --sudo", "Copied: split-update --sudo") }
-                Item { Layout.fillWidth: true }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true; spacing: 8
-                Controls.Button { text: "Check Only"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("Check Only", ["split-update", "--no-context"]) } }
-                Controls.Button { text: "Full Context"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("Full Context", ["split-update", "--full"]) } }
                 Controls.Button { text: "Check Deps"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("Check Deps", ["split-deps", "--check"]) } }
                 Controls.Button { text: "Check Remote"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("Check Remote", ["split-remote", "--check"]) } }
-                Controls.Button {
-                    text: "Sync Selected"
-                    enabled: sysPage.backend.selectedSlug.length > 0
-                    onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("Sync " + sysPage.backend.selectedSlug, ["split-update", sysPage.backend.selectedSlug]) }
-                }
                 Item { Layout.fillWidth: true }
             }
 
@@ -131,7 +116,7 @@ Item {
 
             Text {
                 Layout.fillWidth: true
-                text: "Note: For safety, the GUI never runs sudo silently. Run split-net restart or split-update --sudo in a terminal."
+                text: "Note: For safety, the GUI never runs sudo silently. Run split-net restart in a terminal."
                 color: sysPage.pal.sub
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap

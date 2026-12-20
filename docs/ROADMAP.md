@@ -32,27 +32,27 @@ Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
 | Packaging | Source build | AppImage + SteamOS tarball + AUR | Flatpak |
 | Compositors | KWin 6, Hyprland, niri | Mostly KWin 6 | KWin 6 / Wayland |
 
-## P0 — v3.0.1 (quick fixes and hygiene)
+## P0 — v3.0.1 (completed on `main`, tag `v3.0.1`)
 
-1. **Add application icon to the repo**
+1. **[x] Add application icon to the repo**
    - `desktop/split-gui.desktop` uses `Icon=split-gui`, but no icon file exists in the repo.
    - Add `assets/icons/split-gui.svg` plus `64x64`, `128x128`, `256x256` PNGs and document install path in `README.md`.
-2. **Close CI gaps (`.github/workflows/ci.yml`)**
+2. **[x] Close CI gaps (`.github/workflows/ci.yml`)**
    - Add `shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag` (regressed from v2.0.1 CI).
    - Add `split-gui` build + `qmllint` + `QT_QPA_PLATFORM=offscreen` `--smoke` job (container with Qt 6 + Kirigami dev packages).
-3. **GitHub metadata and community files**
+3. **[x] GitHub metadata and community files**
    - Replace stale `pyside6` topic with `rust`, `qt6`, `cxx-qt`, `kirigami`:
      `gh repo edit hypf1xy/SplitGames --remove-topic pyside6 --add-topic rust --add-topic qt6 --add-topic cxx-qt --add-topic kirigami`
    - Add `.github/dependabot.yml` (weekly Cargo + GitHub Actions).
    - Add `.github/ISSUE_TEMPLATE/{bug_report,game_compatibility}.yml` and `CONTRIBUTING.md`.
    - Consider renaming default branch `v3-rust` -> `main` (optional; keep `legacy-python` untouched).
-4. **Silence harmless `qmllint` `qmldir` noise in `split-update`**
+4. **[x] Silence harmless `qmllint` `qmldir` noise in `split-update`**
    - Filter only the exact `is listed as component in .*qmldir but does not exist` lines while keeping all real `[import]`, `[unqualified]`, and `[missing-property]` warnings visible (or stage a temp `-I` dir with symlinked `qml/`).
-   - Also check whether `split-update` should support `--full`/`--sync`/`--sudo`/`--no-context` or remove unused Context buttons from `SystemPage.qml`.
-5. **`split-lan-relay` observability (`crates/split-net/src/bin/split-lan-relay.rs`)**
+   - [x] Removed unused Context / `--sync` / `--full` / `--sudo` buttons from `SystemPage.qml` and stale `context` arm in `bridge.rs`.
+5. **[x] `split-lan-relay` observability (`crates/split-net/src/bin/split-lan-relay.rs`)**
    - Log a warning if `SO_LOCK_FILTER` fails instead of `let _ =`.
    - Send systemd `STATUS=active (N/4 slots)` via `NOTIFY_SOCKET` and update it if a slot socket is removed on `EPOLLERR`/`EPOLLHUP`.
-   - Optionally detect recreated `/run/netns/split-p*` inodes and re-open sockets.
+   - Optional follow-up: detect recreated `/run/netns/split-p*` inodes and re-open sockets.
 
 ## P1 — v3.1.0 (architecture, diagnostics, and distribution)
 

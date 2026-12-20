@@ -317,7 +317,7 @@ Item {
                     Controls.MenuItem { text: "Add Steam Shortcut (--force)"; onTriggered: ed.runSlugAct("split-steam-shortcut", "split-steam-shortcut", ["--force"]) }
                     Controls.MenuItem { text: "Upgrade Game"; onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--no-context"]) }
                     Controls.MenuItem { text: "Upgrade Game (--force)"; onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--force", "--no-context"]) }
-                    Controls.MenuItem { text: "Sync & Check (split-update)"; onTriggered: ed.runSlugAct("split-update", "split-update", []) }
+                    Controls.MenuItem { text: "Run Checks (split-update)"; onTriggered: ed.runSlugAct("split-update", "split-update", []) }
                     Controls.MenuItem { text: "Prepare Stream P1"; onTriggered: ed.runSlugAct("split-stream", "split-stream", ["--prepare", "1"]) }
                     Controls.MenuSeparator {}
                     Controls.MenuItem { text: "Export Portable Recipe ZIP..."; onTriggered: { if (ed.slug) { exportRecipeDlg.currentFolder = backend.homeUrl; exportRecipeDlg.open() } } }
