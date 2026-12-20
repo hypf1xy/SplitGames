@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)}"
@@ -9,7 +10,12 @@ WORK_DIR="$(mktemp -d)"
 APPDIR="$WORK_DIR/SplitGames.AppDir"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-mkdir -p "$OUT_DIR" "$TOOLS_DIR" "$APPDIR/usr/bin" "$APPDIR/usr/lib/splitgames"
+for cmd in curl desktop-file-validate file patchelf; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: Required build tool missing: $cmd" >&2
+    exit 1
+  fi
+done
 
 QMAKE_BIN="$(command -v qmake6 || true)"
 [ -z "$QMAKE_BIN" ] && [ -x /usr/lib/qt6/bin/qmake6 ] && QMAKE_BIN=/usr/lib/qt6/bin/qmake6
@@ -21,6 +27,8 @@ fi
 QT_QML_DIR="$("$QMAKE_BIN" -query QT_INSTALL_QML)"
 QT_PLUGINS_DIR="$("$QMAKE_BIN" -query QT_INSTALL_PLUGINS)"
 
+mkdir -p "$OUT_DIR" "$TOOLS_DIR" "$APPDIR/usr/bin" "$APPDIR/usr/lib/splitgames"
+
 # 1) Release ikilileri zaten hazir degilse derle
 if [ ! -x "$ROOT_DIR/target/release/split-gui" ] || [ ! -x "$ROOT_DIR/target/release/splitgames" ]; then
   (
@@ -30,14 +38,14 @@ if [ ! -x "$ROOT_DIR/target/release/split-gui" ] || [ ! -x "$ROOT_DIR/target/rel
   )
 fi
 
-# 2) AppImage araclarini indir ve FUSE'suz extract et (CI uyumlu)
+# 2) AppImage araclarini ve static type2-runtime dosyasini indir
 fetch_and_extract() {
   local name="$1" url="$2"
   local dir="$TOOLS_DIR/$name"
   if [ ! -d "$dir" ]; then
     local img="$TOOLS_DIR/${name}.AppImage"
-    curl -fsSL -o "$img" "$url"
-    chmod +x "$img"
+    curl -fsSL --retry 3 --retry-delay 2 -o "$img" "$url"
+    chmod 0755 "$img"
     (
       cd "$TOOLS_DIR"
       rm -rf squashfs-root
@@ -55,7 +63,13 @@ fetch_and_extract "linuxdeploy-plugin-qt" \
 fetch_and_extract "appimagetool" \
   "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
 
-# 3) Desktop + icon hazirla (orijinal repo dosyalarini degistirme)
+RUNTIME_FILE="$TOOLS_DIR/runtime-x86_64"
+if [ ! -s "$RUNTIME_FILE" ]; then
+  curl -fsSL --retry 3 --retry-delay 2 -o "$RUNTIME_FILE" \
+    "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
+fi
+
+# 3) Desktop + ikilileri stage et
 DESKTOP_TMP="$WORK_DIR/split-gui.desktop"
 cp "$ROOT_DIR/desktop/split-gui.desktop" "$DESKTOP_TMP"
 
@@ -64,10 +78,7 @@ install -m 0755 "$ROOT_DIR/target/release/splitgames" "$APPDIR/usr/bin/splitgame
 install -m 0755 "$ROOT_DIR/target/release/split-backdrop" "$APPDIR/usr/bin/split-backdrop"
 install -m 0755 "$ROOT_DIR/target/release/split-tui" "$APPDIR/usr/bin/split-tui"
 
-# 4) Qt 6 + Wayland + QML bagimliliklarini linuxdeploy ile topla
-export PATH="$TOOLS_DIR/linuxdeploy-plugin-qt/usr/bin:$PATH"
-export QMAKE="$QMAKE_BIN"
-export QML_SOURCES_PATHS="$ROOT_DIR/crates/split-gui/qml"
+# 4) Qt 6.10+ (libqwayland.so) veya eski Qt (libqwayland-egl/generic.so) otomatik algila
 WAYLAND_PLAT_PLUGINS=()
 for p in libqwayland.so libqwayland-egl.so libqwayland-generic.so; do
   [ -f "$QT_PLUGINS_DIR/platforms/$p" ] && WAYLAND_PLAT_PLUGINS+=("$p")
@@ -80,6 +91,10 @@ else
   unset EXTRA_PLATFORM_PLUGINS
   echo "WARNING: No Wayland platform plugin found under $QT_PLUGINS_DIR/platforms" >&2
 fi
+
+export PATH="$TOOLS_DIR/linuxdeploy-plugin-qt/usr/bin:$PATH"
+export QMAKE="$QMAKE_BIN"
+export QML_SOURCES_PATHS="$ROOT_DIR/crates/split-gui/qml"
 export DISABLE_COPYRIGHT_FILES_DEPLOYMENT=1
 export NO_STRIP=1
 
@@ -94,7 +109,7 @@ export NO_STRIP=1
   --icon-filename "split-gui" \
   --plugin qt
 
-# 5) Kirigami + org.kde.desktop + Wayland eklentilerinin eksiksiz geldigini garanti et
+# 5) Kirigami + org.kde.desktop + Wayland eklentilerini eksiksiz kopyala
 copy_qml_mod() {
   local rel="$1"
   if [ -d "$QT_QML_DIR/$rel" ] && [ ! -d "$APPDIR/usr/qml/$rel" ]; then
@@ -131,14 +146,15 @@ if [ ! -d "$APPDIR/usr/qml/org/kde/kirigami" ]; then
   exit 1
 fi
 
-# Ekstra kopyalanan KDE eklentilerinin .so bagimliliklarini linuxdeploy ile tekrar coz
-mapfile -t EXTRA_SOS < <(find "$APPDIR/usr/qml/org/kde" "$APPDIR/usr/plugins" -name '*.so' -type f 2>/dev/null || true)
-if [ "${#EXTRA_SOS[@]}" -gt 0 ]; then
-  LD_ARGS=()
-  for so in "${EXTRA_SOS[@]}"; do
-    LD_ARGS+=(--library "$so")
-  done
-  "$TOOLS_DIR/linuxdeploy/usr/bin/linuxdeploy" --appdir "$APPDIR" "${LD_ARGS[@]}" >/dev/null || true
+# Eklenen QML/plugin dizinlerinin yalnizca bagimliliklarini coz (eklentileri usr/lib'e kopyalama)
+DEP_DIRS=()
+for d in "$APPDIR/usr/qml/org/kde" "$APPDIR/usr/plugins"; do
+  if [ -d "$d" ] && [ -n "$(find "$d" -name '*.so*' -type f -print -quit)" ]; then
+    DEP_DIRS+=(--deploy-deps-only "$d")
+  fi
+done
+if [ "${#DEP_DIRS[@]}" -gt 0 ]; then
+  "$TOOLS_DIR/linuxdeploy/usr/bin/linuxdeploy" --appdir "$APPDIR" "${DEP_DIRS[@]}"
 fi
 
 # 6) 21 multicall symlink
@@ -206,13 +222,25 @@ exec "$HERE/usr/bin/split-gui-rs" "$@"
 APPRUN
 chmod 0755 "$APPDIR/AppRun"
 
-# 9) Kasim 2026 appimagetool 0700 izinlerini reddeder
+# 9) AppDir butunluk kontrolu ve paketleme
+DESKTOP_COUNT="$(find "$APPDIR" -maxdepth 1 -name '*.desktop' | wc -l)"
+if [ "$DESKTOP_COUNT" -ne 1 ]; then
+  echo "ERROR: Expected exactly 1 .desktop file in AppDir root, found $DESKTOP_COUNT" >&2
+  exit 1
+fi
+desktop-file-validate "$APPDIR"/*.desktop
+test -e "$APPDIR/.DirIcon"
+test -x "$APPDIR/AppRun"
 chmod -R a+rX "$APPDIR"
 
 APPIMAGE_NAME="SplitGames-${VERSION}-x86_64.AppImage"
-ARCH=x86_64 "$TOOLS_DIR/appimagetool/usr/bin/appimagetool" \
+if [ -d "$TOOLS_DIR/appimagetool/usr/lib/appimagekit" ]; then
+  export PATH="$TOOLS_DIR/appimagetool/usr/lib/appimagekit:$PATH"
+fi
+ARCH=x86_64 VERSION="$VERSION" "$TOOLS_DIR/appimagetool/usr/bin/appimagetool" \
   --no-appstream \
   --comp zstd \
+  --runtime-file "$RUNTIME_FILE" \
   "$APPDIR" \
   "$OUT_DIR/$APPIMAGE_NAME"
 
