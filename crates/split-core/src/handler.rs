@@ -29,11 +29,158 @@ pub fn render_vars(val: &str, ctx: &serde_json::Map<String, Value>) -> String {
     s
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16LeBom,
+    Utf16BeBom,
+    Utf16Le,
+    Utf16Be,
+}
+
+pub fn parse_text_encoding(spec: &str) -> Result<TextEncoding, String> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" => Ok(TextEncoding::Utf8),
+        "utf-8-bom" | "utf8-bom" => Ok(TextEncoding::Utf8Bom),
+        "utf-16" | "utf-16le-bom" | "utf16le-bom" | "utf-16-le-bom" => Ok(TextEncoding::Utf16LeBom),
+        "utf-16be-bom" | "utf16be-bom" | "utf-16-be-bom" => Ok(TextEncoding::Utf16BeBom),
+        "utf-16le" | "utf16le" | "utf-16-le" => Ok(TextEncoding::Utf16Le),
+        "utf-16be" | "utf16be" | "utf-16-be" => Ok(TextEncoding::Utf16Be),
+        other => Err(format!("Unsupported encoding {other:?}")),
+    }
+}
+
+fn decode_utf16_strict(bytes: &[u8], be: bool) -> Result<String, String> {
+    let (chunks, rem) = bytes.as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err("Invalid UTF-16 data: odd byte length".to_string());
+    }
+    let u16s: Vec<u16> = chunks
+        .iter()
+        .map(|&c| if be { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) })
+        .collect();
+    String::from_utf16(&u16s).map_err(|e| format!("Invalid UTF-16 sequence: {e}"))
+}
+
+fn looks_like_utf16(raw: &[u8]) -> Option<TextEncoding> {
+    let (chunks, rem) = raw.as_chunks::<2>();
+    if chunks.len() < 2 || !rem.is_empty() {
+        return None;
+    }
+    let mut even_nul = 0usize;
+    let mut odd_nul = 0usize;
+    for &[b0, b1] in chunks {
+        if b0 == 0 {
+            even_nul += 1;
+        }
+        if b1 == 0 {
+            odd_nul += 1;
+        }
+    }
+    let n = chunks.len();
+    if odd_nul * 4 >= n && even_nul * 4 < n && decode_utf16_strict(raw, false).is_ok() {
+        Some(TextEncoding::Utf16Le)
+    } else if even_nul * 4 >= n && odd_nul * 4 < n && decode_utf16_strict(raw, true).is_ok() {
+        Some(TextEncoding::Utf16Be)
+    } else {
+        None
+    }
+}
+
+fn decode_text_bytes(raw: &[u8], hint: Option<TextEncoding>) -> Result<(String, TextEncoding), String> {
+    if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return Ok((String::from_utf8_lossy(rest).into_owned(), TextEncoding::Utf8Bom));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        return Ok((decode_utf16_strict(rest, false)?, TextEncoding::Utf16LeBom));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        return Ok((decode_utf16_strict(rest, true)?, TextEncoding::Utf16BeBom));
+    }
+    if let Some(enc) = hint {
+        return match enc {
+            TextEncoding::Utf16Le | TextEncoding::Utf16LeBom => {
+                Ok((decode_utf16_strict(raw, false)?, enc))
+            }
+            TextEncoding::Utf16Be | TextEncoding::Utf16BeBom => {
+                Ok((decode_utf16_strict(raw, true)?, enc))
+            }
+            TextEncoding::Utf8 | TextEncoding::Utf8Bom => {
+                Ok((String::from_utf8_lossy(raw).into_owned(), enc))
+            }
+        };
+    }
+    if let Some(enc) = looks_like_utf16(raw) {
+        let be = enc == TextEncoding::Utf16Be;
+        return Ok((decode_utf16_strict(raw, be)?, enc));
+    }
+    Ok((String::from_utf8_lossy(raw).into_owned(), TextEncoding::Utf8))
+}
+
+fn encode_text(text: &str, enc: TextEncoding) -> Vec<u8> {
+    match enc {
+        TextEncoding::Utf8 => text.as_bytes().to_vec(),
+        TextEncoding::Utf8Bom => {
+            let mut out = Vec::with_capacity(3 + text.len());
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(text.as_bytes());
+            out
+        }
+        TextEncoding::Utf16LeBom => {
+            let mut out = Vec::with_capacity(2 + text.len() * 2);
+            out.extend_from_slice(&[0xFF, 0xFE]);
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+        TextEncoding::Utf16BeBom => {
+            let mut out = Vec::with_capacity(2 + text.len() * 2);
+            out.extend_from_slice(&[0xFE, 0xFF]);
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            out
+        }
+        TextEncoding::Utf16Le => text
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+        TextEncoding::Utf16Be => text
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect(),
+    }
+}
+
 pub fn apply_ini_patch(path: &Path, section: &str, key: &str, value: &str) -> Result<(), String> {
-    let txt = fs::read_to_string(path).unwrap_or_default();
-    let mut ini = OrderedIni::parse(&txt);
+    apply_ini_patch_with_encoding(path, section, key, value, None)
+}
+
+pub fn apply_ini_patch_with_encoding(
+    path: &Path,
+    section: &str,
+    key: &str,
+    value: &str,
+    enc_hint: Option<TextEncoding>,
+) -> Result<(), String> {
+    let (txt, detected_enc) = if path.is_file() {
+        let raw = fs::read(path).map_err(|e| e.to_string())?;
+        decode_text_bytes(&raw, enc_hint)?
+    } else {
+        (String::new(), enc_hint.unwrap_or(TextEncoding::Utf8))
+    };
+    let uses_crlf = txt.contains("\r\n");
+    let norm = if uses_crlf { txt.replace("\r\n", "\n") } else { txt };
+    let mut ini = OrderedIni::parse(&norm);
     ini.set(section, key, value);
-    write_atomic(path, ini.render().as_bytes(), 0o644).map_err(|e| e.to_string())
+    let mut rendered = ini.render();
+    if uses_crlf {
+        rendered = rendered.replace('\n', "\r\n");
+    }
+    let out_bytes = encode_text(&rendered, enc_hint.unwrap_or(detected_enc));
+    write_atomic(path, &out_bytes, 0o644).map_err(|e| e.to_string())
 }
 
 pub fn apply_text_replace(
@@ -42,19 +189,29 @@ pub fn apply_text_replace(
     repl: &str,
     use_regex: bool,
 ) -> Result<(), String> {
+    apply_text_replace_with_encoding(path, pattern, repl, use_regex, None)
+}
+
+pub fn apply_text_replace_with_encoding(
+    path: &Path,
+    pattern: &str,
+    repl: &str,
+    use_regex: bool,
+    enc_hint: Option<TextEncoding>,
+) -> Result<(), String> {
     if !path.is_file() {
         return Ok(());
     }
     let raw = fs::read(path).map_err(|e| e.to_string())?;
-    let txt = String::from_utf8_lossy(&raw);
-    let txt = txt.strip_prefix('\u{feff}').unwrap_or(&txt);
+    let (txt, detected_enc) = decode_text_bytes(&raw, enc_hint)?;
     let out = if use_regex {
         let re = Regex::new(pattern).map_err(|e| format!("Invalid regex {pattern:?}: {e}"))?;
-        re.replace_all(txt, repl).into_owned()
+        re.replace_all(&txt, repl).into_owned()
     } else {
         txt.replace(pattern, repl)
     };
-    write_atomic(path, out.as_bytes(), 0o644).map_err(|e| e.to_string())
+    let out_bytes = encode_text(&out, enc_hint.unwrap_or(detected_enc));
+    write_atomic(path, &out_bytes, 0o644).map_err(|e| e.to_string())
 }
 
 fn decode_xml_bytes(raw: &[u8]) -> String {
@@ -399,18 +556,34 @@ pub fn apply_handler(
                     }
                     fs::copy(&base_src, &target).map_err(|e| e.to_string())?;
                 }
+                let enc_hint = match obj.get("encoding").and_then(Value::as_str) {
+                    Some(s) if !s.trim().is_empty() => Some(parse_text_encoding(s)?),
+                    _ => None,
+                };
                 match obj.get("type").and_then(Value::as_str) {
                     Some("ini") => {
                         let sec = obj.get("section").and_then(Value::as_str).unwrap_or("");
                         let key = obj.get("key").and_then(Value::as_str).unwrap_or("");
                         let val_s = obj.get("value").map(val_as_str).unwrap_or_default();
-                        apply_ini_patch(&target, sec, key, &render_vars(&val_s, ctx))?;
+                        apply_ini_patch_with_encoding(
+                            &target,
+                            sec,
+                            key,
+                            &render_vars(&val_s, ctx),
+                            enc_hint,
+                        )?;
                     }
                     Some("text") => {
                         let find = obj.get("find").and_then(Value::as_str).unwrap_or("");
                         let repl = obj.get("replace").map(val_as_str).unwrap_or_default();
                         let use_rx = obj.get("regex").and_then(Value::as_bool).unwrap_or(false);
-                        apply_text_replace(&target, find, &render_vars(&repl, ctx), use_rx)?;
+                        apply_text_replace_with_encoding(
+                            &target,
+                            find,
+                            &render_vars(&repl, ctx),
+                            use_rx,
+                            enc_hint,
+                        )?;
                     }
                     Some("xml") => {
                         let xpath = obj.get("xpath").and_then(Value::as_str).unwrap_or("");
@@ -598,5 +771,91 @@ mod tests {
         assert_eq!(fs::read_to_string(upper.join("name.txt")).unwrap(), "NAME=Player1\n");
         apply_handler(&hp, &base_root, &ctx, "post", false).expect("post");
         assert!(!upper.join("name.txt").exists());
+    }
+
+    #[test]
+    fn ini_patch_preserves_utf16_le_bom_and_crlf() {
+        let dir = tempfile::tempdir().expect("td");
+        let fp = dir.path().join("hardware.ini");
+        let orig = "[Video]\r\nWidth=800\r\nHeight=600\r\n";
+        fs::write(&fp, encode_text(orig, TextEncoding::Utf16LeBom)).unwrap();
+
+        apply_ini_patch(&fp, "Video", "Width", "960").expect("patch");
+        let raw = fs::read(&fp).unwrap();
+        assert!(raw.starts_with(&[0xFF, 0xFE]));
+        let (decoded, enc) = decode_text_bytes(&raw, None).unwrap();
+        assert_eq!(enc, TextEncoding::Utf16LeBom);
+        assert!(decoded.contains("Width=960\r\n"));
+        assert!(decoded.contains("Height=600\r\n"));
+    }
+
+    #[test]
+    fn ini_patch_preserves_utf16_variants_and_utf8_bom() {
+        let dir = tempfile::tempdir().expect("td");
+        for enc in [
+            TextEncoding::Utf8Bom,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16BeBom,
+        ] {
+            let fp = dir.path().join(format!("{enc:?}.ini"));
+            let orig = "[Display]\nWidth=800\nHeight=600\n";
+            fs::write(&fp, encode_text(orig, enc)).unwrap();
+
+            apply_ini_patch(&fp, "Display", "Width", "1280").expect("patch");
+            let raw = fs::read(&fp).unwrap();
+            let (decoded, got_enc) = decode_text_bytes(&raw, None).unwrap();
+            assert_eq!(got_enc, enc);
+            assert!(decoded.contains("Width=1280"));
+            assert!(decoded.contains("Height=600"));
+        }
+    }
+
+    #[test]
+    fn text_replace_and_handler_declarative_encoding() {
+        let dir = tempfile::tempdir().expect("td");
+        let base_root = dir.path().join("game");
+        let upper = dir.path().join("upper");
+        fs::create_dir_all(&base_root).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+
+        let txt_fp = base_root.join("cfg.txt");
+        fs::write(&txt_fp, encode_text("RES=800x600\r\n", TextEncoding::Utf16LeBom)).unwrap();
+
+        let hp = dir.path().join("h.json");
+        fs::write(
+            &hp,
+            serde_json::json!({
+                "patches": [
+                    {"type": "ini", "file": "new_bo2.ini", "section": "Video", "key": "Width", "value": "{iw}", "encoding": "utf-16le-bom"},
+                    {"type": "text", "file": "cfg.txt", "find": "RES=.*", "replace": "RES={iw}x600", "regex": true}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("upperdir".into(), Value::String(upper.to_string_lossy().into_owned()));
+        ctx.insert("iw".into(), Value::Number(960.into()));
+        apply_handler(&hp, &base_root, &ctx, "pre", false).expect("pre");
+
+        let new_raw = fs::read(upper.join("new_bo2.ini")).unwrap();
+        assert!(new_raw.starts_with(&[0xFF, 0xFE]));
+        let (new_dec, new_enc) = decode_text_bytes(&new_raw, None).unwrap();
+        assert_eq!(new_enc, TextEncoding::Utf16LeBom);
+        assert!(new_dec.contains("Width=960"));
+
+        let txt_raw = fs::read(upper.join("cfg.txt")).unwrap();
+        let (txt_dec, txt_enc) = decode_text_bytes(&txt_raw, None).unwrap();
+        assert_eq!(txt_enc, TextEncoding::Utf16LeBom);
+        assert!(txt_dec.contains("RES=960x600"));
+    }
+
+    #[test]
+    fn utf16_patch_rejects_odd_byte_length() {
+        let dir = tempfile::tempdir().expect("td");
+        let fp = dir.path().join("broken.ini");
+        fs::write(&fp, [0xFF, 0xFE, b'a']).unwrap();
+        assert!(apply_ini_patch(&fp, "S", "k", "v").is_err());
     }
 }
