@@ -1,3 +1,4 @@
+from typing import Any
 import copy, os
 from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices
@@ -15,6 +16,7 @@ class GlobalSettingsPage(QWidget):
     def __init__(self, ui_cfg, parent=None):
         super().__init__(parent)
         self._cfg = copy.deepcopy(ui_cfg or core.DEFAULT_UI_CFG)
+        self._baseline: dict[str, Any] = {}
         self._build_ui()
         self.load_cfg(self._cfg)
 
@@ -48,7 +50,9 @@ class GlobalSettingsPage(QWidget):
         sc, fm = self._wrap_form()
         self.ed_profs = QLineEdit(); self.ed_profs.setPlaceholderText("Player1, Player2, Player3, Player4")
         self.cb_proton = QComboBox(); self.cb_proton.setEditable(True)
-        self.cb_proton.setToolTip("Used when a game has no per-game Lutris Wine version. Leave empty to fall back to Lutris runners/wine.yml.")
+        if (le := self.cb_proton.lineEdit()) is not None:
+            le.setPlaceholderText("Empty = Lutris runners/wine.yml")
+        self.cb_proton.setToolTip("Default is Proton-GE Latest. Used when a game has no per-game Lutris Wine version. Clear to empty to fall back to Lutris runners/wine.yml.")
         prow = QHBoxLayout(); prow.setSpacing(6); prow.addWidget(self.cb_proton, 1)
         b_pb = QPushButton("Browse..."); b_pb.clicked.connect(self._pick_custom_proton)
         b_pr = QPushButton("Reset"); b_pr.clicked.connect(lambda: self.cb_proton.setEditText("Proton-GE Latest"))
@@ -163,12 +167,100 @@ class GlobalSettingsPage(QWidget):
         self.cb_proton.addItems(core.list_proton_runners())
         self.cb_proton.setEditText(cur)
 
+    def _env_rows(self):
+        rows = []
+        for r in range(self.env_table.rowCount()):
+            ki = self.env_table.item(r, 0)
+            vi = self.env_table.item(r, 1)
+            k = ki.text().strip() if ki else ""
+            val = vi.text() if vi else ""
+            if k or val:
+                rows.append((k, val))
+        return rows
+
+    def _form_state(self):
+        return {
+            "width": self.sp_win_w.value(),
+            "height": self.sp_win_h.value(),
+            "hide_on_launch": self.cb_hide_launch.isChecked(),
+            "minimize_on_close": self.cb_tray_close.isChecked(),
+            "log_open": self.cb_log_open.isChecked(),
+            "pad_nav": self.cb_pad_nav.isChecked(),
+            "default_use_gamescope": self.cb_def_gs.isChecked(),
+            "prune_backups_keep": self.sp_prune.value(),
+            "warn_unsaved_nav": self.cb_warn_unsaved.isChecked(),
+            "default_profiles": self.ed_profs.text().strip(),
+            "default_proton": self.cb_proton.currentText().strip(),
+            "default_players": self.sp_players.value(),
+            "default_vertical_2p": self.cb_vert.isChecked(),
+            "default_single_monitor_split": self.cb_single.isChecked(),
+            "default_force_16_9": self.cb_169.isChecked(),
+            "default_render_w": self.sp_rw.value(),
+            "default_render_h": self.sp_rh.value(),
+            "default_scaler": self.cb_scaler.currentText().strip(),
+            "default_stretch_wide": self.cb_stretch_wide.isChecked(),
+            "default_lowres_600p": self.cb_600p.isChecked(),
+            "default_fps_limit": self.sp_fps.value(),
+            "default_mangohud_af": self.sp_af.value(),
+            "default_vkbasalt": self.cb_vkbasalt.currentText(),
+            "default_grab_cursor": self.cb_grab.isChecked(),
+            "default_pause_between_starts": self.sp_pause.value(),
+            "default_auto_register": self.cb_auto_reg.isChecked(),
+            "default_wow64": self.cb_wow64.currentText(),
+            "default_sony_xinput": self.cb_sony.isChecked(),
+            "default_hidraw": self.cb_hidraw.currentText(),
+            "default_goldberg_mode": self.cb_gb_mode.currentText(),
+            "default_goldberg_variant_win": self.cb_gb_win.currentText(),
+            "default_goldberg_variant_linux": self.cb_gb_lin.currentText(),
+            "default_eos_mode": self.cb_eos.currentText(),
+            "default_netns_mode": self.cb_netns.currentText(),
+            "default_isolate_tmp": self.cb_iso_tmp.isChecked(),
+            "default_isolate_dbus": self.cb_iso_dbus.isChecked(),
+            "default_expose_wayland": self.cb_exp_wl.isChecked(),
+            "default_isolate_dev": self.cb_iso_dev.isChecked(),
+            "default_no_overlay_mode": self.cb_ovl_mode.currentText(),
+            "default_steam_runtime": self.cb_srt.currentText(),
+            "default_env": self._env_rows(),
+        }
+
+    def has_unsaved_changes(self):
+        return bool(self._baseline) and self._form_state() != self._baseline
+
+    def sync_runtime_fields(self, ui_cfg):
+        if not isinstance(ui_cfg, dict) or self.has_unsaved_changes():
+            return
+        w = core.safe_int(ui_cfg.get("width"), self.sp_win_w.value(), 1020, 7680)
+        h = core.safe_int(ui_cfg.get("height"), self.sp_win_h.value(), 660, 4320)
+        log_open = bool(ui_cfg.get("log_open", self.cb_log_open.isChecked()))
+        self.sp_win_w.setValue(w)
+        self.sp_win_h.setValue(h)
+        self._cfg["width"] = w
+        self._cfg["height"] = h
+        if self._baseline:
+            self._baseline["width"] = w
+            self._baseline["height"] = h
+        self.sync_live_toggles(
+            ui_cfg.get("hide_on_launch", self.cb_hide_launch.isChecked()),
+            ui_cfg.get("minimize_on_close", self.cb_tray_close.isChecked()),
+            ui_cfg.get("pad_nav", self.cb_pad_nav.isChecked()),
+            log_open=log_open,
+        )
+
     def sync_live_toggles(self, hide_launch, tray_close, pad_nav, log_open=None):
-        self.cb_hide_launch.setChecked(bool(hide_launch))
-        self.cb_tray_close.setChecked(bool(tray_close))
-        self.cb_pad_nav.setChecked(bool(pad_nav))
+        updates = {
+            "hide_on_launch": bool(hide_launch),
+            "minimize_on_close": bool(tray_close),
+            "pad_nav": bool(pad_nav),
+        }
+        self.cb_hide_launch.setChecked(updates["hide_on_launch"])
+        self.cb_tray_close.setChecked(updates["minimize_on_close"])
+        self.cb_pad_nav.setChecked(updates["pad_nav"])
         if log_open is not None:
-            self.cb_log_open.setChecked(bool(log_open))
+            updates["log_open"] = bool(log_open)
+            self.cb_log_open.setChecked(updates["log_open"])
+        self._cfg.update(updates)
+        if self._baseline:
+            self._baseline.update(updates)
 
     def load_cfg(self, cfg):
         d = copy.deepcopy(core.DEFAULT_UI_CFG)
@@ -181,24 +273,24 @@ class GlobalSettingsPage(QWidget):
         self.ed_profs.setText(", ".join(str(x) for x in profs))
         self.cb_proton.clear()
         self.cb_proton.addItems(core.list_proton_runners())
-        self.cb_proton.setEditText(str(d.get("default_proton", "Proton-GE Latest")))
-        self.sp_players.setValue(max(1, min(4, int(d.get("default_players", 2)))))
+        self.cb_proton.setEditText("" if d.get("default_proton") is None else str(d.get("default_proton")).strip())
+        self.sp_players.setValue(core.safe_int(d.get("default_players"), 2, 1, 4))
         self.cb_vert.setChecked(bool(d.get("default_vertical_2p", True)))
         self.cb_single.setChecked(bool(d.get("default_single_monitor_split", False)))
         self.cb_169.setChecked(bool(d.get("default_force_16_9", False)))
-        self.sp_rw.setValue(max(320, min(7680, int(d.get("default_render_w", 1280)))))
-        self.sp_rh.setValue(max(240, min(4320, int(d.get("default_render_h", 720)))))
-        sc_v = str(d.get("default_scaler", ""))
+        self.sp_rw.setValue(core.safe_int(d.get("default_render_w"), 1280, 320, 7680))
+        self.sp_rh.setValue(core.safe_int(d.get("default_render_h"), 720, 240, 4320))
+        sc_v = "" if d.get("default_scaler") is None else str(d.get("default_scaler"))
         if self.cb_scaler.findText(sc_v) < 0:
             self.cb_scaler.addItem(sc_v)
         self.cb_scaler.setCurrentText(sc_v)
         self.cb_stretch_wide.setChecked(bool(d.get("default_stretch_wide", False)))
         self.cb_600p.setChecked(bool(d.get("default_lowres_600p", False)))
-        self.sp_fps.setValue(max(0, min(360, int(d.get("default_fps_limit", 60)))))
-        self.sp_af.setValue(max(0, min(16, int(d.get("default_mangohud_af", 16)))))
+        self.sp_fps.setValue(core.safe_int(d.get("default_fps_limit"), 60, 0, 360))
+        self.sp_af.setValue(core.safe_int(d.get("default_mangohud_af"), 16, 0, 16))
         self._set_combo(self.cb_vkbasalt, str(d.get("default_vkbasalt", "auto")).lower(), "auto")
         self.cb_grab.setChecked(bool(d.get("default_grab_cursor", False)))
-        self.sp_pause.setValue(max(0.0, min(15.0, float(d.get("default_pause_between_starts", 1.0)))))
+        self.sp_pause.setValue(core.safe_float(d.get("default_pause_between_starts"), 1.0, 0.0, 15.0))
         self.cb_auto_reg.setChecked(bool(d.get("default_auto_register", True)))
         self._set_combo(self.cb_wow64, str(d.get("default_wow64", "auto")).lower(), "auto")
         self.cb_sony.setChecked(bool(d.get("default_sony_xinput", True)))
@@ -215,22 +307,24 @@ class GlobalSettingsPage(QWidget):
         self.cb_exp_wl.setChecked(bool(d.get("default_expose_wayland", False)))
         self.cb_iso_dev.setChecked(bool(d.get("default_isolate_dev", False)))
 
-        self.sp_win_w.setValue(max(1020, min(7680, int(d.get("width", 1280)))))
-        self.sp_win_h.setValue(max(660, min(4320, int(d.get("height", 820)))))
+        self.sp_win_w.setValue(core.safe_int(d.get("width"), 1280, 1020, 7680))
+        self.sp_win_h.setValue(core.safe_int(d.get("height"), 820, 660, 4320))
         self.cb_hide_launch.setChecked(bool(d.get("hide_on_launch", False)))
         self.cb_tray_close.setChecked(bool(d.get("minimize_on_close", True)))
         self.cb_log_open.setChecked(bool(d.get("log_open", False)))
         self.cb_pad_nav.setChecked(bool(d.get("pad_nav", False)))
         self.cb_def_gs.setChecked(bool(d.get("default_use_gamescope", True)))
         self.cb_warn_unsaved.setChecked(bool(d.get("warn_unsaved_nav", True)))
-        self.sp_prune.setValue(max(0, min(50, int(d.get("prune_backups_keep", 2)))))
+        self.sp_prune.setValue(core.safe_int(d.get("prune_backups_keep"), 2, 0, 50))
 
         env_d = d.get("default_env", {}) if isinstance(d.get("default_env"), dict) else {}
         self.env_table.setRowCount(0)
         for k, val in env_d.items():
-            r = self.env_table.rowCount(); self.env_table.insertRow(r)
+            r = self.env_table.rowCount()
+            self.env_table.insertRow(r)
             self.env_table.setItem(r, 0, QTableWidgetItem(str(k)))
-            self.env_table.setItem(r, 1, QTableWidgetItem(str(val)))
+            self.env_table.setItem(r, 1, QTableWidgetItem("" if val is None else str(val)))
+        self._baseline = self._form_state()
 
     def _set_combo(self, cb, val, fallback):
         idx = cb.findText(val)
@@ -333,4 +427,5 @@ class GlobalSettingsPage(QWidget):
             return
         self._cfg = copy.deepcopy(new_cfg)
         self.ed_profs.setText(", ".join(cleaned))
+        self._baseline = self._form_state()
         self.settingsSaved.emit(copy.deepcopy(new_cfg))

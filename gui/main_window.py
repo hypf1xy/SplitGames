@@ -59,6 +59,15 @@ class MainWindow(QMainWindow):
         if not smoke_mode:
             self._status_timer.start(); self._log_timer.start(); self._sync_gamepad_mon()
 
+        if core.LAST_UI_CFG_ERR:
+            self._set_status("WARN: " + core.LAST_UI_CFG_ERR)
+            if not smoke_mode:
+                QMessageBox.warning(
+                    self,
+                    "Global Settings Load Warning",
+                    f"{core.LAST_UI_CFG_ERR}\n\nFactory defaults are active. The original file will be backed up before overwriting on Save.",
+                )
+
     def _build_ui(self):
         root = QWidget(); self.setCentralWidget(root)
         v = QVBoxLayout(root); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(0)
@@ -314,16 +323,38 @@ class MainWindow(QMainWindow):
     def switch_page(self, idx):
         cur_idx = self.stack.currentIndex()
         if cur_idx == 1 and idx != 1 and self.ui_cfg.get("warn_unsaved_nav", True) and self.editor_page.has_unsaved_changes():
-            ans = QMessageBox.question(self, "Unsaved Changes", "Discard unsaved changes for " + self.editor_page._slug + "?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            ans = QMessageBox.question(
+                self,
+                "Unsaved Changes",
+                "Discard unsaved changes for " + self.editor_page._slug + "?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
             if ans != QMessageBox.StandardButton.Yes:
                 return
+            self.editor_page.load_game(self.editor_page._slug)
+        if cur_idx == 5 and idx != 5 and self.ui_cfg.get("warn_unsaved_nav", True) and self.settings_page.has_unsaved_changes():
+            ans = QMessageBox.question(
+                self,
+                "Unsaved Changes",
+                "Discard unsaved Global Settings changes?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            self.settings_page.load_cfg(self.ui_cfg)
         self.stack.setCurrentIndex(idx)
         for i, b in enumerate(self.nav_btns):
             b.setProperty("active", "true" if i == idx else "false")
             b.style().unpolish(b); b.style().polish(b)
-        if idx == 1 and self.selected_slug and self.editor_page._slug != self.selected_slug: self.editor_page.load_game(self.selected_slug)
-        if idx == 4: self._refresh_relay_stats()
-        if idx == 5: self.settings_page.refresh_runners()
+        if idx == 1 and self.selected_slug and self.editor_page._slug != self.selected_slug:
+            self.editor_page.load_game(self.selected_slug)
+        if idx == 4:
+            self._refresh_relay_stats()
+        if idx == 5:
+            self.settings_page.sync_runtime_fields(self.ui_cfg)
+            self.settings_page.refresh_runners()
         self._sync_gamepad_mon()
 
     def _edit_selected(self):
@@ -606,22 +637,27 @@ class MainWindow(QMainWindow):
         self.ui_cfg["pad_nav"] = self.cb_pad_nav.isChecked()
         if hasattr(self, "settings_page"):
             self._syncing_toggles = True
-            self.settings_page.sync_live_toggles(self.cb_hide_launch.isChecked(), self.cb_tray_close.isChecked(), self.cb_pad_nav.isChecked())
+            self.settings_page.sync_live_toggles(
+                self.cb_hide_launch.isChecked(),
+                self.cb_tray_close.isChecked(),
+                self.cb_pad_nav.isChecked(),
+                log_open=bool(self.ui_cfg.get("log_open", False)),
+            )
             self._syncing_toggles = False
         self._sync_gamepad_mon()
 
     def _on_settings_saved(self, new_cfg):
-        old_w = int(self.ui_cfg.get("width", 1280))
-        old_h = int(self.ui_cfg.get("height", 820))
+        old_w = core.safe_int(self.ui_cfg.get("width"), 1280, 1020, 7680)
+        old_h = core.safe_int(self.ui_cfg.get("height"), 820, 660, 4320)
         self.ui_cfg = dict(new_cfg)
         self._syncing_toggles = True
         self.cb_hide_launch.setChecked(bool(self.ui_cfg.get("hide_on_launch", False)))
         self.cb_tray_close.setChecked(bool(self.ui_cfg.get("minimize_on_close", True)))
         self.cb_pad_nav.setChecked(bool(self.ui_cfg.get("pad_nav", False)))
         self._syncing_toggles = False
-        self.manager_page.set_prune_keep(self.ui_cfg.get("prune_backups_keep", 2))
-        new_w = int(self.ui_cfg.get("width", old_w))
-        new_h = int(self.ui_cfg.get("height", old_h))
+        self.manager_page.set_prune_keep(core.safe_int(self.ui_cfg.get("prune_backups_keep"), 2, 0, 50))
+        new_w = core.safe_int(self.ui_cfg.get("width"), old_w, 1020, 7680)
+        new_h = core.safe_int(self.ui_cfg.get("height"), old_h, 660, 4320)
         if (new_w, new_h) != (old_w, old_h) and not self.isMaximized():
             self.resize(new_w, new_h)
         self._sync_gamepad_mon()

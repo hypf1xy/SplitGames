@@ -56,6 +56,8 @@ def test_resolve_steam_runtime(tmp_path):
     sct.parent.mkdir(parents=True)
     sol.write_text("#!/bin/sh\n", encoding="utf-8")
     sct.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(sol, 0o700)
+    os.chmod(sct, 0o700)
 
     # Non-Steam native game stays untouched under auto
     assert RUN["resolve_steam_runtime"]("auto", "/home/user/Games/Native", "x86", [str(lib)]) == ([], [], "none")

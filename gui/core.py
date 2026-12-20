@@ -1,3 +1,5 @@
+import sys
+import math
 from typing import Any
 import copy, glob, json, os, re, shutil, sqlite3, subprocess, tempfile, time
 
@@ -126,24 +128,84 @@ def validate_profiles(profs):
         return None, "At least one profile name is required."
     return cleaned, ""
 
+LAST_UI_CFG_ERR: str = ""
+
+def safe_int(val: Any, fallback: int, lo: int | None = None, hi: int | None = None) -> int:
+    if isinstance(val, bool):
+        v = int(fallback)
+    else:
+        try:
+            v = int(val)
+        except (TypeError, ValueError):
+            v = int(fallback)
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+def safe_float(val: Any, fallback: float, lo: float | None = None, hi: float | None = None) -> float:
+    if isinstance(val, bool):
+        v = float(fallback)
+    else:
+        try:
+            v = float(val)
+            if not math.isfinite(v):
+                v = float(fallback)
+        except (TypeError, ValueError):
+            v = float(fallback)
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
 def load_ui_cfg():
+    global LAST_UI_CFG_ERR
+    LAST_UI_CFG_ERR = ""
     def_cfg = copy.deepcopy(DEFAULT_UI_CFG)
     if os.path.isfile(GUI_CFG_PATH):
         try:
-            d = json.load(open(GUI_CFG_PATH, encoding="utf-8"))
+            with open(GUI_CFG_PATH, encoding="utf-8") as f:
+                d = json.load(f)
             if isinstance(d, dict):
                 def_cfg.update(d)
-        except Exception:
-            pass
+            else:
+                LAST_UI_CFG_ERR = f"Invalid ui.json root type ({type(d).__name__}); using defaults."
+                print(f"[split-gui] WARN: {LAST_UI_CFG_ERR}", file=sys.stderr)
+        except (OSError, json.JSONDecodeError) as exc:
+            LAST_UI_CFG_ERR = f"Failed to load {GUI_CFG_PATH}: {exc}"
+            print(f"[split-gui] WARN: {LAST_UI_CFG_ERR}", file=sys.stderr)
     if not isinstance(def_cfg.get("default_profiles"), list):
         def_cfg["default_profiles"] = list(DEFAULT_UI_CFG["default_profiles"])
     if not isinstance(def_cfg.get("default_env"), dict):
         def_cfg["default_env"] = {}
+    def_cfg["default_proton"] = "" if def_cfg.get("default_proton") is None else str(def_cfg.get("default_proton")).strip()
+    def_cfg["default_scaler"] = "" if def_cfg.get("default_scaler") is None else str(def_cfg.get("default_scaler"))
+    def_cfg["width"] = safe_int(def_cfg.get("width"), 1280, 1020, 7680)
+    def_cfg["height"] = safe_int(def_cfg.get("height"), 820, 660, 4320)
+    def_cfg["prune_backups_keep"] = safe_int(def_cfg.get("prune_backups_keep"), 2, 0, 50)
+    def_cfg["default_players"] = safe_int(def_cfg.get("default_players"), 2, 1, 4)
+    def_cfg["default_render_w"] = safe_int(def_cfg.get("default_render_w"), 1280, 320, 7680)
+    def_cfg["default_render_h"] = safe_int(def_cfg.get("default_render_h"), 720, 240, 4320)
+    def_cfg["default_fps_limit"] = safe_int(def_cfg.get("default_fps_limit"), 60, 0, 360)
+    def_cfg["default_mangohud_af"] = safe_int(def_cfg.get("default_mangohud_af"), 16, 0, 16)
+    def_cfg["default_pause_between_starts"] = safe_float(def_cfg.get("default_pause_between_starts"), 1.0, 0.0, 15.0)
     return def_cfg
 
-def save_ui_cfg(d):
+def _save_ui_cfg_raw(d):
     try: atomic_write_json(GUI_CFG_PATH, d)
     except Exception: pass
+
+
+def save_ui_cfg(d):
+    global LAST_UI_CFG_ERR
+    if LAST_UI_CFG_ERR and os.path.isfile(GUI_CFG_PATH):
+        bak = f"{GUI_CFG_PATH}.corrupt.{int(time.time())}"
+        shutil.copy2(GUI_CFG_PATH, bak)
+        print(f"[split-gui] Backed up corrupt ui.json to {bak}", file=sys.stderr)
+    _save_ui_cfg_raw(d)
+    LAST_UI_CFG_ERR = ""
 
 def list_games():
     out = []

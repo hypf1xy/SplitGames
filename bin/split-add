@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import math
 import copy, glob, hashlib, json, os, re, shlex, shutil, sqlite3, struct, subprocess, sys
 try:
     import yaml
@@ -20,27 +21,39 @@ def load_global_defaults():
     cfg_p = os.path.expanduser("~/.config/split-gui/ui.json")
     if os.path.isfile(cfg_p):
         try:
-            d = json.load(open(cfg_p, encoding="utf-8"))
+            with open(cfg_p, encoding="utf-8") as f:
+                d = json.load(f)
             if isinstance(d, dict):
                 return d
-        except Exception:
-            pass
+            print(f"[split-add] WARN: {cfg_p} root is not a JSON object; ignoring defaults.", file=sys.stderr)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[split-add] WARN: Failed to parse {cfg_p}: {exc}; ignoring defaults.", file=sys.stderr)
     return {}
 
 def g_int(d, key, fallback, lo=None, hi=None):
-    try:
-        v = int(d.get(key, fallback))
-    except Exception:
+    raw = d.get(key, fallback)
+    if isinstance(raw, bool):
         v = int(fallback)
+    else:
+        try:
+            v = int(raw)
+        except (TypeError, ValueError):
+            v = int(fallback)
     if lo is not None: v = max(lo, v)
     if hi is not None: v = min(hi, v)
     return v
 
 def g_float(d, key, fallback, lo=None, hi=None):
-    try:
-        v = float(d.get(key, fallback))
-    except Exception:
+    raw = d.get(key, fallback)
+    if isinstance(raw, bool):
         v = float(fallback)
+    else:
+        try:
+            v = float(raw)
+            if not math.isfinite(v):
+                v = float(fallback)
+        except (TypeError, ValueError):
+            v = float(fallback)
     if lo is not None: v = max(lo, v)
     if hi is not None: v = min(hi, v)
     return v
@@ -257,22 +270,35 @@ def make_eos_cfg(base_cfg, appid, pname, epic_id, puid):
     ws = nplg.setdefault("WebSocket", {}); ws["EnableLog"] = False; ws["SignalingServers"] = []
     return cfg_e
 
-def add_dll_override(cur_ov, dll_key):
+def add_dll_override(cur_ov, dll_key, mode="n,b"):
     low_key = dll_key.lower()
-    if not cur_ov: return dll_key + "=n,b"
-    out, already_nb = [], False
+    want_mode = mode.strip().lower()
+    aliases = {
+        "n,b": {"n,b", "native,builtin"},
+        "b,n": {"b,n", "builtin,native"},
+        "b": {"b", "builtin"},
+        "n": {"n", "native"},
+        "d": {"d", "disable", "disabled", ""},
+    }
+    match_modes = aliases.get(want_mode, {want_mode})
+    if not cur_ov: return f"{dll_key}={mode}"
+    out, already_ok = [], False
     for item in cur_ov.split(";"):
         item = item.strip()
         if not item: continue
         if "=" in item:
             kpart, vpart = item.split("=", 1); kept = []
+            vlow = vpart.strip().lower()
             for n in [x.strip() for x in kpart.split(",") if x.strip()]:
                 if n.lower() == low_key:
-                    if vpart.strip().lower() in ("n,b", "native,builtin"): already_nb = True; kept.append(n)
-                else: kept.append(n)
+                    if vlow in match_modes:
+                        already_ok = True; kept.append(n)
+                else:
+                    kept.append(n)
             if kept: out.append(",".join(kept) + "=" + vpart)
-        elif item.lower() != low_key: out.append(item)
-    if not already_nb: out.append(dll_key + "=n,b")
+        elif item.lower() != low_key:
+            out.append(item)
+    if not already_ok: out.append(f"{dll_key}={mode}")
     return ";".join(out)
 
 def remove_dll_override(cur_ov, dll_key):
@@ -288,27 +314,160 @@ def remove_dll_override(cur_ov, dll_key):
         elif item.lower() != low_key: out.append(item)
     return ";".join(out)
 
+def _dll_references_dlllist(path):
+    try:
+        if os.path.getsize(path) > 4 * 1024 * 1024:
+            return False
+        with open(path, "rb") as f:
+            raw = f.read().lower()
+    except OSError:
+        return False
+    tok = b"dlllist.txt"
+    return tok in raw or tok.decode("ascii").encode("utf-16le") in raw
+
+_DLL_STEM_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+
+def _parse_dlllist_entry(ln):
+    s = ln.strip()
+    if not s or s.startswith(("#", ";")):
+        return ""
+    if s.startswith('"'):
+        end_q = s.find('"', 1)
+        if end_q < 0:
+            return ""
+        s = s[1:end_q].strip()
+    else:
+        for sep in ("#", ";"):
+            if sep in s:
+                s = s.split(sep, 1)[0].strip()
+    if not s:
+        return ""
+    bn = os.path.basename(s.replace(chr(92), "/"))
+    if not bn:
+        return ""
+    stem, ext = os.path.splitext(bn)
+    if ext.lower() not in ("", ".dll"):
+        return ""
+    if not stem or not _DLL_STEM_RE.match(stem):
+        return ""
+    return stem
+
+def detect_proxy_overrides(gameroot, exe_abs, api_dir=None):
+    scan_dirs = []
+    for d in (os.path.dirname(os.path.abspath(exe_abs)), os.path.abspath(gameroot), os.path.abspath(api_dir) if api_dir else ""):
+        if d and os.path.isdir(d) and d not in scan_dirs:
+            scan_dirs.append(d)
+
+    gr_abs = os.path.abspath(gameroot)
+    check_dirs = list(scan_dirs)
+    for d in list(scan_dirs):
+        parent = os.path.dirname(d)
+        if parent and os.path.isdir(parent) and parent not in check_dirs:
+            if parent == gr_abs or parent.startswith(gr_abs + os.sep):
+                check_dirs.append(parent)
+    bep_markers = {"bepinex", "doorstop_config.ini", ".doorstop_version"}
+    has_bepinex_tree = False
+    for d in check_dirs:
+        try:
+            if {fn.lower() for fn in os.listdir(d)} & bep_markers:
+                has_bepinex_tree = True
+                break
+        except OSError:
+            continue
+
+    proxy_cands = ("winmm.dll", "winhttp.dll", "version.dll", "dinput8.dll", "dsound.dll", "wsock32.dll")
+    protected = {"steam_api", "steam_api64", "eossdk-win64-shipping", "eossdk-win32-shipping"}
+    builtin_dlls, disabled_dlls = [], []
+    seen_b, seen_d = set(), set()
+    for sd in scan_dirs:
+        try:
+            low_map = {fn.lower(): fn for fn in os.listdir(sd)}
+        except OSError:
+            continue
+        if "dlllist.txt" not in low_map:
+            continue
+        dlllist_path = os.path.join(sd, low_map["dlllist.txt"])
+        has_entries = False
+        try:
+            with open(dlllist_path, encoding="utf-8-sig", errors="ignore") as f:
+                for ln in f:
+                    stem = _parse_dlllist_entry(ln)
+                    if not stem:
+                        continue
+                    has_entries = True
+                    sl = stem.lower()
+                    if sl not in protected and sl not in seen_d:
+                        seen_d.add(sl)
+                        disabled_dlls.append(stem)
+        except OSError as exc:
+            print(f"[split-add] WARN: Could not read {dlllist_path}: {exc}", file=sys.stderr)
+            continue
+        if not has_entries:
+            continue
+        for pk in proxy_cands:
+            if pk not in low_map:
+                continue
+            fp = os.path.join(sd, low_map[pk])
+            if (
+                pk == "winmm.dll"
+                or _dll_references_dlllist(fp)
+                or (pk == "winhttp.dll" and "winmm.dll" not in low_map and not has_bepinex_tree)
+            ):
+                stem = os.path.splitext(low_map[pk])[0]
+                sl = stem.lower()
+                if sl not in seen_b:
+                    seen_b.add(sl)
+                    builtin_dlls.append(stem)
+    return builtin_dlls, disabled_dlls
+
 def _read_appid_dir(d):
     if not d or not os.path.isdir(d): return None
     fallback_480 = None
     apf = os.path.join(d, "steam_appid.txt")
     if os.path.isfile(apf):
-        t = open(apf, encoding="utf-8-sig", errors="ignore").read().strip().split()
+        with open(apf, encoding="utf-8-sig", errors="ignore") as f:
+            t = f.read().strip().split()
         if t and t[0].isdigit():
             val = int(t[0])
             if val != 480: return val
             fallback_480 = val
-    for ini in ("steam_emu.ini", "ColdClientLoader.ini"):
-        ip = os.path.join(d, ini)
-        if os.path.isfile(ip):
-            for ln in open(ip, encoding="utf-8-sig", errors="ignore"):
-                low = ln.strip().lower()
-                if "=" in low and low.split("=", 1)[0].strip() in ("appid", "realappid"):
-                    t = ln.split("=", 1)[1].split(";")[0].split("#")[0].strip()
-                    if t.isdigit():
-                        val = int(t)
-                        if val > 0 and val != 480: return val
-                        if val == 480: fallback_480 = val
+    try:
+        low_files = {fn.lower(): fn for fn in os.listdir(d)}
+    except OSError:
+        return fallback_480
+    known_inis = ("steam_emu.ini", "coldclientloader.ini")
+    for ini in known_inis:
+        if ini not in low_files: continue
+        ip = os.path.join(d, low_files[ini])
+        try:
+            if os.path.isfile(ip):
+                with open(ip, encoding="utf-8-sig", errors="ignore") as f:
+                    for ln in f:
+                        low = ln.strip().lower()
+                        if "=" in low and low.split("=", 1)[0].strip() in ("appid", "realappid"):
+                            t = ln.split("=", 1)[1].split(";")[0].split("#")[0].strip()
+                            if t.isdigit():
+                                val = int(t)
+                                if val > 0 and val != 480: return val
+                                if val == 480: fallback_480 = val
+        except OSError:
+            continue
+    for low_nm, real_nm in sorted(low_files.items()):
+        if not low_nm.endswith(".ini") or low_nm in known_inis: continue
+        ip = os.path.join(d, real_nm)
+        try:
+            if not os.path.isfile(ip) or os.path.getsize(ip) > 65536: continue
+            with open(ip, encoding="utf-8-sig", errors="ignore") as f:
+                for ln in f:
+                    low = ln.strip().lower()
+                    if "=" in low and low.split("=", 1)[0].strip() == "realappid":
+                        t = ln.split("=", 1)[1].split(";")[0].split("#")[0].strip()
+                        if t.isdigit():
+                            val = int(t)
+                            if val > 0 and val != 480: return val
+                            if val == 480: fallback_480 = val
+        except OSError:
+            continue
     return fallback_480
 
 def guess_appid(root, exe_abs=None, api_dir=None):
@@ -880,6 +1039,17 @@ else:
             if nv: env_d["WINEDLLOVERRIDES"] = nv
             else: env_d.pop("WINEDLLOVERRIDES", None)
 
+proxy_info = ""
+_iso_emu_active = (gb_mode == "steamclient") or ((gb_mode == "dll" or eos_mode == "dll") and not no_overlay)
+if not native and not shared_app_dir and _iso_emu_active:
+    px_builtin, px_disabled = detect_proxy_overrides(gameroot, exe_abs, api_dir)
+    for onm in px_builtin:
+        env_d["WINEDLLOVERRIDES"] = add_dll_override(env_d.get("WINEDLLOVERRIDES", ""), onm, "b")
+    for onm in px_disabled:
+        env_d["WINEDLLOVERRIDES"] = add_dll_override(env_d.get("WINEDLLOVERRIDES", ""), onm, "d")
+    if px_builtin or px_disabled:
+        proxy_info = ", ".join([f"{x}=b" for x in px_builtin] + [f"{x}=d" for x in px_disabled])
+
 prev_args = prev_cfg.get("args", "")
 if extra_args and prev_args and extra_args != prev_args:
     print(f"[split-add] WARN: Lutris args ({extra_args}) override previous args ({prev_args}).")
@@ -947,4 +1117,5 @@ os.makedirs(os.path.join(base, "games"), exist_ok=True)
 open(cfg_out, "w").write(json.dumps(cfg, indent=2) + chr(10))
 print(f"[split-add] {gname} -> {cfg_out} (native={native}, arch={arch}, AppID={appid}, Goldberg={gb_mode}, EOS={eos_mode}, SteamRT={cfg.get('steam_runtime', 'none')})")
 if eos_info: print(f"  EOS: {eos_info}")
+if proxy_info: print(f"  Proxy loaders disabled (isolated LAN mode): {proxy_info}")
 if do_reg: subprocess.run([os.path.expanduser("~/.local/bin/split-register"), slug])

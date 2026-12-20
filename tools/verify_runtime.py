@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import select
 import argparse, json, os, subprocess, sys, tempfile, time
 
 def run_in_ns(slot, code, timeout=8):
@@ -43,13 +44,14 @@ def check_netns():
         print("[netns] FAIL: split-p1 reached host LAN:", r_lan.stdout, r_lan.stderr)
         ok = False
 
-    p2_code = "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); s.settimeout(4); s.bind(('0.0.0.0',47599)); d,a=s.recvfrom(64); print(d.decode(),a[0])"
+    p2_code = "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); s.settimeout(4); s.bind(('0.0.0.0',47599)); print('READY',flush=True); d,a=s.recvfrom(64); print(d.decode(),a[0],flush=True)"
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as ef:
         json.dump({"PATH": "/usr/bin:/bin"}, ef); efp = ef.name
     os.chmod(efp, 0o600)
     try:
         p2 = subprocess.Popen(["sudo", "-n", "/usr/local/sbin/split-netexec", "2", efp, "/usr/bin/python3", "-c", p2_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(0.4)
+        if p2.stdout is not None and select.select([p2.stdout], [], [], 3.0)[0]:
+            p2.stdout.readline()
         r_tx = run_in_ns(1, "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); s.sendto(b'split-ok',('255.255.255.255',47599))")
         out, err = p2.communicate(timeout=6)
         if r_tx.returncode == 0 and "split-ok 10.200.1.1" in out:
@@ -92,7 +94,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--uinput", action="store_true", help="Also test virtual gamepad hotplug via /dev/uinput")
     args = ap.parse_args()
-    ok = check_mounts() and check_netns()
+    ok_mounts = check_mounts()
+    ok_netns = check_netns()
+    ok = ok_mounts and ok_netns
     if args.uinput:
         ok = check_uinput() and ok
     sys.exit(0 if ok else 1)

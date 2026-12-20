@@ -82,3 +82,52 @@ def test_main_window_global_settings_nav_and_guard(qtbot, isolated_paths, monkey
     monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
     win.switch_page(0)
     assert win.stack.currentIndex() == 0
+
+
+def test_corrupt_ui_cfg_backup_and_bad_types(qtbot, isolated_paths):
+    tmp_path, _ = isolated_paths
+    cfg_p = tmp_path / "ui.json"
+    cfg_p.write_text("{broken json", encoding="utf-8")
+    loaded = core.load_ui_cfg()
+    assert core.LAST_UI_CFG_ERR
+    assert loaded["default_proton"] == "Proton-GE Latest"
+    core.save_ui_cfg(loaded)
+    assert list(tmp_path.glob("ui.json.corrupt.*"))
+
+    cfg_p.write_text(json.dumps({"default_fps_limit": "oops", "prune_backups_keep": True, "width": None}), encoding="utf-8")
+    loaded2 = core.load_ui_cfg()
+    assert loaded2["default_fps_limit"] == 60
+    assert loaded2["prune_backups_keep"] == 2
+    assert loaded2["width"] == 1280
+    pg = settings.GlobalSettingsPage({"default_players": "bad", "default_pause_between_starts": float("nan")})
+    qtbot.addWidget(pg)
+    assert pg.sp_players.value() == 2
+    assert pg.sp_pause.value() == 1.0
+
+def test_discard_resets_editor_and_guards_settings(qtbot, isolated_paths, monkeypatch):
+    _, games = isolated_paths
+    (games / "demo.json").write_text(json.dumps({"name": "Demo", "players": 2, "grab_cursor": False, "env": {}}), encoding="utf-8")
+    monkeypatch.setattr(core, "get_pads", lambda: [])
+    monkeypatch.setattr(core, "get_active_sessions", lambda: {})
+    monkeypatch.setattr(core, "get_service_states", lambda: {"split-net.service": "active", "split-lan-relay.service": "active"})
+    monkeypatch.setattr(core, "get_monitors", lambda: [(0, 0, 1920, 1080)])
+    win = main_window.MainWindow(smoke_mode=True)
+    qtbot.addWidget(win)
+
+    win.switch_page(1)
+    win.editor_page.cb_grab.setChecked(True)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    win.switch_page(0)
+    win.switch_page(1)
+    assert not win.editor_page.cb_grab.isChecked()
+    assert not win.editor_page.has_unsaved_changes()
+
+    win.switch_page(5)
+    win.settings_page.sp_fps.setValue(33)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.No)
+    win.switch_page(0)
+    assert win.stack.currentIndex() == 5
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    win.switch_page(0)
+    assert win.stack.currentIndex() == 0
+    assert not win.settings_page.has_unsaved_changes()

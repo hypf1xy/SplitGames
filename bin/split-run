@@ -12,13 +12,15 @@ def load_default_proton():
     cfg_p = os.path.expanduser("~/.config/split-gui/ui.json")
     if os.path.isfile(cfg_p):
         try:
-            d = json.load(open(cfg_p, encoding="utf-8"))
+            with open(cfg_p, encoding="utf-8") as f:
+                d = json.load(f)
             if isinstance(d, dict):
-                val = str(d.get("default_proton", "")).strip()
-                if val:
-                    return val
-        except Exception:
-            pass
+                if "default_proton" in d:
+                    return str(d.get("default_proton") or "").strip()
+                return "Proton-GE Latest"
+            print(f"[split-run] WARN: {cfg_p} root is not a JSON object; ignoring default_proton.", file=sys.stderr)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[split-run] WARN: Failed to parse {cfg_p}: {exc}; ignoring default_proton.", file=sys.stderr)
     return "Proton-GE Latest"
 
 def find_steam_roots():
@@ -59,7 +61,7 @@ def resolve_steam_runtime(mode, gameroot, arch="x64", steam_roots=None):
         for r in roots:
             d = os.path.join(r, "steamapps", "common", folder)
             ep = os.path.join(d, script_nm)
-            if os.path.isfile(ep): return d, ep
+            if os.path.isfile(ep) and os.access(ep, os.X_OK): return d, ep
         return "", ""
     for kind in order:
         if kind == "scout":
@@ -785,12 +787,18 @@ try:
             if use_srt_here:
                 for sd in srt_dirs:
                     if sd not in h_rw: h_rw.append(sd)
+                for _cp in [mnt, gse_dir if gb_mode != "none" else ""] + [x for x in h_rw if x not in srt_dirs]:
+                    if _cp and os.path.isdir(_cp) and ":" in _cp:
+                        print(f"[split-run] WARN: Skipping path containing ':' from PRESSURE_VESSEL_FILESYSTEMS_RW: {_cp}", file=sys.stderr)
                 pv_rw = [p for p in [mnt, gse_dir if gb_mode != "none" else ""] + [x for x in h_rw if x not in srt_dirs] if p and os.path.isdir(p) and ":" not in p]
                 if pv_rw:
                     prev_pvrw = [x for x in env_d.get("PRESSURE_VESSEL_FILESYSTEMS_RW", "").split(":") if x]
                     for p in pv_rw:
                         if p not in prev_pvrw: prev_pvrw.append(p)
                     env_d["PRESSURE_VESSEL_FILESYSTEMS_RW"] = ":".join(prev_pvrw)
+                for _cp in h_ro:
+                    if _cp and _cp not in srt_dirs and os.path.exists(_cp) and ":" in _cp:
+                        print(f"[split-run] WARN: Skipping path containing ':' from PRESSURE_VESSEL_FILESYSTEMS_RO: {_cp}", file=sys.stderr)
                 pv_ro = [p for p in h_ro if p and p not in srt_dirs and os.path.exists(p) and ":" not in p]
                 if pv_ro:
                     prev_pvro = [x for x in env_d.get("PRESSURE_VESSEL_FILESYSTEMS_RO", "").split(":") if x]

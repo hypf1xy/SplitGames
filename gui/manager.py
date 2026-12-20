@@ -17,7 +17,7 @@ class GameManagerPage(QWidget):
         self._existing_lslugs = set()
         self._sel_runner = ""
         self._games = []
-        self._prune_keep = max(0, int(core.load_ui_cfg().get("prune_backups_keep", 2)))
+        self._prune_keep = core.safe_int(core.load_ui_cfg().get("prune_backups_keep", 2), 2, 0, 50)
         self._build_ui()
 
     def _build_ui(self):
@@ -226,7 +226,7 @@ class GameManagerPage(QWidget):
         self.runActionRequested.emit("Upgrade Goldberg", cmd, True)
 
     def set_prune_keep(self, n):
-        self._prune_keep = max(0, int(n))
+        self._prune_keep = core.safe_int(n, self._prune_keep, 0, 50)
         self.btn_prune.setText(f"Prune Backups (keep {self._prune_keep})")
 
     def _run_prune_backups(self):
