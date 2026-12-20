@@ -1,0 +1,965 @@
+//! Window tiling backend (`split-tile`): KWin via zbus 6.6.0 (`zbus::block_on`), Hyprland, Niri.
+
+use crate::sysutil::{
+    ensure_dir_0700, parse_kscreen_monitors, run_with_timeout, split_run_dir, which, write_atomic,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+use zbus::Connection;
+
+const ALLOWED_HIDING: &[&str] = &[
+    "alwaysvisible",
+    "autohide",
+    "windowsgobelow",
+    "dodgewindows",
+    "none",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeoRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TileState {
+    pub players: usize,
+    pub vertical: bool,
+    pub force_split: bool,
+    pub extra_matches: Vec<String>,
+    pub target_pids: Vec<i32>,
+    pub swap_offset: usize,
+    pub layout_mode: String,
+    pub divider_px: i32,
+    pub player_monitors: Vec<usize>,
+    pub hide_panels: bool,
+    pub wm_backend: String,
+    pub monitor: Option<usize>,
+}
+
+fn tile_paths() -> (PathBuf, PathBuf, PathBuf) {
+    let sdir = split_run_dir();
+    let _ = ensure_dir_0700(&sdir);
+    (
+        sdir.join("tile.js"),
+        sdir.join("tile_state.json"),
+        sdir.join("panel_state.json"),
+    )
+}
+
+pub fn detect_wm(req: &str) -> String {
+    let env_wm = std::env::var("SPLIT_WM").unwrap_or_else(|_| "auto".into());
+    let r = if req.trim().is_empty() {
+        env_wm.trim().to_ascii_lowercase()
+    } else {
+        req.trim().to_ascii_lowercase()
+    };
+    if matches!(r.as_str(), "kwin" | "hyprland" | "niri") {
+        return r;
+    }
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && which("hyprctl").is_some() {
+        return "hyprland".into();
+    }
+    if std::env::var_os("NIRI_SOCKET").is_some() && which("niri").is_some() {
+        return "niri".into();
+    }
+    let desk = format!(
+        "{} {}",
+        std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        std::env::var("DESKTOP_SESSION").unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    if desk.contains("hyprland") && which("hyprctl").is_some() {
+        return "hyprland".into();
+    }
+    if desk.contains("niri") && which("niri").is_some() {
+        return "niri".into();
+    }
+    "kwin".into()
+}
+
+async fn plasma_eval_conn(conn: &Connection, script: &str) -> Result<String, zbus::Error> {
+    let reply = conn
+        .call_method(
+            Some("org.kde.plasmashell"),
+            "/PlasmaShell",
+            Some("org.kde.PlasmaShell"),
+            "evaluateScript",
+            &(script,),
+        )
+        .await?;
+    let out: String = reply.body().deserialize()?;
+    Ok(out.trim().to_string())
+}
+
+async fn kwin_unload_conn(conn: &Connection) {
+    let _ = conn
+        .call_method(
+            Some("org.kde.KWin"),
+            "/Scripting",
+            Some("org.kde.kwin.Scripting"),
+            "unloadScript",
+            &("splittile",),
+        )
+        .await;
+    for _ in 0..10 {
+        let loaded = match conn
+            .call_method(
+                Some("org.kde.KWin"),
+                "/Scripting",
+                Some("org.kde.kwin.Scripting"),
+                "isScriptLoaded",
+                &("splittile",),
+            )
+            .await
+        {
+            Ok(reply) => reply.body().deserialize::<bool>().unwrap_or(false),
+            Err(_) => false,
+        };
+        if !loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+async fn kwin_load_and_run_conn(conn: &Connection, js_path: &str) -> Result<(), String> {
+    kwin_unload_conn(conn).await;
+    let reply = conn
+        .call_method(
+            Some("org.kde.KWin"),
+            "/Scripting",
+            Some("org.kde.kwin.Scripting"),
+            "loadScript",
+            &(js_path, "splittile"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let body = reply.body();
+    let script_id: i32 = match body.deserialize::<i32>() {
+        Ok(id) => id,
+        Err(_) => body
+            .deserialize::<u32>()
+            .map(|u| u as i32)
+            .map_err(|e| format!("unexpected loadScript return: {e}"))?,
+    };
+    if script_id < 0 {
+        return Err(format!("KWin returned invalid script id: {script_id}"));
+    }
+    let obj_path = format!("/Scripting/Script{script_id}");
+    conn.call_method(
+        Some("org.kde.KWin"),
+        obj_path.as_str(),
+        Some("org.kde.kwin.Script"),
+        "run",
+        &(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn hide_panels_conn(conn: &Connection, panel_state_path: &Path) {
+    if panel_state_path.is_file() {
+        return;
+    }
+    let Ok(raw) = plasma_eval_conn(
+        conn,
+        "print(panels().map(function(p){ return p.hiding; }).join(','));",
+    )
+    .await
+    else {
+        return;
+    };
+    let states: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| ALLOWED_HIDING.contains(s))
+        .map(ToOwned::to_owned)
+        .collect();
+    if states.is_empty() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_vec(&states) {
+        let _ = write_atomic(panel_state_path, &json, 0o600);
+    }
+    let _ = plasma_eval_conn(
+        conn,
+        "panels().forEach(function(p){ p.hiding = 'autohide'; });",
+    )
+    .await;
+}
+
+pub fn restore_panels() {
+    let (_, _, panel_state_path) = tile_paths();
+    if !panel_state_path.is_file() {
+        return;
+    }
+    let states = fs::read_to_string(&panel_state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
+    if let Some(states) = states {
+        let parts: Vec<String> = states
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| ALLOWED_HIDING.contains(&s.as_str()))
+            .map(|(i, s)| format!("if (panels()[{i}]) panels()[{i}].hiding = '{s}';"))
+            .collect();
+        if !parts.is_empty() {
+            let script = parts.join(" ");
+            let _ = zbus::block_on(async {
+                let conn = Connection::session().await?;
+                plasma_eval_conn(&conn, &script).await
+            });
+        }
+    }
+    let _ = fs::remove_file(&panel_state_path);
+}
+
+pub fn unload_kwin_and_cleanup() {
+    let (js_path, state_path, _) = tile_paths();
+    let _ = zbus::block_on(async {
+        let conn = Connection::session().await?;
+        kwin_unload_conn(&conn).await;
+        Ok::<(), zbus::Error>(())
+    });
+    let _ = fs::remove_file(js_path);
+    let _ = fs::remove_file(state_path);
+}
+
+pub fn get_monitors(wm: &str) -> Vec<(i32, i32, i32, i32)> {
+    let mut mons = Vec::new();
+    if wm == "hyprland"
+        && which("hyprctl").is_some()
+        && let Some(out) = run_with_timeout(
+            Command::new("hyprctl").args(["-j", "monitors"]),
+            Duration::from_secs(3),
+        )
+        && out.status.success()
+        && let Ok(Value::Array(arr)) = serde_json::from_slice(&out.stdout)
+    {
+        for m in arr {
+            if let Some(obj) = m.as_object()
+                && !obj.get("disabled").and_then(Value::as_bool).unwrap_or(false)
+            {
+                let x = obj.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let y = obj.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let w = obj.get("width").and_then(Value::as_i64).unwrap_or(1920) as i32;
+                let h = obj.get("height").and_then(Value::as_i64).unwrap_or(1080) as i32;
+                mons.push((x, y, w, h));
+            }
+        }
+    } else if wm == "niri"
+        && which("niri").is_some()
+        && let Some(out) = run_with_timeout(
+            Command::new("niri").args(["msg", "-j", "outputs"]),
+            Duration::from_secs(3),
+        )
+        && out.status.success()
+        && let Ok(Value::Object(map)) = serde_json::from_slice(&out.stdout)
+    {
+        for m in map.values() {
+            if let Some(lg) = m.get("logical").and_then(Value::as_object) {
+                let x = lg.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let y = lg.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let w = lg.get("width").and_then(Value::as_i64).unwrap_or(1920) as i32;
+                let h = lg.get("height").and_then(Value::as_i64).unwrap_or(1080) as i32;
+                mons.push((x, y, w, h));
+            }
+        }
+    }
+    if mons.is_empty() {
+        return parse_kscreen_monitors();
+    }
+    mons.sort_by_key(|g| (g.0, g.1));
+    mons
+}
+
+fn tile_hyprland(geo: &[GeoRect], pids: &[i32], matches: &[String]) {
+    if which("hyprctl").is_none() {
+        return;
+    }
+    let Some(out) = run_with_timeout(
+        Command::new("hyprctl").args(["-j", "clients"]),
+        Duration::from_secs(3),
+    ) else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let Ok(Value::Array(clients)) = serde_json::from_slice(&out.stdout) else {
+        return;
+    };
+    let mut wins: Vec<(i32, String, bool)> = Vec::new();
+    for w in clients {
+        let Some(obj) = w.as_object() else { continue };
+        let Some(addr) = obj
+            .get("address")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let pid = obj.get("pid").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let cls = obj
+            .get("class")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let ttl = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let combined = format!("{cls} {ttl}");
+        let hit = if !pids.is_empty() {
+            pids.contains(&pid)
+        } else {
+            matches!(cls.as_str(), "gamescope" | "gamescope-kbm")
+                || matches.iter().any(|m| combined.contains(m.as_str()))
+        };
+        if hit {
+            let floating = obj.get("floating").and_then(Value::as_bool).unwrap_or(false);
+            wins.push((pid, addr.to_string(), floating));
+        }
+    }
+    wins.sort_by_key(|(pid, _, _)| {
+        pids.iter()
+            .position(|p| p == pid)
+            .map(|i| (0usize, i))
+            .unwrap_or((1usize, (*pid).max(0) as usize))
+    });
+    let mut cmds = Vec::new();
+    for ((_, addr, floating), g) in wins.iter().zip(geo.iter()) {
+        if !floating {
+            cmds.push(format!("dispatch setfloating address:{addr}"));
+        }
+        cmds.push(format!(
+            "dispatch resizewindowpixel exact {} {},address:{addr}",
+            g.w, g.h
+        ));
+        cmds.push(format!(
+            "dispatch movewindowpixel exact {} {},address:{addr}",
+            g.x, g.y
+        ));
+    }
+    if !cmds.is_empty() {
+        let _ = Command::new("hyprctl")
+            .args(["--batch", &cmds.join(" ; ")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn tile_niri(geo: &[GeoRect], pids: &[i32], matches: &[String]) {
+    if which("niri").is_none() {
+        return;
+    }
+    let Some(out) = run_with_timeout(
+        Command::new("niri").args(["msg", "-j", "windows"]),
+        Duration::from_secs(3),
+    ) else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let Ok(Value::Array(windows)) = serde_json::from_slice(&out.stdout) else {
+        return;
+    };
+    let mut wins: Vec<(i32, String, bool)> = Vec::new();
+    for w in windows {
+        let Some(obj) = w.as_object() else { continue };
+        let Some(id_val) = obj.get("id") else { continue };
+        let wid = match id_val {
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => s.clone(),
+            _ => continue,
+        };
+        let pid = obj.get("pid").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let app = obj
+            .get("app_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let ttl = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let combined = format!("{app} {ttl}");
+        let hit = if !pids.is_empty() {
+            pids.contains(&pid)
+        } else {
+            matches!(app.as_str(), "gamescope" | "gamescope-kbm")
+                || matches.iter().any(|m| combined.contains(m.as_str()))
+        };
+        if hit {
+            let floating = obj
+                .get("is_floating")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            wins.push((pid, wid, floating));
+        }
+    }
+    wins.sort_by_key(|(pid, _, _)| {
+        pids.iter()
+            .position(|p| p == pid)
+            .map(|i| (0usize, i))
+            .unwrap_or((1usize, (*pid).max(0) as usize))
+    });
+    for ((_, wid, floating), g) in wins.iter().zip(geo.iter()) {
+        if !floating {
+            let _ = Command::new("niri")
+                .args(["msg", "action", "move-window-to-floating", "--id", wid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = Command::new("niri")
+            .args([
+                "msg",
+                "action",
+                "set-window-width",
+                "--id",
+                wid,
+                &g.w.to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("niri")
+            .args([
+                "msg",
+                "action",
+                "set-window-height",
+                "--id",
+                wid,
+                &g.h.to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("niri")
+            .args([
+                "msg",
+                "action",
+                "move-floating-window",
+                "--id",
+                wid,
+                "-x",
+                &g.x.to_string(),
+                "-y",
+                &g.y.to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn compute_tile_geo(
+    mons: &[(i32, i32, i32, i32)],
+    players: usize,
+    vertical: bool,
+    force_split: bool,
+    layout_mode: &str,
+    divider_px: i32,
+    player_monitors: &[usize],
+) -> Vec<GeoRect> {
+    let mut geo = if !player_monitors.is_empty()
+        && player_monitors.len() >= players
+        && player_monitors[..players].iter().all(|&m| m < mons.len())
+    {
+        player_monitors[..players]
+            .iter()
+            .map(|&m| GeoRect {
+                x: mons[m].0,
+                y: mons[m].1,
+                w: mons[m].2,
+                h: mons[m].3,
+            })
+            .collect()
+    } else if players == 2 && mons.len() >= 2 && !force_split {
+        vec![
+            GeoRect {
+                x: mons[0].0,
+                y: mons[0].1,
+                w: mons[0].2,
+                h: mons[0].3,
+            },
+            GeoRect {
+                x: mons[1].0,
+                y: mons[1].1,
+                w: mons[1].2,
+                h: mons[1].3,
+            },
+        ]
+    } else {
+        let (mx, my, mw, mh) = mons[0];
+        let (hw, hh) = (mw / 2, mh / 2);
+        if players == 1 {
+            vec![GeoRect {
+                x: mx,
+                y: my,
+                w: mw,
+                h: mh,
+            }]
+        } else if players == 2 && vertical {
+            vec![
+                GeoRect {
+                    x: mx,
+                    y: my,
+                    w: hw,
+                    h: mh,
+                },
+                GeoRect {
+                    x: mx + hw,
+                    y: my,
+                    w: mw - hw,
+                    h: mh,
+                },
+            ]
+        } else if players == 2 {
+            vec![
+                GeoRect {
+                    x: mx,
+                    y: my,
+                    w: mw,
+                    h: hh,
+                },
+                GeoRect {
+                    x: mx,
+                    y: my + hh,
+                    w: mw,
+                    h: mh - hh,
+                },
+            ]
+        } else if players == 3 && layout_mode == "3x1" {
+            let tw = mw / 3;
+            vec![
+                GeoRect {
+                    x: mx,
+                    y: my,
+                    w: tw,
+                    h: mh,
+                },
+                GeoRect {
+                    x: mx + tw,
+                    y: my,
+                    w: tw,
+                    h: mh,
+                },
+                GeoRect {
+                    x: mx + tw * 2,
+                    y: my,
+                    w: mw - tw * 2,
+                    h: mh,
+                },
+            ]
+        } else if players == 3 && layout_mode == "1x3" {
+            let th = mh / 3;
+            vec![
+                GeoRect {
+                    x: mx,
+                    y: my,
+                    w: mw,
+                    h: th,
+                },
+                GeoRect {
+                    x: mx,
+                    y: my + th,
+                    w: mw,
+                    h: th,
+                },
+                GeoRect {
+                    x: mx,
+                    y: my + th * 2,
+                    w: mw,
+                    h: mh - th * 2,
+                },
+            ]
+        } else if players == 3 {
+            vec![
+                GeoRect {
+                    x: mx,
+                    y: my + hh,
+                    w: hw,
+                    h: mh - hh,
+                },
+                GeoRect {
+                    x: mx + hw,
+                    y: my + hh,
+                    w: mw - hw,
+                    h: mh - hh,
+                },
+                GeoRect {
+                    x: mx,
+                    y: my,
+                    w: mw,
+                    h: hh,
+                },
+            ]
+        } else {
+            vec![
+                GeoRect {
+                    x: mx,
+                    y: my,
+                    w: hw,
+                    h: hh,
+                },
+                GeoRect {
+                    x: mx + hw,
+                    y: my,
+                    w: mw - hw,
+                    h: hh,
+                },
+                GeoRect {
+                    x: mx,
+                    y: my + hh,
+                    w: hw,
+                    h: mh - hh,
+                },
+                GeoRect {
+                    x: mx + hw,
+                    y: my + hh,
+                    w: mw - hw,
+                    h: mh - hh,
+                },
+            ]
+        }
+    };
+
+    if divider_px > 0
+        && geo.len() > 1
+        && !(players == 2 && mons.len() >= 2 && !force_split)
+        && player_monitors.is_empty()
+    {
+        for g in &mut geo {
+            g.w = (g.w - divider_px).max(1);
+            g.h = (g.h - divider_px).max(1);
+        }
+    }
+    geo
+}
+
+fn build_kwin_js(geo: &[GeoRect], extra_matches: &[String], target_pids: &[i32]) -> String {
+    let geo_j = serde_json::to_string(geo).unwrap_or_else(|_| "[]".into());
+    let extra_j = serde_json::to_string(extra_matches).unwrap_or_else(|_| "[]".into());
+    let pids_j = serde_json::to_string(target_pids).unwrap_or_else(|_| "[]".into());
+    let lines = [
+        "(function() {".to_string(),
+        format!("  var geo = {geo_j}; var extra = {extra_j}; var targetPids = {pids_j};"),
+        "  function isTarget(w) {".into(),
+        "    if (!w || w.deleted || w.desktopWindow || w.popupWindow) return false;".into(),
+        "    var rc = (w.resourceClass || '').toLowerCase(), rn = (w.resourceName || '').toLowerCase();".into(),
+        "    var s = (rc + ' ' + rn + ' ' + (w.caption || '')).toLowerCase();".into(),
+        "    if (s.indexOf('crashreport') >= 0 || s.indexOf('crashhandler') >= 0) return false;".into(),
+        "    if (targetPids.length > 0) return targetPids.indexOf(w.pid) >= 0 && (rc === 'gamescope' || rc === 'gamescope-kbm' || rn === 'gamescope' || w.normalWindow !== false);".into(),
+        "    if (extra.length === 0 && (rc === 'gamescope' || rc === 'gamescope-kbm' || rn === 'gamescope')) return true;".into(),
+        "    if (w.normalWindow === false) return false;".into(),
+        "    if (rc === 'lutris' || rc === 'konsole' || rc === 'dolphin' || rc === 'firefox' || rc === 'plasmashell' || rc === 'steam') return false;".into(),
+        "    for (var k = 0; k < extra.length; k++) { if (s.indexOf(extra[k]) >= 0) return true; }".into(),
+        "    return false; }".into(),
+        "  var initDone = false, tiling = false, watched = {}, retries = {};".into(),
+        "  function tileAll() { if (tiling) return; tiling = true; try {".into(),
+        "    var wins = (workspace.windowList ? workspace.windowList() : workspace.clientList()).filter(isTarget);".into(),
+        "    wins.sort(function(a, b) { var ia = targetPids.indexOf(a.pid), ib = targetPids.indexOf(b.pid); if (ia >= 0 && ib >= 0 && ia !== ib) return ia - ib; return ((a.pid || 0) - (b.pid || 0)); });".into(),
+        "    if (!initDone && wins.length > 0) { initDone = true; if (!isTarget(workspace.activeWindow)) { try { workspace.activeWindow = wins[0]; } catch (e) {} } }".into(),
+        "    var keepTop = isTarget(workspace.activeWindow);".into(),
+        "    for (var i = 0; i < wins.length && i < geo.length; i++) {".into(),
+        "      var w = wins[i], g = geo[i], wid = '' + (w.internalId || i);".into(),
+        "      try { w.fullScreen = false; w.setMaximize(false, false); w.noBorder = true; w.keepAbove = keepTop; } catch (e) {}".into(),
+        "      if (!watched[wid] && w.frameGeometryChanged) { watched[wid] = true; try { w.frameGeometryChanged.connect(function() { if (!tiling) sched(); }); } catch (e) {} }".into(),
+        "      try { var fg = w.frameGeometry; if (!fg || Math.abs(fg.x - g.x) > 1 || Math.abs(fg.y - g.y) > 1 || Math.abs(fg.width - g.w) > 1 || Math.abs(fg.height - g.h) > 1) { if ((retries[wid] || 0) < 5) { retries[wid] = (retries[wid] || 0) + 1; w.frameGeometry = {x: g.x, y: g.y, width: g.w, height: g.h}; } } else { retries[wid] = 0; } } catch (e) {}".into(),
+        "    } } finally { tiling = false; } }".into(),
+        "  var t1 = new QTimer(); t1.interval = 100; t1.singleShot = true; t1.timeout.connect(tileAll);".into(),
+        "  var t2 = new QTimer(); t2.interval = 600; t2.singleShot = true; t2.timeout.connect(tileAll);".into(),
+        "  function sched() { t1.start(); t2.start(); } function rst() { retries = {}; sched(); }".into(),
+        "  if (workspace.windowAdded) workspace.windowAdded.connect(rst);".into(),
+        "  if (workspace.windowRemoved) workspace.windowRemoved.connect(sched);".into(),
+        "  if (workspace.windowActivated) workspace.windowActivated.connect(rst);".into(),
+        "  tileAll(); })();".into(),
+    ];
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+pub fn cli_main(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage: split-tile [--players N] [--vertical|--horizontal] [--split] [--layout-mode auto|3x1|1x3] [--divider PX] [--player-monitors 0,1] [--monitor IDX] [--wm auto|kwin|hyprland|niri] [--hide-panels] [--pids P1,P2] [--match NAME] | swap | --unload | --restore-panels"
+        );
+        return 0;
+    }
+    if args.iter().any(|a| a == "--restore-panels") {
+        restore_panels();
+        return 0;
+    }
+    if args.iter().any(|a| a == "--unload") {
+        unload_kwin_and_cleanup();
+        return 0;
+    }
+
+    let (js_path, state_path, panel_state_path) = tile_paths();
+    let mut players = 2usize;
+    let mut vertical = false;
+    let mut force_split = false;
+    let mut do_swap = false;
+    let mut saw_flags = false;
+    let mut extra_matches: Vec<String> = Vec::new();
+    let mut target_pids: Vec<i32> = Vec::new();
+    let mut player_monitors: Vec<usize> = Vec::new();
+    let mut layout_mode = "auto".to_string();
+    let mut divider_px = 0i32;
+    let mut wm_req = "auto".to_string();
+    let mut mon_ovr: Option<usize> = None;
+    let mut do_hide = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--players" && i + 1 < args.len() {
+            let pv = args[i + 1].trim();
+            match pv.parse::<usize>() {
+                Ok(n) if pv.bytes().all(|b| b.is_ascii_digit()) => {
+                    players = n.clamp(1, 4);
+                    saw_flags = true;
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("[split-tile] ERROR: Invalid --players value: {pv}");
+                    return 1;
+                }
+            }
+        } else if let Some(pv) = a.strip_prefix("--players=") {
+            let pv = pv.trim();
+            match pv.parse::<usize>() {
+                Ok(n) if pv.bytes().all(|b| b.is_ascii_digit()) => {
+                    players = n.clamp(1, 4);
+                    saw_flags = true;
+                    i += 1;
+                }
+                _ => {
+                    eprintln!("[split-tile] ERROR: Invalid --players value: {pv}");
+                    return 1;
+                }
+            }
+        } else if a == "--vertical" {
+            vertical = true;
+            saw_flags = true;
+            i += 1;
+        } else if a == "--horizontal" {
+            vertical = false;
+            saw_flags = true;
+            i += 1;
+        } else if a == "--split" {
+            force_split = true;
+            saw_flags = true;
+            i += 1;
+        } else if matches!(a, "swap" | "--swap") {
+            do_swap = true;
+            i += 1;
+        } else if a == "--match" && i + 1 < args.len() {
+            extra_matches.push(args[i + 1].to_lowercase());
+            saw_flags = true;
+            i += 2;
+        } else if a == "--pids" && i + 1 < args.len() {
+            target_pids = args[i + 1]
+                .split(',')
+                .filter_map(|x| x.trim().parse::<i32>().ok())
+                .collect();
+            saw_flags = true;
+            i += 2;
+        } else if let Some(raw) = a.strip_prefix("--pids=") {
+            target_pids = raw
+                .split(',')
+                .filter_map(|x| x.trim().parse::<i32>().ok())
+                .collect();
+            saw_flags = true;
+            i += 1;
+        } else if a == "--layout-mode" && i + 1 < args.len() {
+            layout_mode = args[i + 1].trim().to_ascii_lowercase();
+            i += 2;
+        } else if a == "--divider" && i + 1 < args.len() {
+            divider_px = args[i + 1]
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(0)
+                .clamp(0, 16);
+            i += 2;
+        } else if a == "--player-monitors" && i + 1 < args.len() {
+            player_monitors = args[i + 1]
+                .split(',')
+                .filter_map(|x| x.trim().parse::<usize>().ok())
+                .collect();
+            i += 2;
+        } else if a == "--monitor"
+            && i + 1 < args.len()
+            && let Ok(m) = args[i + 1].trim().parse::<usize>()
+        {
+            mon_ovr = Some(m);
+            i += 2;
+        } else if a == "--wm" && i + 1 < args.len() {
+            wm_req = args[i + 1].trim().to_ascii_lowercase();
+            i += 2;
+        } else if a == "--hide-panels" {
+            do_hide = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut swap_offset = 0usize;
+    if do_swap && !saw_flags {
+        if !state_path.is_file() {
+            eprintln!("[split-tile] ERROR: tile_state.json missing.");
+            return 1;
+        }
+        if let Ok(raw) = fs::read_to_string(&state_path)
+            && let Ok(st) = serde_json::from_str::<TileState>(&raw)
+        {
+            players = st.players.clamp(1, 4);
+            vertical = st.vertical;
+            force_split = st.force_split;
+            extra_matches = st
+                .extra_matches
+                .into_iter()
+                .map(|s| s.to_lowercase())
+                .collect();
+            target_pids = st.target_pids;
+            layout_mode = st.layout_mode.to_ascii_lowercase();
+            divider_px = st.divider_px.clamp(0, 16);
+            player_monitors = st.player_monitors;
+            do_hide = st.hide_panels;
+            wm_req = st.wm_backend.to_ascii_lowercase();
+            mon_ovr = st.monitor;
+            swap_offset = st.swap_offset.saturating_add(1);
+        } else {
+            swap_offset = 1;
+        }
+    } else if do_swap {
+        swap_offset = 1;
+    }
+
+    let wm = detect_wm(&wm_req);
+    let mut mons = get_monitors(&wm);
+    if let Some(idx) = mon_ovr
+        && idx < mons.len()
+    {
+        mons = vec![mons[idx]];
+    }
+
+    let mut geo = compute_tile_geo(
+        &mons,
+        players,
+        vertical,
+        force_split,
+        &layout_mode,
+        divider_px,
+        &player_monitors,
+    );
+    let off = if geo.len() >= 2 {
+        swap_offset % geo.len()
+    } else {
+        0
+    };
+    if off > 0 {
+        geo.rotate_left(off);
+    }
+
+    let state = TileState {
+        players,
+        vertical,
+        force_split,
+        extra_matches: extra_matches.clone(),
+        target_pids: target_pids.clone(),
+        swap_offset: off,
+        layout_mode,
+        divider_px,
+        player_monitors,
+        hide_panels: do_hide,
+        wm_backend: wm.clone(),
+        monitor: mon_ovr,
+    };
+    if let Ok(mut buf) = serde_json::to_vec(&state) {
+        buf.push(b'\n');
+        let _ = write_atomic(&state_path, &buf, 0o600);
+    }
+
+    if wm == "hyprland" {
+        tile_hyprland(&geo, &target_pids, &extra_matches);
+        return 0;
+    }
+    if wm == "niri" {
+        tile_niri(&geo, &target_pids, &extra_matches);
+        return 0;
+    }
+
+    let js = build_kwin_js(&geo, &extra_matches, &target_pids);
+    if let Err(e) = write_atomic(&js_path, js.as_bytes(), 0o600) {
+        eprintln!("[split-tile] ERROR: Cannot write tile.js: {e}");
+        return 1;
+    }
+    let js_path_str = js_path.to_string_lossy().into_owned();
+    // Single persistent D-Bus session connection via zbus 6.6.0 `block_on`
+    let res = zbus::block_on(async {
+        let conn = Connection::session().await.map_err(|e| e.to_string())?;
+        if do_hide {
+            hide_panels_conn(&conn, &panel_state_path).await;
+        }
+        kwin_load_and_run_conn(&conn, &js_path_str).await
+    });
+    if let Err(e) = res {
+        eprintln!("[split-tile] KWin error: {e}");
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geo_layouts_match_python() {
+        let m1 = vec![(0, 0, 1920, 1080)];
+        let v = compute_tile_geo(&m1, 2, true, false, "auto", 0, &[]);
+        assert_eq!((v[0].w, v[0].h, v[1].x, v[1].w), (960, 1080, 960, 960));
+
+        let g3 = compute_tile_geo(&m1, 3, false, false, "3x1", 4, &[]);
+        assert_eq!(g3.len(), 3);
+        assert_eq!((g3[0].w, g3[0].h), (636, 1076));
+
+        let m2 = vec![(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+        let dual = compute_tile_geo(&m2, 2, true, false, "auto", 4, &[]);
+        assert_eq!((dual[0].w, dual[1].x, dual[1].w), (1920, 1920, 2560));
+    }
+
+    #[test]
+    fn kwin_js_contains_expected_payload() {
+        let js = build_kwin_js(
+            &[GeoRect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1080,
+            }],
+            &["game".into()],
+            &[1234],
+        );
+        assert!(js.contains("\"targetPids\"") || js.contains("targetPids = [1234]"));
+        assert!(js.contains("extra = [\"game\"]"));
+        assert!(js.contains("new QTimer()"));
+    }
+}

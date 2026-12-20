@@ -1,0 +1,688 @@
+//! Two-phase session teardown and safe fuse-overlayfs cleanup (`split-stop`).
+
+use crate::audio;
+use crate::sysutil::{
+    base_dir, is_mount, is_reaper_cmdline, list_proc_pids, path_basename, read_mounts,
+    read_proc_cmdline, read_proc_comm, read_proc_environ, realpath_lenient, remove_dir_force,
+    split_run_dir, valid_slug,
+};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::{Pid, getpid, getppid, getuid};
+use regex::Regex;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+const SKIP_COMM: &[&str] = &[
+    "lutris",
+    "fish",
+    "zsh",
+    "konsole",
+    "kwin_wayland",
+    "systemd",
+    "fuse-overlayfs",
+    "fusermount3",
+];
+
+const SKIP_SCRIPTS: &[&str] = &[
+    "lutris",
+    "split-run",
+    "split-stop",
+    "split-tile",
+    "split-add",
+    "split-register",
+    "split-remove",
+    "split-update",
+    "split-upgrade",
+    "split-gui",
+    "split-gui-rs",
+    "splitgames",
+    "split-cli",
+    "split-audio",
+    "split-chord",
+    "split-handler.py",
+    "split-steam-shortcut",
+    "split-stream",
+    "split-backdrop",
+    "split-tui",
+    "split-deps",
+    "split-modpack",
+    "split-recipe",
+    "split-emu-cfg",
+    "split-remote",
+];
+
+const PHASE1_SKIP: &[&str] = &[
+    "wineserver",
+    "split-netexec",
+    "bwrap",
+    "srt-bwrap",
+    "pv-adverb",
+    "gamescope",
+    "gamescopereaper",
+    "sudo",
+    "game-performance",
+    "systemd-inhibit",
+    "powerprofilesctl",
+    "tlpctl",
+    "game-performanc",
+    "powerprofilesct",
+];
+
+fn kill_sig(pid: i32, sig: Signal) {
+    let _ = kill(Pid::from_raw(pid), sig);
+}
+
+fn find_pids(slug: Option<&str>, mnt_prefixes: &[String], include_wineserver: bool) -> Vec<i32> {
+    let mypid = getpid().as_raw();
+    let ppid = getppid().as_raw();
+    let ev_pat = match slug {
+        Some(s) => Regex::new(&format!(r"^env-{}-[0-9]+\.json$", regex::escape(s))).ok(),
+        None => Regex::new(r"^env-.+-[0-9]+\.json$").ok(),
+    };
+
+    let mut targets = Vec::new();
+    for pid in list_proc_pids() {
+        if pid == mypid || pid == ppid {
+            continue;
+        }
+        let comm = read_proc_comm(pid);
+        if SKIP_COMM.contains(&comm.as_str()) {
+            continue;
+        }
+        let Some(parts) = read_proc_cmdline(pid) else {
+            continue;
+        };
+        if let Some(p0) = parts.first() {
+            let b0 = path_basename(p0).to_ascii_lowercase();
+            if b0 == "fuse-overlayfs" || b0 == "fusermount3" {
+                continue;
+            }
+        }
+        if parts
+            .iter()
+            .take(4)
+            .any(|a| SKIP_SCRIPTS.contains(&path_basename(a).to_ascii_lowercase().as_str()))
+        {
+            continue;
+        }
+        if !include_wineserver
+            && (PHASE1_SKIP.contains(&comm.as_str())
+                || parts.iter().take(3).any(|a| {
+                    PHASE1_SKIP.contains(&path_basename(a).to_ascii_lowercase().as_str())
+                }))
+        {
+            continue;
+        }
+        let env_map = read_proc_environ(pid).unwrap_or_default();
+        let split_sess = env_map.get("SPLIT_SESSION").map(String::as_str);
+        if matches!(comm.as_str(), "bash" | "sh") && split_sess != Some("1") {
+            continue;
+        }
+        if split_sess == Some("1") {
+            let g = env_map.get("SPLIT_GAME").map(String::as_str);
+            if slug.is_none() || g == slug {
+                targets.push(pid);
+                continue;
+            }
+        }
+        let joined = parts.join(" ");
+        if mnt_prefixes.iter().any(|pref| joined.contains(pref.as_str())) {
+            targets.push(pid);
+            continue;
+        }
+        let is_netexec = parts
+            .iter()
+            .take(3)
+            .any(|a| path_basename(a).eq_ignore_ascii_case("split-netexec"));
+        if is_netexec
+            && let Some(ref re) = ev_pat
+            && parts
+                .iter()
+                .skip(1)
+                .take(5)
+                .any(|a| re.is_match(path_basename(a)))
+        {
+            targets.push(pid);
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+fn find_fuse_pids(mnt_prefixes: &[String]) -> Vec<i32> {
+    let mut out = Vec::new();
+    for pid in list_proc_pids() {
+        let Some(parts) = read_proc_cmdline(pid) else {
+            continue;
+        };
+        let Some(p0) = parts.first() else { continue };
+        if !path_basename(p0).eq_ignore_ascii_case("fuse-overlayfs") {
+            continue;
+        }
+        let joined = parts.join(" ");
+        if mnt_prefixes.iter().any(|pref| joined.contains(pref.as_str())) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+fn has_other_live_split(slug: &str) -> bool {
+    for pid in list_proc_pids() {
+        let comm = read_proc_comm(pid);
+        if SKIP_COMM.contains(&comm.as_str()) {
+            continue;
+        }
+        let Some(parts) = read_proc_cmdline(pid) else {
+            continue;
+        };
+        if parts
+            .iter()
+            .take(4)
+            .any(|a| SKIP_SCRIPTS.contains(&path_basename(a).to_ascii_lowercase().as_str()))
+        {
+            continue;
+        }
+        let Some(env_map) = read_proc_environ(pid) else {
+            continue;
+        };
+        if env_map.get("SPLIT_SESSION").map(String::as_str) == Some("1")
+            && env_map
+                .get("SPLIT_GAME")
+                .is_some_and(|g| g.as_str() != slug)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn get_target_mounts(mnt_prefixes: &[String], only_fuse: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for (mp, fstype) in read_mounts() {
+        if only_fuse && fstype != "fuse.fuse-overlayfs" {
+            continue;
+        }
+        if mnt_prefixes.iter().any(|pref| {
+            let trimmed = pref.trim_end_matches('/');
+            mp.starts_with(pref.as_str()) || mp == trimmed
+        }) {
+            out.push(mp);
+        }
+    }
+    out
+}
+
+fn has_mount_at_or_under(dp: &Path, active_mounts: &HashSet<String>) -> bool {
+    let s = dp.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if is_mount(dp) || active_mounts.contains(trimmed) || active_mounts.contains(s.as_ref()) {
+        return true;
+    }
+    let pref = format!("{trimmed}/");
+    active_mounts.iter().any(|m| m.starts_with(&pref))
+}
+
+fn safe_prune_tmp_dir(dir: &Path, active_mounts: &HashSet<String>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut subdirs = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() && !ft.is_symlink() {
+            subdirs.push(p);
+        }
+    }
+    // If a game-N mount directly underneath is still active, leave the whole level intact.
+    if has_mount_at_or_under(dir, active_mounts)
+        && subdirs.iter().any(|p| {
+            let name = p
+                .file_name()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            name.starts_with("game-")
+                && (is_mount(p) || active_mounts.contains(p.to_string_lossy().as_ref()))
+        })
+    {
+        return;
+    }
+    for dp in subdirs {
+        if is_mount(&dp) || active_mounts.contains(dp.to_string_lossy().as_ref()) {
+            continue;
+        }
+        if has_mount_at_or_under(&dp, active_mounts) {
+            safe_prune_tmp_dir(&dp, active_mounts);
+        } else {
+            let _ = fs::remove_dir_all(&dp);
+        }
+    }
+}
+
+fn belongs_to_slug(fp: &Path, target_slug: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(fp) else {
+        return false;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    if map.get("SPLIT_GAME").and_then(Value::as_str) == Some(target_slug) {
+        return true;
+    }
+    map.get("env")
+        .and_then(Value::as_object)
+        .and_then(|e| e.get("SPLIT_GAME"))
+        .and_then(Value::as_str)
+        == Some(target_slug)
+}
+
+pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
+    if let Some(s) = slug
+        && !valid_slug(s)
+    {
+        if !quiet {
+            println!("ERROR: Invalid game slug: {s}");
+        }
+        return 1;
+    }
+
+    let sdir = split_run_dir();
+    let base = base_dir();
+    let tmp_base = base.join("tmp");
+    let _ = fs::create_dir_all(&tmp_base);
+    let tmp_real = realpath_lenient(&tmp_base);
+
+    let (target_tmp, target_real): (PathBuf, PathBuf) = match slug {
+        Some(s) => {
+            let tt = tmp_base.join(s);
+            let tr = realpath_lenient(&tt);
+            if !tr.starts_with(&tmp_real) || tr == tmp_real {
+                if !quiet {
+                    println!(
+                        "ERROR: Cleanup path outside allowed directory: {}",
+                        tr.display()
+                    );
+                }
+                return 1;
+            }
+            (tt, tr)
+        }
+        None => (tmp_base.clone(), tmp_real.clone()),
+    };
+
+    let mut mnt_prefixes = vec![format!("{}/", target_tmp.to_string_lossy().trim_end_matches('/'))];
+    let real_pref = format!("{}/", target_real.to_string_lossy().trim_end_matches('/'));
+    if !mnt_prefixes.contains(&real_pref) {
+        mnt_prefixes.push(real_pref);
+    }
+
+    let debug = std::env::var("SPLIT_DEBUG").as_deref() == Ok("1");
+
+    // 1. Stop reapers and remove .session markers
+    if sdir.is_dir() {
+        let mypid = getpid().as_raw();
+        let ppid = getppid().as_raw();
+        if let Ok(rd) = fs::read_dir(&sdir) {
+            for entry in rd.flatten() {
+                let fnm = entry.file_name().to_string_lossy().into_owned();
+                let is_rpid = match slug {
+                    Some(s) => fnm == format!("{s}.reaper.pid"),
+                    None => fnm.ends_with(".reaper.pid"),
+                };
+                if is_rpid {
+                    let rpf = entry.path();
+                    let r_slug = fnm.strip_suffix(".reaper.pid").or(slug);
+                    if let Ok(txt) = fs::read_to_string(&rpf)
+                        && let Ok(rp) = txt.trim().parse::<i32>()
+                        && rp != mypid
+                        && rp != ppid
+                        && let Some(parts) = read_proc_cmdline(rp)
+                        && is_reaper_cmdline(&parts, r_slug)
+                    {
+                        kill_sig(rp, Signal::SIGTERM);
+                    } else if debug {
+                        eprintln!("[split-stop debug] skipped reaper {fnm}");
+                    }
+                    let _ = fs::remove_file(&rpf);
+                }
+                let is_sess = match slug {
+                    Some(s) => fnm == format!("{s}.session"),
+                    None => fnm.ends_with(".session"),
+                };
+                if is_sess {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    // 2. Phase 1: game apps first (excluding wineserver/bwrap/gamescope/netexec/sudo)
+    let p1 = find_pids(slug, &mnt_prefixes, false);
+    if !p1.is_empty() {
+        if !quiet {
+            println!("[split-stop] Stopping processes: {p1:?}");
+        }
+        for &pid in &p1 {
+            kill_sig(pid, Signal::SIGTERM);
+        }
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(200));
+            if find_pids(slug, &mnt_prefixes, false).is_empty() {
+                break;
+            }
+        }
+        for pid in find_pids(slug, &mnt_prefixes, false) {
+            kill_sig(pid, Signal::SIGKILL);
+        }
+    }
+
+    // 3. Phase 2: remaining wrappers and wineserver
+    let mut ws_pids = find_pids(slug, &mnt_prefixes, true);
+    if !ws_pids.is_empty() {
+        for _ in 0..15 {
+            thread::sleep(Duration::from_millis(200));
+            ws_pids = find_pids(slug, &mnt_prefixes, true);
+            if ws_pids.is_empty() {
+                break;
+            }
+        }
+    }
+    if !ws_pids.is_empty() {
+        for &pid in &ws_pids {
+            kill_sig(pid, Signal::SIGTERM);
+        }
+        for _ in 0..15 {
+            thread::sleep(Duration::from_millis(200));
+            if find_pids(slug, &mnt_prefixes, true).is_empty() {
+                break;
+            }
+        }
+        for pid in find_pids(slug, &mnt_prefixes, true) {
+            kill_sig(pid, Signal::SIGKILL);
+        }
+    }
+
+    // 4. Restore panels and unload KWin script if no other split session is live
+    let other_live = slug.map(has_other_live_split).unwrap_or(false);
+    if slug.is_none() || !other_live {
+        crate::tile::restore_panels();
+        crate::tile::unload_kwin_and_cleanup();
+    }
+
+    // 5. Unmount fuse-overlayfs cleanly (lazy unmount sets safety guard)
+    let mut fuse_mps = get_target_mounts(&mnt_prefixes, true);
+    fuse_mps.sort();
+    fuse_mps.reverse();
+    let mut used_lazy = false;
+    for mp in fuse_mps {
+        let mut unmounted = false;
+        for _ in 0..5 {
+            let ok = Command::new("fusermount3")
+                .args(["-u", &mp])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                unmounted = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        if !unmounted {
+            let ok_uz = Command::new("fusermount3")
+                .args(["-uz", &mp])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok_uz {
+                used_lazy = true;
+            } else {
+                let ok_um = Command::new("umount")
+                    .args(["-l", &mp])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok_um {
+                    used_lazy = true;
+                }
+            }
+        }
+    }
+    for _ in 0..20 {
+        if find_fuse_pids(&mnt_prefixes).is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let rem_mounts = get_target_mounts(&mnt_prefixes, false);
+    let rem_fuse = find_fuse_pids(&mnt_prefixes);
+    let active_mounts: HashSet<String> = rem_mounts.iter().cloned().collect();
+
+    if used_lazy || !rem_fuse.is_empty() {
+        if !quiet {
+            println!(
+                "[split-stop] WARN: Skipping tmp/ removal while lazy unmount or fuse-overlayfs is still active."
+            );
+        }
+    } else if target_tmp.is_dir() && realpath_lenient(&target_tmp).starts_with(&tmp_real) {
+        safe_prune_tmp_dir(&target_tmp, &active_mounts);
+        if slug.is_some()
+            && !has_mount_at_or_under(&target_tmp, &active_mounts)
+            && fs::read_dir(&target_tmp)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false)
+        {
+            let _ = fs::remove_dir(&target_tmp);
+        }
+    }
+
+    // 6. Handler post hook (in-process via split-core::handler)
+    if sdir.is_dir()
+        && let Ok(hre) = Regex::new(r"^handler-ctx-(.+)-([1-4])\.json$")
+    {
+        let mut hfnames: Vec<String> = fs::read_dir(&sdir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("handler-ctx-") && n.ends_with(".json"))
+            .collect();
+        hfnames.sort();
+        for hfn in hfnames {
+            let Some(caps) = hre.captures(&hfn) else {
+                continue;
+            };
+            let hslug = &caps[1];
+            if slug.is_some_and(|s| s != hslug) {
+                continue;
+            }
+            let hp = base.join("handlers").join(format!("{hslug}.json"));
+            let gjp = base.join("games").join(format!("{hslug}.json"));
+            let hctx_p = sdir.join(&hfn);
+            if hp.is_file()
+                && gjp.is_file()
+                && let Ok(raw) = fs::read_to_string(&gjp)
+                && let Ok(gd) = serde_json::from_str::<Value>(&raw)
+            {
+                let gameroot = gd.get("gameroot").and_then(Value::as_str).unwrap_or("");
+                let allow_h = gd
+                    .get("allow_handler_hooks")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Ok(ctx_raw) = fs::read(&hctx_p)
+                    && let Ok(Value::Object(ctx_map)) = serde_json::from_slice::<Value>(&ctx_raw)
+                {
+                    let _ = crate::handler::apply_handler(
+                        &hp,
+                        Path::new(gameroot),
+                        &ctx_map,
+                        "post",
+                        allow_h,
+                    );
+                }
+            }
+        }
+    }
+
+    // 7. ovl-links cleanup (only when no lazy unmount / live fuse)
+    let ovl_lroot = sdir.join("ovl-links");
+    if !used_lazy && rem_fuse.is_empty() && ovl_lroot.is_dir() {
+        let ol_re = slug.and_then(|s| Regex::new(&format!(r"^{}-[0-9]+$", regex::escape(s))).ok());
+        if let Ok(rd) = fs::read_dir(&ovl_lroot) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let matches = ol_re.as_ref().is_none_or(|re| re.is_match(&name));
+                if matches {
+                    let p = e.path();
+                    if let Ok(m) = fs::symlink_metadata(&p)
+                        && m.is_dir()
+                        && !m.file_type().is_symlink()
+                    {
+                        remove_dir_force(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. Audio sink cleanup directly in-process
+    audio::cleanup_sinks(slug);
+
+    // 9. Runtime dir cleanup (preserving *.log)
+    if sdir.is_dir() {
+        let inst_re = slug.and_then(|s| Regex::new(&format!(r"^(inst|env)-{}-[0-9]+\.json$", regex::escape(s))).ok());
+        let sess_re = slug.and_then(|s| Regex::new(&format!(r"^{}\.(session|reaper\.pid)$", regex::escape(s))).ok());
+        let cold_re = slug.and_then(|s| Regex::new(&format!(r"^coldclient-{}-[0-9]+\.ini$", regex::escape(s))).ok());
+        let gspid_re = slug.and_then(|s| Regex::new(&format!(r"^gspid-{}-[0-9]+$", regex::escape(s))).ok());
+        let ct_re = slug.and_then(|s| Regex::new(&format!(r"^(cc|tmp|rt)-{}-[0-9]+$", regex::escape(s))).ok());
+
+        if let Ok(rd) = fs::read_dir(&sdir) {
+            for e in rd.flatten() {
+                let fnm = e.file_name().to_string_lossy().into_owned();
+                let fp = e.path();
+                let Ok(meta) = fs::symlink_metadata(&fp) else {
+                    continue;
+                };
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    let rm_dir = match &ct_re {
+                        None => {
+                            fnm.starts_with("cc-")
+                                || fnm.starts_with("tmp-")
+                                || fnm.starts_with("rt-")
+                        }
+                        Some(re) => re.is_match(&fnm),
+                    };
+                    if rm_dir {
+                        remove_dir_force(&fp);
+                    }
+                    continue;
+                }
+                if fnm.ends_with(".log") {
+                    continue;
+                }
+                let rm = match slug {
+                    None => {
+                        fnm == "tile.js"
+                            || fnm == "tile_state.json"
+                            || fnm.starts_with("inst-")
+                            || fnm.starts_with("env-")
+                            || fnm.starts_with("coldclient-")
+                            || fnm.starts_with("gspid-")
+                            || fnm.starts_with("handler-ctx-")
+                            || fnm.ends_with(".session")
+                            || fnm.ends_with(".reaper.pid")
+                    }
+                    Some(s) => {
+                        let direct = sess_re.as_ref().is_some_and(|r| r.is_match(&fnm))
+                            || inst_re.as_ref().is_some_and(|r| r.is_match(&fnm))
+                            || cold_re.as_ref().is_some_and(|r| r.is_match(&fnm))
+                            || gspid_re.as_ref().is_some_and(|r| r.is_match(&fnm))
+                            || fnm.starts_with(&format!("handler-ctx-{s}-"));
+                        if direct
+                            || ((fnm == "tile.js" || fnm == "tile_state.json") && !other_live)
+                        {
+                            true
+                        } else if (fnm.starts_with("inst-") || fnm.starts_with("env-"))
+                            && fnm.ends_with(".json")
+                        {
+                            belongs_to_slug(&fp, s)
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if rm {
+                    let _ = fs::remove_file(&fp);
+                }
+            }
+        }
+    }
+
+    // 10. Legacy /tmp/split-{tmp,rt,cc}-<uid>-... cleanup
+    let uid = getuid().as_raw();
+    let legacy_re = match slug {
+        Some(s) => Regex::new(&format!(
+            r"^split-(tmp|rt|cc)-{uid}-{}-[0-9]+$",
+            regex::escape(s)
+        ))
+        .ok(),
+        None => Regex::new(&format!(r"^split-(tmp|rt|cc)-{uid}-")).ok(),
+    };
+    if let Some(re) = legacy_re
+        && let Ok(rd) = fs::read_dir("/tmp")
+    {
+        for e in rd.flatten() {
+            let fnm = e.file_name().to_string_lossy().into_owned();
+            if re.is_match(&fnm) {
+                let p = e.path();
+                if let Ok(m) = fs::symlink_metadata(&p)
+                    && m.is_dir()
+                    && !m.file_type().is_symlink()
+                {
+                    remove_dir_force(&p);
+                }
+            }
+        }
+    }
+
+    if !rem_mounts.is_empty() || !rem_fuse.is_empty() {
+        if !quiet {
+            println!(
+                "[split-stop] ERROR: Leftover mount/fuse detected: mounts={rem_mounts:?} fuse={rem_fuse:?}"
+            );
+        }
+        return 1;
+    }
+    if !quiet {
+        if used_lazy {
+            println!("[split-stop] WARN: Used lazy unmount; background teardown may still be finishing.");
+        } else {
+            println!("[split-stop] Cleanup complete.");
+        }
+    }
+    0
+}
+
+pub fn cli_main(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("Usage: split-stop [game-slug]");
+        return 0;
+    }
+    if args.iter().any(|a| a.starts_with('-')) || args.len() > 1 {
+        println!("ERROR: Invalid argument. Usage: split-stop [game-slug]");
+        return 1;
+    }
+    stop_game(args.first().map(String::as_str), false)
+}

@@ -1,0 +1,1450 @@
+//! Per-player isolation wrapper (`split-wrap`): controller discovery, bwrap, Goldberg, pasta/netns, gamescope.
+
+use crate::sysutil::{
+    base_dir, copy_dir_recursive_symlinks, ensure_dir_0700, home_dir, is_executable_file,
+    path_basename, read_proc_comm, read_proc_stat_state_ppid, read_trimmed_lower,
+    realpath_lenient, remove_dir_force, resolve_goldberg_root, run_with_timeout, runtime_root,
+    split_run_dir, valid_evdev_path, valid_slug, which, write_atomic,
+};
+use nix::unistd::getuid;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct PadInfo {
+    pub name: String,
+    pub event: String,
+    pub js: Vec<String>,
+    pub hidraws: Vec<String>,
+    pub direct_hidraw: bool,
+    pub uniq: String,
+    pub phys: String,
+    pub sig: String,
+    pub vid: String,
+    pub pid: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PadJsonRow<'a> {
+    idx: usize,
+    event: &'a str,
+    js: &'a [String],
+    name: &'a str,
+    phys: &'a str,
+    uniq: &'a str,
+}
+
+fn pad_order_file() -> PathBuf {
+    base_dir().join("pad_order.json")
+}
+
+fn has_btn_south(kcaps: &str) -> bool {
+    let kcaps = kcaps.trim();
+    if kcaps.is_empty() || kcaps == "0" {
+        return false;
+    }
+    let mut words = Vec::new();
+    for w in kcaps.split_whitespace() {
+        let Ok(v) = u64::from_str_radix(w, 16) else {
+            return false;
+        };
+        words.push(v);
+    }
+    let wbits = usize::BITS as usize;
+    let idx = words.len() as isize - 1 - (304 / wbits) as isize;
+    idx >= 0 && (words[idx as usize] & (1u64 << (304 % wbits))) != 0
+}
+
+fn is_non_pad_udev(ev_sys: &Path) -> bool {
+    let dev_mm = read_trimmed_lower(&ev_sys.join("dev"));
+    if dev_mm.is_empty() {
+        return false;
+    }
+    let ufile = PathBuf::from(format!("/run/udev/data/c{dev_mm}"));
+    if !ufile.exists() {
+        return false;
+    }
+    let utxt = read_trimmed_lower(&ufile);
+    if utxt.contains("e:id_input_joystick=1") {
+        return utxt.contains("e:id_input_touchpad=1")
+            || utxt.contains("e:id_input_accelerometer=1");
+    }
+    utxt.contains("e:id_input_touchpad=1")
+        || utxt.contains("e:id_input_accelerometer=1")
+        || utxt.contains("e:id_input_keyboard=1")
+        || utxt.contains("e:id_input_mouse=1")
+}
+
+fn walk_has_other_input_if(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with("event") {
+            let dmm = read_trimmed_lower(&p.join("dev"));
+            if !dmm.is_empty() {
+                let ut = read_trimmed_lower(Path::new(&format!("/run/udev/data/c{dmm}")));
+                if ut.contains("e:id_input_keyboard=1")
+                    || ut.contains("e:id_input_mouse=1")
+                    || ut.contains("e:id_input_touchpad=1")
+                    || ut.contains("e:id_input_joystick=1")
+                {
+                    return true;
+                }
+            }
+        }
+        if walk_has_other_input_if(&p) {
+            return true;
+        }
+    }
+    false
+}
+
+fn walk_usb_hidraws(
+    dir: &Path,
+    depth: usize,
+    usb_root: &Path,
+    ev_real: &Path,
+    out: &mut HashSet<String>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        if entry.file_name() == "hidraw" {
+            if let Ok(rel) = p.strip_prefix(usb_root)
+                && let Some(first) = rel.components().next()
+            {
+                let usb_if = usb_root.join(first.as_os_str());
+                let same_if = ev_real.starts_with(&usb_if);
+                if !same_if && usb_if.is_dir() && walk_has_other_input_if(&usb_if) {
+                    continue;
+                }
+            }
+            if let Ok(hrd) = fs::read_dir(&p) {
+                for he in hrd.flatten() {
+                    let hp = format!("/dev/{}", he.file_name().to_string_lossy());
+                    if Path::new(&hp).exists() {
+                        out.insert(hp);
+                    }
+                }
+            }
+        } else {
+            walk_usb_hidraws(&p, depth + 1, usb_root, ev_real, out);
+        }
+    }
+}
+
+pub fn find_hidraws(ev_sys: &Path) -> Vec<String> {
+    let mut hidraws = HashSet::new();
+    for rel in ["device/device/hidraw", "device/hidraw"] {
+        let hdir = realpath_lenient(&ev_sys.join(rel));
+        if hdir.is_dir()
+            && let Ok(rd) = fs::read_dir(&hdir)
+        {
+            for e in rd.flatten() {
+                let hp = format!("/dev/{}", e.file_name().to_string_lossy());
+                if Path::new(&hp).exists() {
+                    hidraws.insert(hp);
+                }
+            }
+        }
+    }
+    let mut cur = realpath_lenient(&ev_sys.join("device"));
+    let mut usb_root = None;
+    for _ in 0..5 {
+        if cur.join("idVendor").is_file() && cur.join("idProduct").is_file() {
+            usb_root = Some(cur.clone());
+            break;
+        }
+        let Some(par) = cur.parent() else { break };
+        if par == cur || par == Path::new("/sys") {
+            break;
+        }
+        cur = par.to_path_buf();
+    }
+    if let Some(root) = usb_root {
+        let ev_real = realpath_lenient(ev_sys);
+        walk_usb_hidraws(&root, 0, &root, &ev_real, &mut hidraws);
+    }
+    let mut sorted: Vec<String> = hidraws.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+fn list_js_devs(dev_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dev_dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("js") {
+            let jp = format!("/dev/input/{name}");
+            if Path::new(&jp).exists() {
+                out.push(jp);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn get_pads(allow_steam: bool, apply_saved: bool) -> Vec<PadInfo> {
+    let mut ev_paths: Vec<(usize, PathBuf, String)> = Vec::new();
+    if let Ok(rd) = fs::read_dir("/sys/class/input") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name.strip_prefix("event") {
+                let idx = rest.parse::<usize>().unwrap_or(0);
+                ev_paths.push((idx, e.path(), name));
+            }
+        }
+    }
+    ev_paths.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut pads = Vec::new();
+    for (_, ev_sys, ev_name) in ev_paths {
+        let dev_dir = ev_sys.join("device");
+        let vid = read_trimmed_lower(&dev_dir.join("id/vendor"));
+        let pid = read_trimmed_lower(&dev_dir.join("id/product"));
+        let jname = read_trimmed_lower(&dev_dir.join("name"));
+        let kcaps = read_trimmed_lower(&dev_dir.join("capabilities/key"));
+        if !has_btn_south(&kcaps) || is_non_pad_udev(&ev_sys) {
+            continue;
+        }
+        if !allow_steam && vid == "28de" && pid == "11ff" {
+            continue;
+        }
+        if [
+            "motion sensor",
+            "touchpad",
+            "accelerometer",
+            "gyro",
+            "imu",
+            "keyboard",
+            "mouse",
+        ]
+        .iter()
+        .any(|bad| jname.contains(bad))
+        {
+            continue;
+        }
+        let ev_dev = format!("/dev/input/{ev_name}");
+        if !Path::new(&ev_dev).exists() {
+            continue;
+        }
+        let uniq = read_trimmed_lower(&dev_dir.join("uniq"));
+        let phys = read_trimmed_lower(&dev_dir.join("phys"));
+        let sig = if !uniq.is_empty() || !phys.is_empty() {
+            format!("{uniq}|{phys}")
+        } else {
+            ev_dev.clone()
+        };
+        let direct_hidraw = realpath_lenient(&ev_sys.join("device/hidraw")).is_dir()
+            || realpath_lenient(&ev_sys.join("device/device/hidraw")).is_dir();
+        pads.push(PadInfo {
+            name: jname,
+            event: ev_dev,
+            js: list_js_devs(&dev_dir),
+            hidraws: find_hidraws(&ev_sys),
+            direct_hidraw,
+            uniq,
+            phys,
+            sig,
+            vid,
+            pid,
+        });
+    }
+
+    let order_fp = pad_order_file();
+    if apply_saved
+        && !pads.is_empty()
+        && order_fp.is_file()
+        && let Ok(txt) = fs::read_to_string(&order_fp)
+        && let Ok(saved) = serde_json::from_str::<Vec<String>>(&txt)
+        && !saved.is_empty()
+    {
+        let mut uniq_cnt: HashMap<String, usize> = HashMap::new();
+        for pd in &pads {
+            if !pd.uniq.is_empty() {
+                *uniq_cnt.entry(pd.uniq.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut indexed: Vec<(usize, PadInfo)> = pads.into_iter().enumerate().collect();
+        indexed.sort_by_key(|(orig_i, pd)| {
+            if let Some(si) = saved.iter().position(|sv| sv == &pd.sig) {
+                return (0usize, si, *orig_i);
+            }
+            if !pd.uniq.is_empty() && uniq_cnt.get(&pd.uniq).copied().unwrap_or(0) == 1 {
+                let pref = format!("{}|", pd.uniq);
+                if let Some(si) = saved.iter().position(|sv| sv.starts_with(&pref)) {
+                    return (1usize, si, *orig_i);
+                }
+            }
+            (2usize, *orig_i, *orig_i)
+        });
+        pads = indexed.into_iter().map(|(_, p)| p).collect();
+    }
+    pads
+}
+
+pub fn print_pads_json(pads: &[PadInfo]) {
+    let rows: Vec<PadJsonRow<'_>> = pads
+        .iter()
+        .enumerate()
+        .map(|(i, pd)| PadJsonRow {
+            idx: i,
+            event: &pd.event,
+            js: &pd.js,
+            name: &pd.name,
+            phys: &pd.phys,
+            uniq: &pd.uniq,
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into())
+    );
+}
+
+fn find_gamescope_pid() -> i32 {
+    let mut pid = nix::unistd::getppid().as_raw();
+    let mut seen = HashSet::new();
+    for _ in 0..12 {
+        if pid <= 1 || !seen.insert(pid) {
+            break;
+        }
+        let comm = read_proc_comm(pid);
+        let exe_bn = fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+        if matches!(comm.as_str(), "gamescope" | "gamescope-wl" | "gamescope-xwm")
+            || exe_bn == "gamescope"
+        {
+            return pid;
+        }
+        let Some((_, ppid)) = read_proc_stat_state_ppid(pid) else {
+            break;
+        };
+        pid = ppid;
+    }
+    0
+}
+
+fn get_steam_virtual_devs() -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(rd) = fs::read_dir("/sys/class/input") else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("event") {
+            continue;
+        }
+        let ev_sys = e.path();
+        let dev_dir = ev_sys.join("device");
+        let vid = read_trimmed_lower(&dev_dir.join("id/vendor"));
+        let pid = read_trimmed_lower(&dev_dir.join("id/product"));
+        if vid == "28de" && pid == "11ff" {
+            let ev_dev = format!("/dev/input/{name}");
+            if Path::new(&ev_dev).exists() {
+                out.insert(ev_dev);
+            }
+            out.extend(list_js_devs(&dev_dir));
+            out.extend(find_hidraws(&ev_sys));
+        }
+    }
+    out
+}
+
+fn json_val_to_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => {
+            if *b {
+                "True".into()
+            } else {
+                "False".into()
+            }
+        }
+        Value::Null => "None".into(),
+        other => other.to_string(),
+    }
+}
+
+fn inst_str(inst: &Map<String, Value>, key: &str) -> String {
+    inst.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn inst_bool(inst: &Map<String, Value>, key: &str, default: bool) -> bool {
+    inst.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn inst_i64(inst: &Map<String, Value>, key: &str, default: i64) -> i64 {
+    inst.get(key).and_then(Value::as_i64).unwrap_or(default)
+}
+
+fn inst_str_list(inst: &Map<String, Value>, key: &str) -> Vec<String> {
+    inst.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Null => None,
+                    other => Some(other.to_string()),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn load_inst(slot: u32) -> Map<String, Value> {
+    let sdir = split_run_dir();
+    let gslug = std::env::var("SPLIT_GAME").unwrap_or_default();
+    let mut cands = Vec::new();
+    if !gslug.is_empty() {
+        cands.push(sdir.join(format!("inst-{gslug}-{slot}.json")));
+    }
+    cands.push(sdir.join(format!("inst-{slot}.json")));
+    for fp in cands {
+        if fp.is_file()
+            && let Ok(txt) = fs::read_to_string(&fp)
+            && let Ok(Value::Object(map)) = serde_json::from_str(&txt)
+        {
+            return map;
+        }
+    }
+    Map::new()
+}
+
+fn select_pad_idx(pads: &[PadInfo], inst: &Map<String, Value>, slot: u32) -> isize {
+    let psig = inst_str(inst, "pad_sig");
+    if !psig.is_empty() {
+        let hits: Vec<usize> = pads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| if p.sig == psig { Some(i) } else { None })
+            .collect();
+        if hits.len() == 1 {
+            return hits[0] as isize;
+        }
+    }
+    let pev = inst_str(inst, "pad_event");
+    if !pev.is_empty() {
+        let hits: Vec<usize> = pads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| if p.event == pev { Some(i) } else { None })
+            .collect();
+        if hits.len() == 1 {
+            return hits[0] as isize;
+        }
+    }
+    match inst.get("pad_idx") {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(slot as i64 - 1) as isize,
+        Some(Value::Null) => -1,
+        _ => slot as isize - 1,
+    }
+}
+
+fn self_wrap_exec_prefix() -> (PathBuf, bool) {
+    if let Ok(exe) = std::env::current_exe() {
+        let bn = exe
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if bn == "split-wrap" {
+            return (exe, false);
+        }
+        return (exe, true);
+    }
+    (PathBuf::from("split-wrap"), false)
+}
+
+fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
+    let sdir = split_run_dir();
+    let env_user_map: Map<String, Value> = inst
+        .get("env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let gslug = std::env::var("SPLIT_GAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            env_user_map
+                .get("SPLIT_GAME")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        });
+    let use_gs = inst_bool(inst, "use_gamescope", true);
+    let gs_pid = if use_gs { find_gamescope_pid() } else { 0 };
+    if gs_pid > 1 && !gslug.is_empty() {
+        let _ = ensure_dir_0700(&sdir);
+        let _ = fs::write(sdir.join(format!("gspid-{gslug}-{slot}")), gs_pid.to_string());
+    }
+
+    let allow_steam = inst_bool(inst, "allow_steam_input", false);
+    let pads = get_pads(allow_steam, true);
+    let pad_idx = select_pad_idx(&pads, inst, slot);
+
+    // Pure HashMap env construction avoids unsafe set_var/remove_var under Rust Edition 2024.
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    env.entry("SDL_JOYSTICK_HIDAPI".into()).or_insert_with(|| "0".into());
+    env.entry("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS".into())
+        .or_insert_with(|| "0".into());
+    env.entry("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS".into())
+        .or_insert_with(|| "1".into());
+    env.entry("SDL_GAMECONTROLLER_ALLOW_BACKGROUND_EVENTS".into())
+        .or_insert_with(|| "1".into());
+
+    let native = inst_bool(inst, "native", false);
+    if !native {
+        match inst.get("hidraw") {
+            Some(Value::Bool(false)) => {
+                env.insert("PROTON_ENABLE_HIDRAW".into(), "0".into());
+            }
+            hr => {
+                let want_hr = matches!(hr, Some(Value::Bool(true)));
+                if pad_idx >= 0
+                    && (pad_idx as usize) < pads.len()
+                    && (want_hr || pads[pad_idx as usize].direct_hidraw)
+                {
+                    let pd = &pads[pad_idx as usize];
+                    let valid_hex4 = |s: &str| {
+                        s.len() == 4
+                            && s.bytes()
+                                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                    };
+                    if valid_hex4(&pd.vid) && valid_hex4(&pd.pid) {
+                        env.insert(
+                            "PROTON_ENABLE_HIDRAW".into(),
+                            format!(
+                                "0x{}/0x{}",
+                                pd.vid.to_ascii_uppercase(),
+                                pd.pid.to_ascii_uppercase()
+                            ),
+                        );
+                    } else {
+                        env.insert("PROTON_ENABLE_HIDRAW".into(), "1".into());
+                    }
+                }
+            }
+        }
+        env.insert("WINE_AUDIO_BACKGROUND".into(), "1".into());
+        if inst_bool(inst, "sony_xinput", true) {
+            env.insert("PROTON_SONY_HIDRAW_XINPUT".into(), "1".into());
+        }
+    }
+
+    for (k, v) in &env_user_map {
+        env.insert(k.clone(), json_val_to_str(v));
+    }
+    if inst_bool(inst, "vkbasalt", true) {
+        env.insert("ENABLE_VKBASALT".into(), "1".into());
+    } else {
+        env.remove("ENABLE_VKBASALT");
+    }
+    if let Some(v) = env_user_map.get("ENABLE_VKBASALT") {
+        env.insert("ENABLE_VKBASALT".into(), json_val_to_str(v));
+    }
+    let fps_limit = inst_i64(inst, "fps_limit", 0);
+    let mh_af = inst_i64(inst, "mangohud_af", 16);
+    if fps_limit > 0 || mh_af > 0 {
+        let mut mh_opts = vec!["no_display".to_string()];
+        if fps_limit > 0 {
+            mh_opts.push(format!("fps_limit={fps_limit}"));
+        }
+        if mh_af > 0 {
+            mh_opts.push(format!("af={mh_af}"));
+        }
+        env.insert("MANGOHUD".into(), "1".into());
+        env.insert("MANGOHUD_CONFIG".into(), mh_opts.join(","));
+    } else {
+        env.remove("MANGOHUD");
+        env.remove("MANGOHUD_CONFIG");
+    }
+    for k in ["MANGOHUD", "MANGOHUD_CONFIG"] {
+        if let Some(v) = env_user_map.get(k) {
+            env.insert(k.into(), json_val_to_str(v));
+        }
+    }
+
+    let exp_wl = inst_bool(inst, "expose_wayland", false);
+    if use_gs {
+        env.insert("ENABLE_GAMESCOPE_WSI".into(), "0".into());
+        if !exp_wl {
+            if !env_user_map.contains_key("WAYLAND_DISPLAY") {
+                env.remove("WAYLAND_DISPLAY");
+            }
+            if !env_user_map.contains_key("SDL_VIDEODRIVER") {
+                env.insert("SDL_VIDEODRIVER".into(), "x11".into());
+            }
+            if !env_user_map.contains_key("XDG_SESSION_TYPE") {
+                env.insert("XDG_SESSION_TYPE".into(), "x11".into());
+            }
+        }
+    }
+
+    let mut bwrap_args: Vec<String> = vec![
+        "bwrap".into(),
+        "--die-with-parent".into(),
+        "--dev-bind".into(),
+        "/".into(),
+        "/".into(),
+    ];
+
+    if inst_bool(inst, "isolate_tmp", false) {
+        bwrap_args.extend(["--tmpfs".into(), "/tmp".into()]);
+        let disp = env.get("DISPLAY").cloned().unwrap_or_default();
+        if let Some(rest) = disp.strip_prefix(':') {
+            let dnum = rest.split('.').next().unwrap_or("");
+            let xsock = format!("/tmp/.X11-unix/X{dnum}");
+            if Path::new(&xsock).exists() {
+                bwrap_args.extend([
+                    "--dir".into(),
+                    "/tmp/.X11-unix".into(),
+                    "--ro-bind".into(),
+                    xsock.clone(),
+                    xsock,
+                ]);
+            }
+        }
+        let xauth = env.get("XAUTHORITY").cloned().unwrap_or_default();
+        if xauth.starts_with("/tmp/") && Path::new(&xauth).exists() {
+            bwrap_args.extend(["--ro-bind".into(), xauth.clone(), xauth]);
+        }
+    }
+
+    if inst_bool(inst, "isolate_dbus", false) {
+        let real_rt = runtime_root();
+        let g_lbl = if valid_slug(&gslug) {
+            gslug.as_str()
+        } else {
+            "app"
+        };
+        let _ = ensure_dir_0700(&sdir);
+        let slot_rt = sdir.join(format!("rt-{g_lbl}-{slot}"));
+        if fs::symlink_metadata(&slot_rt)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&slot_rt);
+        }
+        if let Err(e) = fs::create_dir_all(&slot_rt) {
+            eprintln!("[split-wrap] ERROR: Failed to create slot_rt: {e}");
+            return 1;
+        }
+        match fs::symlink_metadata(&slot_rt) {
+            Ok(m) if m.uid() == getuid().as_raw() => {
+                let _ = fs::set_permissions(&slot_rt, fs::Permissions::from_mode(0o700));
+            }
+            _ => {
+                eprintln!(
+                    "[split-wrap] Security: {} is not owned by current user",
+                    slot_rt.display()
+                );
+                return 1;
+            }
+        }
+        let slot_rt_s = slot_rt.to_string_lossy().into_owned();
+        let real_rt_s = real_rt.to_string_lossy().into_owned();
+        bwrap_args.extend(["--bind".into(), slot_rt_s, real_rt_s.clone()]);
+        env.insert("XDG_RUNTIME_DIR".into(), real_rt_s.clone());
+        let pw_sock = real_rt.join("pipewire-0");
+        if pw_sock.exists() {
+            let pws = pw_sock.to_string_lossy().into_owned();
+            bwrap_args.extend(["--bind".into(), pws.clone(), pws]);
+        }
+        let pulse_nat = real_rt.join("pulse/native");
+        if pulse_nat.exists() {
+            let _ = ensure_dir_0700(&slot_rt.join("pulse"));
+            let pns = pulse_nat.to_string_lossy().into_owned();
+            bwrap_args.extend(["--bind".into(), pns.clone(), pns]);
+        }
+        let xauth_rt = env.get("XAUTHORITY").cloned().unwrap_or_default();
+        if !xauth_rt.is_empty() {
+            let xap = Path::new(&xauth_rt);
+            if let Ok(rel) = xap.strip_prefix(&real_rt)
+                && xap.exists()
+            {
+                if let Some(par) = slot_rt.join(rel).parent() {
+                    let _ = ensure_dir_0700(par);
+                }
+                bwrap_args.extend(["--bind".into(), xauth_rt.clone(), xauth_rt]);
+            }
+        }
+        if exp_wl || !use_gs {
+            let wdisp = env.get("WAYLAND_DISPLAY").cloned().unwrap_or_default();
+            if !wdisp.is_empty() {
+                let wsock = if Path::new(&wdisp).is_absolute() {
+                    PathBuf::from(&wdisp)
+                } else {
+                    real_rt.join(&wdisp)
+                };
+                if wsock.starts_with(&real_rt) && wsock.exists() {
+                    let ws = wsock.to_string_lossy().into_owned();
+                    bwrap_args.extend(["--bind".into(), ws.clone(), ws]);
+                }
+            }
+        }
+    }
+
+    let mut keep_devs: HashSet<String> = HashSet::new();
+    let mut keep_hidraws: HashSet<String> = HashSet::new();
+    let mut mask_devs: HashSet<String> = HashSet::new();
+    if !pads.is_empty() {
+        if pad_idx >= 0 && (pad_idx as usize) < pads.len() {
+            let keep = &pads[pad_idx as usize];
+            eprintln!(
+                "[split-wrap] Player {slot} -> {} / {:?} ({})",
+                keep.event, keep.js, keep.name
+            );
+            keep_devs.insert(keep.event.clone());
+            keep_devs.extend(keep.js.iter().cloned());
+            keep_hidraws.extend(keep.hidraws.iter().cloned());
+        } else {
+            eprintln!("[split-wrap] Player {slot} -> all controllers hidden");
+        }
+        for (i, pd) in pads.iter().enumerate() {
+            if i as isize == pad_idx {
+                continue;
+            }
+            mask_devs.insert(pd.event.clone());
+            mask_devs.extend(pd.js.iter().cloned());
+            mask_devs.extend(pd.hidraws.iter().cloned());
+        }
+    }
+    if !allow_steam {
+        mask_devs.extend(get_steam_virtual_devs());
+    }
+    let iso_dev = inst_bool(inst, "isolate_dev", false)
+        || env.get("SPLIT_ISOLATE_DEV").map(String::as_str) == Some("1");
+    if iso_dev {
+        bwrap_args.extend(["--dev".into(), "/dev".into()]);
+        for dev_n in [
+            "/dev/dri",
+            "/dev/shm",
+            "/dev/ntsync",
+            "/dev/udmabuf",
+            "/dev/kfd",
+            "/dev/fuse",
+            "/dev/snd",
+        ] {
+            if Path::new(dev_n).exists() {
+                bwrap_args.extend(["--dev-bind".into(), dev_n.into(), dev_n.into()]);
+            }
+        }
+        let mut kept: Vec<String> = keep_devs.union(&keep_hidraws).cloned().collect();
+        kept.sort();
+        for d in kept {
+            if Path::new(&d).exists() {
+                bwrap_args.extend(["--dev-bind".into(), d.clone(), d]);
+            }
+        }
+    } else {
+        let mut masked: Vec<String> = mask_devs
+            .into_iter()
+            .filter(|d| !keep_devs.contains(d) && !keep_hidraws.contains(d))
+            .collect();
+        masked.sort();
+        for d in masked {
+            if Path::new(&d).exists() {
+                bwrap_args.extend(["--bind".into(), "/dev/null".into(), d]);
+            }
+        }
+    }
+
+    let mut inner_cmd = cmd_in.to_vec();
+    if native {
+        if use_gs && !exp_wl {
+            for (vk, vv) in [
+                ("GDK_BACKEND", "x11"),
+                ("QT_QPA_PLATFORM", "xcb"),
+                ("WINIT_UNIX_BACKEND", "x11"),
+                ("EGL_PLATFORM", "x11"),
+            ] {
+                if !env_user_map.contains_key(vk) {
+                    env.entry(vk.into()).or_insert_with(|| vv.into());
+                }
+            }
+        }
+        let real_home = home_dir();
+        let real_home_s = real_home.to_string_lossy().into_owned();
+        let linux_home = inst_str(inst, "linux_home");
+        let lh_path = Path::new(&linux_home);
+        if !linux_home.is_empty() && lh_path.is_dir() {
+            env.insert("HOME".into(), real_home_s.clone());
+            for (xk, xs) in [
+                ("XDG_DATA_HOME", ".local/share"),
+                ("XDG_CONFIG_HOME", ".config"),
+                ("XDG_CACHE_HOME", ".cache"),
+                ("XDG_STATE_HOME", ".local/state"),
+            ] {
+                if !env_user_map.contains_key(xk) {
+                    env.insert(xk.into(), real_home.join(xs).to_string_lossy().into_owned());
+                }
+            }
+            bwrap_args.extend(["--bind".into(), linux_home.clone(), real_home_s.clone()]);
+            for rel_ro in [
+                ".config/vkBasalt",
+                ".config/MangoHud",
+                ".config/fontconfig",
+                ".local/share/fonts",
+            ] {
+                let src_ro = real_home.join(rel_ro);
+                let dst_ro = lh_path.join(rel_ro);
+                let dst_empty_or_missing = !dst_ro.exists()
+                    || (dst_ro.is_dir()
+                        && fs::read_dir(&dst_ro)
+                            .map(|mut d| d.next().is_none())
+                            .unwrap_or(false));
+                if src_ro.exists() && dst_empty_or_missing {
+                    let s = src_ro.to_string_lossy().into_owned();
+                    bwrap_args.extend(["--ro-bind".into(), s.clone(), s]);
+                }
+            }
+            for (bkey, bflag) in [
+                ("mount_dir", "--bind"),
+                ("gse_dir", "--bind"),
+                ("gse_app", "--ro-bind"),
+            ] {
+                let bp = inst_str(inst, bkey);
+                let bpp = Path::new(&bp);
+                if !bp.is_empty() && bpp.is_dir() && bpp.starts_with(&real_home) {
+                    bwrap_args.extend([bflag.into(), bp.clone(), bp]);
+                }
+            }
+        }
+        for bp in inst_str_list(inst, "host_ro_binds") {
+            if !bp.is_empty() && Path::new(&bp).exists() {
+                bwrap_args.extend(["--ro-bind".into(), bp.clone(), bp]);
+            }
+        }
+        for bp in inst_str_list(inst, "host_binds") {
+            if !bp.is_empty() && Path::new(&bp).exists() {
+                bwrap_args.extend(["--bind".into(), bp.clone(), bp]);
+            }
+        }
+        if inst_str(inst, "goldberg_mode") == "steamclient" {
+            let gb_root = resolve_goldberg_root();
+            let gb_cfg = inst_str(inst, "goldberg_linux_dir");
+            let mut gb_ld = if !gb_cfg.is_empty() {
+                PathBuf::from(gb_cfg)
+            } else {
+                gb_root.join("releaselinux/regular")
+            };
+            if !gb_ld.is_dir() {
+                gb_ld = gb_root.join("releaselinux/regular");
+            }
+            if gb_ld.is_dir() {
+                let steam_base = if !linux_home.is_empty() && lh_path.is_dir() {
+                    lh_path.to_path_buf()
+                } else {
+                    real_home.clone()
+                };
+                for dsub in ["sdk32", "sdk64"] {
+                    let _ = fs::create_dir_all(steam_base.join(".steam").join(dsub));
+                }
+                let _ = fs::write(
+                    steam_base.join(".steam/steam.pid"),
+                    format!("{}\n", std::process::id()),
+                );
+                for (arch_s, sdk_s) in [("x86", "sdk32"), ("x64", "sdk64")] {
+                    let sc_src = gb_ld.join(arch_s).join("steamclient.so");
+                    if sc_src.is_file() {
+                        bwrap_args.extend([
+                            "--ro-bind".into(),
+                            sc_src.to_string_lossy().into_owned(),
+                            real_home
+                                .join(".steam")
+                                .join(sdk_s)
+                                .join("steamclient.so")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ]);
+                    }
+                }
+                let cmd0_dir = inner_cmd
+                    .first()
+                    .and_then(|c| Path::new(c).parent())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut ld_parts = Vec::new();
+                for lp in [
+                    inst_str(inst, "steamclient_ld_dir"),
+                    cmd0_dir,
+                    inst_str(inst, "cwd"),
+                ] {
+                    if !lp.is_empty() && Path::new(&lp).is_dir() && !ld_parts.contains(&lp) {
+                        ld_parts.push(lp);
+                    }
+                }
+                if let Some(cur_ld) = env.get("LD_LIBRARY_PATH").filter(|s| !s.is_empty()) {
+                    ld_parts.push(cur_ld.clone());
+                }
+                if !ld_parts.is_empty() {
+                    env.insert("LD_LIBRARY_PATH".into(), ld_parts.join(":"));
+                }
+            }
+        }
+        if inner_cmd
+            .first()
+            .is_some_and(|c| c.to_ascii_lowercase().ends_with(".appimage"))
+        {
+            if !env_user_map.contains_key("APPIMAGE_EXTRACT_AND_RUN") {
+                env.entry("APPIMAGE_EXTRACT_AND_RUN".into())
+                    .or_insert_with(|| "1".into());
+            }
+            if !env_user_map.contains_key("TMPDIR") && !inst_bool(inst, "isolate_tmp", false) {
+                let _ = ensure_dir_0700(&sdir);
+                let app_lbl = if valid_slug(&gslug) {
+                    gslug.as_str()
+                } else {
+                    "app"
+                };
+                let slot_tmp = sdir.join(format!("tmp-{app_lbl}-{slot}"));
+                let _ = ensure_dir_0700(&slot_tmp);
+                env.insert("TMPDIR".into(), slot_tmp.to_string_lossy().into_owned());
+            }
+        }
+        let mut cwd_p = inst_str(inst, "cwd");
+        if !cwd_p.is_empty() && Path::new(&cwd_p).is_dir() {
+            if !linux_home.is_empty() && lh_path.is_dir() {
+                let lh_abs = realpath_lenient(lh_path);
+                let cw_abs = realpath_lenient(Path::new(&cwd_p));
+                if cw_abs == lh_abs {
+                    cwd_p = real_home_s;
+                } else if let Ok(rel) = cw_abs.strip_prefix(&lh_abs) {
+                    cwd_p = real_home.join(rel).to_string_lossy().into_owned();
+                }
+            }
+            bwrap_args.extend(["--chdir".into(), cwd_p]);
+        }
+    } else {
+        let pfx = {
+            let s = inst_str(inst, "prefix");
+            if !s.is_empty() {
+                s
+            } else {
+                env.get("WINEPREFIX").cloned().unwrap_or_default()
+            }
+        };
+        let windata = inst_str(inst, "windata");
+        if !pfx.is_empty() && !windata.is_empty() && Path::new(&windata).is_dir() {
+            let pfx_user = Path::new(&pfx).join("drive_c/users/steamuser");
+            let is_sym = fs::symlink_metadata(&pfx_user)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if pfx_user.is_dir() && !is_sym {
+                bwrap_args.extend([
+                    "--bind".into(),
+                    windata,
+                    pfx_user.to_string_lossy().into_owned(),
+                ]);
+            } else {
+                eprintln!(
+                    "[split-wrap] WARN: {} is not a valid directory; windata not mounted.",
+                    pfx_user.display()
+                );
+            }
+        }
+        if !pfx.is_empty() && inst_str(inst, "goldberg_mode") == "steamclient" {
+            env.insert("PROTON_DISABLE_LSTEAMCLIENT".into(), "1".into());
+            let mut kept = Vec::new();
+            let cur_ov = env.get("WINEDLLOVERRIDES").cloned().unwrap_or_default();
+            for it in cur_ov.split(';') {
+                let it = it.trim();
+                if it.is_empty() {
+                    continue;
+                }
+                if let Some((kp, vp)) = it.split_once('=') {
+                    let rem: Vec<&str> = kp
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| {
+                            !x.is_empty()
+                                && !matches!(
+                                    x.to_ascii_lowercase().as_str(),
+                                    "steamclient" | "steamclient64"
+                                )
+                        })
+                        .collect();
+                    if !rem.is_empty() {
+                        kept.push(format!("{}={}", rem.join(","), vp.trim()));
+                    }
+                } else if !matches!(
+                    it.to_ascii_lowercase().as_str(),
+                    "steamclient" | "steamclient64"
+                ) {
+                    kept.push(it.to_string());
+                }
+            }
+            kept.push("steamclient,steamclient64=n,b".into());
+            env.insert("WINEDLLOVERRIDES".into(), kept.join(";"));
+
+            let gb_root = resolve_goldberg_root();
+            let gb_cfg = inst_str(inst, "goldberg_win_dir");
+            let mut gb_win = if !gb_cfg.is_empty() {
+                PathBuf::from(gb_cfg)
+            } else {
+                gb_root.join("steamclient_experimental")
+            };
+            if !gb_win.is_dir() {
+                gb_win = gb_root.join("steamclient_experimental");
+            }
+            if gb_win.is_dir() {
+                let dst = Path::new(&pfx).join("drive_c/Program Files (x86)/Steam");
+                let _ = fs::create_dir_all(&dst);
+                let cc_ini = inst_str(inst, "coldclient_ini");
+                let gse_app = inst_str(inst, "gse_app");
+                let gse_st = if !gse_app.is_empty() {
+                    Some(Path::new(&gse_app).join("steam_settings"))
+                } else {
+                    None
+                };
+                if !cc_ini.is_empty() && Path::new(&cc_ini).is_file() {
+                    let _ = ensure_dir_0700(&sdir);
+                    let lbl = if valid_slug(&gslug) {
+                        gslug.as_str()
+                    } else {
+                        "aaa"
+                    };
+                    let cc_stage = sdir.join(format!("cc-{lbl}-{slot}"));
+                    remove_dir_force(&cc_stage);
+                    if ensure_dir_0700(&cc_stage).is_err() {
+                        eprintln!("[split-wrap] ERROR: Failed to create ColdClient staging dir.");
+                        return 1;
+                    }
+                    let mut skip_fn: HashSet<&str> = [
+                        "coldclientloader.ini",
+                        "steamclient_loader_x64.ini",
+                        "steamclient_loader_x32.ini",
+                        "steamclient_loader_x86.ini",
+                        "appcache",
+                        "config",
+                        "steamapps",
+                    ]
+                    .into_iter()
+                    .collect();
+                    let has_gse_st = gse_st.as_ref().is_some_and(|p| p.is_dir());
+                    if has_gse_st {
+                        skip_fn.insert("steam_settings");
+                    }
+                    if let Ok(rd) = fs::read_dir(&gb_win) {
+                        for entry in rd.flatten() {
+                            let fnm = entry.file_name().to_string_lossy().into_owned();
+                            if skip_fn.contains(fnm.to_ascii_lowercase().as_str()) {
+                                continue;
+                            }
+                            let sp = entry.path();
+                            let dp = cc_stage.join(&fnm);
+                            let is_dir = fs::symlink_metadata(&sp)
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false);
+                            if is_dir {
+                                let _ = copy_dir_recursive_symlinks(&sp, &dp);
+                            } else {
+                                let _ = fs::copy(&sp, &dp);
+                            }
+                        }
+                    }
+                    for ini_nm in [
+                        "ColdClientLoader.ini",
+                        "steamclient_loader_x64.ini",
+                        "steamclient_loader_x32.ini",
+                        "steamclient_loader_x86.ini",
+                    ] {
+                        let _ = fs::copy(&cc_ini, cc_stage.join(ini_nm));
+                    }
+                    if has_gse_st && let Some(st_src) = gse_st {
+                        let _ = copy_dir_recursive_symlinks(&st_src, &cc_stage.join("steam_settings"));
+                    }
+                    bwrap_args.extend([
+                        "--ro-bind".into(),
+                        cc_stage.to_string_lossy().into_owned(),
+                        dst.to_string_lossy().into_owned(),
+                    ]);
+                } else {
+                    bwrap_args.extend([
+                        "--ro-bind".into(),
+                        gb_win.to_string_lossy().into_owned(),
+                        dst.to_string_lossy().into_owned(),
+                    ]);
+                }
+            }
+        }
+    }
+
+    if inst_bool(inst, "isolate_dbus", false)
+        && let Some(dbus_bin) = which("dbus-run-session")
+    {
+        env.remove("DBUS_SESSION_BUS_ADDRESS");
+        env.remove("DBUS_SESSION_BUS_PID");
+        let mut wrapped = vec![dbus_bin.to_string_lossy().into_owned(), "--".into()];
+        wrapped.extend(inner_cmd);
+        inner_cmd = wrapped;
+    }
+
+    // Pop LD_PRELOAD from outer process env and inject exclusively inside bwrap.
+    if let Some(ld_preload_val) = env.remove("LD_PRELOAD")
+        && !ld_preload_val.is_empty()
+    {
+        bwrap_args.extend(["--setenv".into(), "LD_PRELOAD".into(), ld_preload_val]);
+    }
+
+    let mut final_cmd = bwrap_args;
+    final_cmd.push("--".into());
+    final_cmd.extend(inner_cmd);
+
+    let nb = inst_str(inst, "net_backend").to_ascii_lowercase();
+    if nb == "pasta" && which("pasta").is_some() {
+        let phelp = run_with_timeout(
+            Command::new("pasta").arg("--help"),
+            Duration::from_secs(2),
+        )
+        .map(|o| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+        .unwrap_or_default();
+        let mut pcmd = vec!["pasta".to_string(), "--config-net".into()];
+        for pf in ["--no-map-gw", "--no-pidns"] {
+            if phelp.contains(pf) {
+                pcmd.push(pf.into());
+            }
+        }
+        pcmd.push("--".into());
+        pcmd.extend(final_cmd);
+        let mut c = Command::new(&pcmd[0]);
+        c.args(&pcmd[1..]).env_clear().envs(&env);
+        let err = c.exec();
+        eprintln!("[split-wrap] ERROR: exec pasta failed: {err}");
+        return 127;
+    }
+
+    if inst_bool(inst, "netns", false) {
+        let _ = ensure_dir_0700(&sdir);
+        let env_name = if !gslug.is_empty() {
+            format!("env-{gslug}-{slot}.json")
+        } else {
+            format!("env-{slot}.json")
+        };
+        let env_fp = sdir.join(env_name);
+        let mut env_out = env.clone();
+        if gs_pid > 1 {
+            env_out.insert("SPLIT_WATCH_PID".into(), gs_pid.to_string());
+        }
+        let Ok(json_bytes) = serde_json::to_vec(&env_out) else {
+            eprintln!("[split-wrap] ERROR: failed to serialize netns env");
+            return 1;
+        };
+        if let Err(e) = write_atomic(&env_fp, &json_bytes, 0o600) {
+            eprintln!("[split-wrap] ERROR: failed to write {}: {e}", env_fp.display());
+            return 1;
+        }
+        let mut c = Command::new("sudo");
+        c.args([
+            "-n",
+            "/usr/local/sbin/split-netexec",
+            &slot.to_string(),
+            &env_fp.to_string_lossy(),
+        ])
+        .args(&final_cmd)
+        .env_clear()
+        .envs(&env);
+        let err = c.exec();
+        eprintln!("[split-wrap] ERROR: exec sudo split-netexec failed: {err}");
+        return 127;
+    }
+
+    let mut c = Command::new(&final_cmd[0]);
+    c.args(&final_cmd[1..]).env_clear().envs(&env);
+    let err = c.exec();
+    eprintln!("[split-wrap] ERROR: exec {} failed: {err}", final_cmd[0]);
+    127
+}
+
+pub fn cli_main(args: &[String]) -> i32 {
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        println!(
+            "Usage: split-wrap --list | --swap-order | --set-order <csv> | --reset-order | <slot> <cmd...> | --inner <slot> <cmd...>"
+        );
+        return 0;
+    }
+    if args.len() == 1 && args[0] == "--list" {
+        print_pads_json(&get_pads(false, true));
+        return 0;
+    }
+    if let Some(act) = args.first().map(String::as_str)
+        && matches!(act, "--swap-order" | "--set-order" | "--reset-order")
+    {
+        let order_fp = pad_order_file();
+        if act == "--reset-order" {
+            let _ = fs::remove_file(&order_fp);
+            println!("[split-wrap] Persistent controller order reset:");
+            print_pads_json(&get_pads(false, true));
+            return 0;
+        }
+        let cur = get_pads(false, true);
+        if cur.len() < 2 {
+            println!("ERROR: At least 2 connected controllers are required to reorder.");
+            return 1;
+        }
+        let new_pads: Vec<&PadInfo> = if act == "--swap-order" {
+            let mut v = vec![&cur[1], &cur[0]];
+            v.extend(cur.iter().skip(2));
+            v
+        } else {
+            let Some(csv) = args.get(1) else {
+                println!("Usage: split-wrap --set-order 1,0");
+                return 1;
+            };
+            let mut seen = Vec::new();
+            let mut v = Vec::new();
+            for ix in csv.split(',').filter_map(|x| x.trim().parse::<usize>().ok()) {
+                if ix < cur.len() && !seen.contains(&ix) {
+                    seen.push(ix);
+                    v.push(&cur[ix]);
+                }
+            }
+            for (ix, pd) in cur.iter().enumerate() {
+                if !seen.contains(&ix) {
+                    v.push(pd);
+                }
+            }
+            v
+        };
+        let sigs: Vec<&str> = new_pads.iter().map(|p| p.sig.as_str()).collect();
+        if let Ok(mut buf) = serde_json::to_vec_pretty(&sigs) {
+            buf.push(b'\n');
+            if let Err(e) = write_atomic(&order_fp, &buf, 0o644) {
+                eprintln!("ERROR: Failed to save controller order: {e}");
+                return 1;
+            }
+        }
+        println!(
+            "[split-wrap] Persistent controller order saved ({}):",
+            order_fp.display()
+        );
+        print_pads_json(&get_pads(false, true));
+        return 0;
+    }
+
+    if args.len() >= 3 && args[0] == "--inner" {
+        let Ok(slot) = args[1].parse::<u32>() else {
+            return 1;
+        };
+        let inst = load_inst(slot);
+        return run_inner(slot, &args[2..], &inst);
+    }
+
+    if args.len() < 2 {
+        return 1;
+    }
+    let Ok(slot) = args[0].parse::<u32>() else {
+        return 1;
+    };
+    let cmd_in = &args[1..];
+    let inst = load_inst(slot);
+    let use_gs = inst_bool(&inst, "use_gamescope", true);
+
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    env.insert("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS".into(), "0".into());
+    if use_gs {
+        for ck in [
+            "ENABLE_VKBASALT",
+            "MANGOHUD",
+            "MANGOHUD_CONFIG",
+            "MANGOHUD_DLSYM",
+            "LD_PRELOAD",
+            "VK_INSTANCE_LAYERS",
+            "MESA_LOADER_DRIVER_OVERRIDE",
+            "GALLIUM_DRIVER",
+        ] {
+            env.remove(ck);
+        }
+    }
+    if let Some(eu) = inst.get("env").and_then(Value::as_object) {
+        for (k, v) in eu {
+            if use_gs && k != "SPLIT_SESSION" && k != "SPLIT_GAME" {
+                continue;
+            }
+            env.insert(k.clone(), json_val_to_str(v));
+        }
+    }
+
+    let mut prefix: Vec<String> = Vec::new();
+    if let Some(gp) = which("game-performance")
+        && (which("powerprofilesctl").is_some() || which("tlpctl").is_some())
+    {
+        env.insert("GAME_PERFORMANCE_SCREENSAVER_ON".into(), "1".into());
+        if let Some(inh) = which("systemd-inhibit") {
+            prefix.extend([
+                inh.to_string_lossy().into_owned(),
+                "--what=idle:sleep".into(),
+                "--who=split-screen".into(),
+                "--why=Split-Screen game running".into(),
+            ]);
+        }
+        prefix.push(gp.to_string_lossy().into_owned());
+    }
+
+    let (self_exe, needs_subcmd) = self_wrap_exec_prefix();
+    let self_s = self_exe.to_string_lossy().into_owned();
+
+    if use_gs {
+        env.insert("ENABLE_GAMESCOPE_WSI".into(), "0".into());
+        let iw = inst_i64(&inst, "iw", 960);
+        let ih = inst_i64(&inst, "ih", 1080);
+        let ow = inst_i64(&inst, "ow", 960);
+        let oh = inst_i64(&inst, "oh", 1080);
+        let env_gs = std::env::var("SPLIT_GAMESCOPE_BIN").unwrap_or_default();
+        let env_gs = env_gs.trim();
+        let kbd_evs = inst_str_list(&inst, "kbd_events");
+        let mouse_evs = inst_str_list(&inst, "mouse_events");
+        let want_kbm = !kbd_evs.is_empty() || !mouse_evs.is_empty();
+        let kbm_gs = [
+            home_dir().join(".local/bin/gamescope-kbm"),
+            PathBuf::from("/usr/local/bin/gamescope-kbm"),
+        ]
+        .into_iter()
+        .find(|p| is_executable_file(p));
+
+        // Explicitly prefer /usr/bin/gamescope to bypass ~/.local/bin/gamescope PartyDeck wrapper.
+        let gs_bin = if !env_gs.is_empty() && Path::new(env_gs).is_file() {
+            env_gs.to_string()
+        } else if want_kbm && let Some(kp) = kbm_gs {
+            kp.to_string_lossy().into_owned()
+        } else if Path::new("/usr/bin/gamescope").is_file() {
+            "/usr/bin/gamescope".into()
+        } else {
+            "gamescope".into()
+        };
+
+        let mut gs = vec![
+            gs_bin.clone(),
+            "-w".into(),
+            iw.to_string(),
+            "-h".into(),
+            ih.to_string(),
+            "-W".into(),
+            ow.to_string(),
+            "-H".into(),
+            oh.to_string(),
+        ];
+        let scaler = inst_str(&inst, "scaler");
+        if !scaler.is_empty() {
+            gs.extend(["-S".into(), scaler]);
+        } else if inst_bool(&inst, "stretch", false) {
+            gs.extend(["-S".into(), "stretch".into()]);
+        }
+        if inst_bool(&inst, "expose_wayland", false) {
+            gs.push("--expose-wayland".into());
+        }
+        if inst_bool(&inst, "grab_cursor", false) {
+            gs.push("--force-grab-cursor".into());
+        }
+        let kbm_valid: Vec<String> = kbd_evs
+            .into_iter()
+            .chain(mouse_evs)
+            .filter(|p| valid_evdev_path(p))
+            .collect();
+        if !kbm_valid.is_empty() {
+            let has_evdev = run_with_timeout(
+                Command::new(&gs_bin).arg("--help"),
+                Duration::from_secs(2),
+            )
+            .map(|o| {
+                let txt = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                txt.contains("--evdev")
+            })
+            .unwrap_or(false);
+            if has_evdev {
+                for ev in kbm_valid {
+                    gs.extend(["--evdev".into(), ev]);
+                }
+            } else {
+                eprintln!("[split-wrap] WARN: Installed gamescope lacks --evdev; skipping multi-KBM flags.");
+            }
+        }
+        let mut final_cmd = prefix;
+        final_cmd.extend(gs);
+        final_cmd.push("--".into());
+        final_cmd.push(self_s);
+        if needs_subcmd {
+            final_cmd.push("wrap".into());
+        }
+        final_cmd.extend(["--inner".into(), slot.to_string()]);
+        final_cmd.extend(cmd_in.iter().cloned());
+        let mut c = Command::new(&final_cmd[0]);
+        c.args(&final_cmd[1..]).env_clear().envs(&env);
+        let err = c.exec();
+        eprintln!("[split-wrap] ERROR: exec {} failed: {err}", path_basename(&final_cmd[0]));
+        127
+    } else if !prefix.is_empty() {
+        let mut final_cmd = prefix;
+        final_cmd.push(self_s);
+        if needs_subcmd {
+            final_cmd.push("wrap".into());
+        }
+        final_cmd.extend(["--inner".into(), slot.to_string()]);
+        final_cmd.extend(cmd_in.iter().cloned());
+        let mut c = Command::new(&final_cmd[0]);
+        c.args(&final_cmd[1..]).env_clear().envs(&env);
+        let err = c.exec();
+        eprintln!("[split-wrap] ERROR: exec {} failed: {err}", final_cmd[0]);
+        127
+    } else {
+        run_inner(slot, cmd_in, &inst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn btn_south_bit_check() {
+        // Bit 304 = 0x130 -> 304 % 64 = 48, word index from right = 4
+        let word = 1u64 << 48;
+        let caps = format!("{word:x} 0 0 0 0");
+        assert!(has_btn_south(&caps));
+        assert!(!has_btn_south("0"));
+        assert!(!has_btn_south("1 0 0 0"));
+    }
+}

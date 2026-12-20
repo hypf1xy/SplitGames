@@ -1,0 +1,27 @@
+[package]
+name = "split-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "split-netexec"
+path = "src/bin/split-netexec.rs"
+
+[[bin]]
+name = "split-lan-relay"
+path = "src/bin/split-lan-relay.rs"
+
+[dependencies]
+libc = "0.2.191"
+nix = { version = "0.32.0", default-features = false, features = [
+    "event",
+    "fs",
+    "poll",
+    "process",
+    "sched",
+    "signal",
+    "socket",
+    "user",
+] }
+serde_json.workspace = true

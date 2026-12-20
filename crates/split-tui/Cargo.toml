@@ -1,0 +1,14 @@
+[package]
+name = "split-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "split-tui"
+path = "src/main.rs"
+
+[dependencies]
+split-core.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true

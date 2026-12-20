@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SplitGames Emergency Stop
+Comment=Stop all running split-screen sessions and restore panels/audio
+Exec=split-stop
+Icon=process-stop
+Terminal=false
+StartupNotify=false
+Categories=Game;Utility;
+X-KDE-Shortcuts=Meta+Shift+Escape

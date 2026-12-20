@@ -1,0 +1,359 @@
+use crate::bridge::qobject;
+use cxx_qt::CxxQtThread;
+use cxx_qt_lib::QString;
+use evdev::{AbsoluteAxisCode, Device, EventSummary, KeyCode};
+use nix::libc;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default)]
+pub struct GpConfig {
+    pub test_on: bool,
+    pub nav_on: bool,
+    pub nav_paused: bool,
+    pub paths: Vec<String>,
+    pub force_reopen: bool,
+}
+
+struct DevEntry {
+    dev: Device,
+    abs_max: HashMap<AbsoluteAxisCode, i32>,
+    hat_x: i32,
+    hat_y: i32,
+    trig_on: HashMap<AbsoluteAxisCode, bool>,
+}
+
+pub struct GamepadHandle {
+    cfg: Arc<Mutex<GpConfig>>,
+    stop: Arc<AtomicBool>,
+    wake_tx: Mutex<UnixStream>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl GamepadHandle {
+    pub fn configure(&self, test_on: bool, nav_on: bool, nav_paused: bool, paths: Vec<String>) {
+        if let Ok(mut g) = self.cfg.lock() {
+            g.test_on = test_on;
+            g.nav_on = nav_on;
+            g.nav_paused = nav_paused;
+            g.paths = paths;
+        }
+        self.wake();
+    }
+
+    pub fn reset_retry(&self) {
+        if let Ok(mut g) = self.cfg.lock() {
+            g.force_reopen = true;
+        }
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Ok(mut tx) = self.wake_tx.lock() {
+            let _ = tx.write_all(&[1u8]);
+        }
+    }
+}
+
+impl Drop for GamepadHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn spawn_monitor(qt_thread: CxxQtThread<qobject::SplitApp>) -> Option<GamepadHandle> {
+    let (wake_rx, wake_tx) = UnixStream::pair().ok()?;
+    let _ = wake_rx.set_nonblocking(true);
+    let _ = wake_tx.set_nonblocking(true);
+
+    let cfg = Arc::new(Mutex::new(GpConfig::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg_bg = Arc::clone(&cfg);
+    let stop_bg = Arc::clone(&stop);
+
+    let thread = thread::spawn(move || {
+        run_loop(wake_rx, cfg_bg, stop_bg, qt_thread);
+    });
+
+    Some(GamepadHandle {
+        cfg,
+        stop,
+        wake_tx: Mutex::new(wake_tx),
+        thread: Some(thread),
+    })
+}
+
+fn run_loop(
+    mut wake_rx: UnixStream,
+    cfg: Arc<Mutex<GpConfig>>,
+    stop: Arc<AtomicBool>,
+    qt_thread: CxxQtThread<qobject::SplitApp>,
+) {
+    let mut devs: BTreeMap<String, DevEntry> = BTreeMap::new();
+    let mut last_want: BTreeSet<String> = BTreeSet::new();
+    let mut last_nav: HashMap<&'static str, Instant> = HashMap::new();
+    let mut drain = [0u8; 64];
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let snap = {
+            let Ok(mut g) = cfg.lock() else {
+                break;
+            };
+            let force = g.force_reopen;
+            g.force_reopen = false;
+            (g.clone(), force)
+        };
+        let (cur, force_reopen) = snap;
+        let need = cur.test_on || (cur.nav_on && !cur.nav_paused);
+
+        if !need {
+            devs.clear();
+            last_want.clear();
+        } else {
+            let want_set: BTreeSet<String> = cur.paths.iter().filter(|s| !s.is_empty()).cloned().collect();
+            if force_reopen || want_set != last_want {
+                last_want = want_set;
+                devs.clear();
+                let mut errs = Vec::new();
+                for path in &cur.paths {
+                    if path.is_empty() {
+                        continue;
+                    }
+                    match open_readonly(path) {
+                        Ok(entry) => {
+                            devs.insert(path.clone(), entry);
+                        }
+                        Err(e) => errs.push(format!("{path}: {e}")),
+                    }
+                }
+                let msg = if !devs.is_empty() {
+                    if errs.is_empty() {
+                        format!("{} controller(s) listening", devs.len())
+                    } else {
+                        format!(
+                            "{} controller(s) listening (warning: {} failed to open)",
+                            devs.len(),
+                            errs.len()
+                        )
+                    }
+                } else if let Some(first) = errs.first() {
+                    format!("Failed to open controller: {first}")
+                } else {
+                    "No controllers connected.".to_string()
+                };
+                emit_status(&qt_thread, msg);
+            }
+        }
+
+        // Olay güdümlü bekleme — boşta %0 CPU, 40ms timer yok.
+        let paths_snapshot: Vec<String> = devs.keys().cloned().collect();
+        let ready_paths: Vec<String> = {
+            let mut fds = Vec::with_capacity(1 + paths_snapshot.len());
+            fds.push(PollFd::new(wake_rx.as_fd(), PollFlags::POLLIN));
+            for p in &paths_snapshot {
+                if let Some(d) = devs.get(p) {
+                    fds.push(PollFd::new(d.dev.as_fd(), PollFlags::POLLIN));
+                }
+            }
+            if poll(&mut fds, PollTimeout::NONE).is_err() {
+                continue;
+            }
+            if fds[0].revents().is_some_and(|r| !r.is_empty()) {
+                while wake_rx.read(&mut drain).is_ok_and(|n| n > 0) {}
+                continue;
+            }
+            paths_snapshot
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    fds.get(i + 1)
+                        .and_then(PollFd::revents)
+                        .filter(|r| !r.is_empty())
+                        .map(|_| p.clone())
+                })
+                .collect()
+        };
+
+        let mut dead = Vec::new();
+        for path in ready_paths {
+            let Some(entry) = devs.get_mut(&path) else {
+                continue;
+            };
+            match entry.dev.fetch_events() {
+                Ok(iter) => {
+                    for ev in iter {
+                        match ev.destructure() {
+                            EventSummary::Key(_, code, 1) => {
+                                if cur.test_on {
+                                    emit_pad_event(&qt_thread, &path, "btn", &btn_label(code));
+                                }
+                                if cur.nav_on && !cur.nav_paused {
+                                    let mapped = match code {
+                                        KeyCode::BTN_SOUTH => Some(("confirm", "ok", 450)),
+                                        KeyCode::BTN_EAST => Some(("back", "back", 300)),
+                                        KeyCode::BTN_NORTH => Some(("layout", "lay", 300)),
+                                        KeyCode::BTN_WEST => Some(("swap", "swap", 300)),
+                                        KeyCode::BTN_DPAD_LEFT => Some(("left", "lr", 220)),
+                                        KeyCode::BTN_DPAD_RIGHT => Some(("right", "lr", 220)),
+                                        KeyCode::BTN_DPAD_UP => Some(("up", "ud", 220)),
+                                        KeyCode::BTN_DPAD_DOWN => Some(("down", "ud", 220)),
+                                        _ => None,
+                                    };
+                                    if let Some((act, key, ms)) = mapped {
+                                        emit_nav_cooldown(&qt_thread, &mut last_nav, act, key, ms);
+                                    }
+                                }
+                            }
+                            EventSummary::AbsoluteAxis(_, axis, val) => match axis {
+                                AbsoluteAxisCode::ABS_HAT0X => {
+                                    let prev = entry.hat_x;
+                                    entry.hat_x = val;
+                                    if val != 0 && prev != val {
+                                        if cur.test_on {
+                                            let lbl = if val > 0 { "DPAD_RIGHT" } else { "DPAD_LEFT" };
+                                            emit_pad_event(&qt_thread, &path, "axis", lbl);
+                                        }
+                                        if cur.nav_on && !cur.nav_paused {
+                                            let act = if val > 0 { "right" } else { "left" };
+                                            emit_nav_cooldown(&qt_thread, &mut last_nav, act, "lr", 220);
+                                        }
+                                    }
+                                }
+                                AbsoluteAxisCode::ABS_HAT0Y => {
+                                    let prev = entry.hat_y;
+                                    entry.hat_y = val;
+                                    if val != 0 && prev != val {
+                                        if cur.test_on {
+                                            let lbl = if val > 0 { "DPAD_DOWN" } else { "DPAD_UP" };
+                                            emit_pad_event(&qt_thread, &path, "axis", lbl);
+                                        }
+                                        if cur.nav_on && !cur.nav_paused {
+                                            let act = if val > 0 { "down" } else { "up" };
+                                            emit_nav_cooldown(&qt_thread, &mut last_nav, act, "ud", 220);
+                                        }
+                                    }
+                                }
+                                AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ if cur.test_on => {
+                                    let mx = entry.abs_max.get(&axis).copied().unwrap_or(255).max(1);
+                                    let threshold = ((f64::from(mx) * 0.7) as i32).max(1);
+                                    let is_on = val >= threshold;
+                                    let was_on = entry.trig_on.insert(axis, is_on).unwrap_or(false);
+                                    if is_on && !was_on {
+                                        let suffix = if axis == AbsoluteAxisCode::ABS_Z {
+                                            "ABS_Z (LT)"
+                                        } else {
+                                            "ABS_RZ (RT)"
+                                        };
+                                        emit_pad_event(&qt_thread, &path, "axis", suffix);
+                                    }
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENODEV | libc::EIO | libc::EBADF)
+                    ) {
+                        dead.push(path);
+                    }
+                }
+            }
+        }
+
+        for p in dead {
+            devs.remove(&p);
+            emit_status(&qt_thread, format!("Controller disconnected: {p}"));
+        }
+    }
+}
+
+fn open_readonly(path: &str) -> std::io::Result<DevEntry> {
+    let f = File::open(path)?;
+    let dev = Device::from_fd(OwnedFd::from(f))?;
+    dev.set_nonblocking(true)?;
+    let mut abs_max = HashMap::new();
+    if let Ok(iter) = dev.get_absinfo() {
+        for (axis, info) in iter {
+            let m = info.maximum();
+            abs_max.insert(axis, if m > 0 { m } else { 255 });
+        }
+    }
+    Ok(DevEntry {
+        dev,
+        abs_max,
+        hat_x: 0,
+        hat_y: 0,
+        trig_on: HashMap::new(),
+    })
+}
+
+fn btn_label(code: KeyCode) -> String {
+    match code {
+        KeyCode::BTN_SOUTH => "A (BTN_SOUTH)".to_string(),
+        KeyCode::BTN_EAST => "B (BTN_EAST)".to_string(),
+        KeyCode::BTN_NORTH => "X (BTN_X/NORTH)".to_string(),
+        KeyCode::BTN_WEST => "Y (BTN_Y/WEST)".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn emit_nav_cooldown(
+    qt_thread: &CxxQtThread<qobject::SplitApp>,
+    last_nav: &mut HashMap<&'static str, Instant>,
+    act: &'static str,
+    key: &'static str,
+    cooldown_ms: u64,
+) {
+    let now = Instant::now();
+    if let Some(prev) = last_nav.get(key)
+        && now.duration_since(*prev) < Duration::from_millis(cooldown_ms)
+    {
+        return;
+    }
+    last_nav.insert(key, now);
+    let _ = qt_thread.queue(move |mut q| {
+        q.as_mut().pad_nav_action(QString::from(act));
+    });
+}
+
+fn emit_pad_event(
+    qt_thread: &CxxQtThread<qobject::SplitApp>,
+    path: &str,
+    kind: &str,
+    label: &str,
+) {
+    let p = path.to_string();
+    let k = kind.to_string();
+    let l = label.to_string();
+    let _ = qt_thread.queue(move |mut q| {
+        q.as_mut()
+            .on_pad_event(&QString::from(p.as_str()), &QString::from(k.as_str()), &QString::from(l.as_str()));
+    });
+}
+
+fn emit_status(qt_thread: &CxxQtThread<qobject::SplitApp>, msg: String) {
+    let _ = qt_thread.queue(move |mut q| {
+        q.as_mut().on_gp_status(&QString::from(msg.as_str()));
+    });
+}

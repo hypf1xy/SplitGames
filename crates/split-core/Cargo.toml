@@ -1,0 +1,25 @@
+[package]
+name = "split-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+nix.workspace = true
+zbus.workspace = true
+goblin.workspace = true
+evdev.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+quick-xml.workspace = true
+reqwest.workspace = true
+subtle.workspace = true
+crc32fast.workspace = true

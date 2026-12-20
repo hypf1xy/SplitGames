@@ -1,0 +1,19 @@
+[package]
+name = "split-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cxx.workspace = true
+cxx-qt.workspace = true
+cxx-qt-lib.workspace = true
+split-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ksni.workspace = true
+evdev.workspace = true
+nix.workspace = true
+
+[build-dependencies]
+cxx-qt-build.workspace = true

@@ -1,0 +1,26 @@
+#!/usr/bin/bash
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [[ $# -ne 0 ]]; then
+  echo "HATA: Arguman kabul edilmez." >&2
+  exit 2
+fi
+echo "--- SUDOERS ---"
+grep -h -E "split-netexec|split-net-diag" /etc/sudoers.d/* 2>/dev/null || true
+echo "--- UFW ---"
+ufw status numbered 2>/dev/null || true
+echo "--- NAT ---"
+iptables -t nat -S 2>/dev/null || true
+echo "--- BRIDGE ---"
+echo "multicast_snooping=$(cat /sys/class/net/br-split/bridge/multicast_snooping 2>/dev/null || echo yok)"
+echo "br_netfilter=$(lsmod | grep -q '^br_netfilter ' && echo yuklu || echo yok)"
+bridge link show dev br-split 2>/dev/null || true
+bridge mdb show dev br-split 2>/dev/null || true
+for i in 1 2 3 4; do
+  echo "--- SPLIT-P${i} ADDR ---"
+  ip -n "split-p${i}" addr 2>/dev/null || echo "(yok)"
+  echo "--- SPLIT-P${i} ROUTE ---"
+  ip -n "split-p${i}" route 2>/dev/null || echo "(yok)"
+  echo "--- SPLIT-P${i} IPTABLES ---"
+  ip netns exec "split-p${i}" iptables -S INPUT 2>/dev/null || echo "(yok)"
+done

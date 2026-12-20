@@ -1,0 +1,11 @@
+/target/
+*.bak
+*.orig
+*.swp
+*.swo
+*~
+*.log
+.DS_Store
+compile_commands.json
+CMakeUserPresets.json
+**/.qmlls.ini

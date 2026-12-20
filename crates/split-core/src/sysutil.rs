@@ -1,0 +1,560 @@
+//! Shared low-level Unix, path, procfs, parsing and process helpers for Phase 2 CLI modules.
+
+use nix::unistd::getuid;
+use regex::Regex;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::NamedTempFile;
+
+pub(crate) fn valid_slug(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub(crate) fn valid_evdev_path(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix("/dev/input/event") {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+pub(crate) fn valid_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+pub(crate) fn base_dir() -> PathBuf {
+    home_dir().join(".local/share/split-screen")
+}
+
+pub(crate) fn runtime_root() -> PathBuf {
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(rt);
+    }
+    PathBuf::from(format!("/run/user/{}", getuid().as_raw()))
+}
+
+pub(crate) fn runtime_root_or_tmp() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+pub(crate) fn split_run_dir() -> PathBuf {
+    runtime_root_or_tmp().join("split-run")
+}
+
+pub(crate) fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.uid() == getuid().as_raw()
+    {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+pub(crate) fn write_atomic(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(content)?;
+    tmp.as_file().flush()?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn which(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        let p = PathBuf::from(name);
+        return if is_executable_file(&p) { Some(p) } else { None };
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub(crate) fn is_executable_file(p: &Path) -> bool {
+    fs::metadata(p)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+/// Lookup order: `$SPLIT_BIN_DIR`, sibling of `current_exe()`, `~/.local/bin`, then `PATH`.
+pub(crate) fn resolve_tool(name: &str) -> PathBuf {
+    if let Some(bd) = std::env::var_os("SPLIT_BIN_DIR").filter(|s| !s.is_empty()) {
+        let cand = PathBuf::from(bd).join(name);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    let local = home_dir().join(".local/bin").join(name);
+    if local.is_file() {
+        return local;
+    }
+    which(name).unwrap_or_else(|| PathBuf::from(name))
+}
+
+pub(crate) fn realpath_lenient(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut existing = abs.clone();
+    let mut tail: Vec<OsString> = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for comp in tail.into_iter().rev() {
+        if comp == ".." {
+            resolved.pop();
+        } else if comp != "." {
+            resolved.push(comp);
+        }
+    }
+    normalize_lexical(&resolved)
+}
+
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+pub(crate) fn path_basename(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s)
+}
+
+pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let mut out_pipe = child.stdout.take()?;
+    let mut err_pipe = child.stderr.take()?;
+    let t_out = thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out_pipe.read_to_end(&mut v);
+        v
+    });
+    let t_err = thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err_pipe.read_to_end(&mut v);
+        v
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = t_out.join();
+                let _ = t_err.join();
+                return None;
+            }
+        }
+    };
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    Some(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) fn read_trimmed(path: &Path) -> String {
+    fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+pub(crate) fn read_trimmed_lower(path: &Path) -> String {
+    read_trimmed(path).to_lowercase()
+}
+
+pub(crate) fn read_proc_cmdline(pid: i32) -> Option<Vec<String>> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let parts: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    Some(parts)
+}
+
+pub(crate) fn read_proc_environ(pid: i32) -> Option<HashMap<String, String>> {
+    let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut map = HashMap::new();
+    for kv in text.split('\0') {
+        if let Some((k, v)) = kv.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    Some(map)
+}
+
+pub(crate) fn read_proc_comm(pid: i32) -> String {
+    read_trimmed_lower(Path::new(&format!("/proc/{pid}/comm")))
+}
+
+pub(crate) fn read_proc_stat_state_ppid(pid: i32) -> Option<(char, i32)> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = raw.rsplit_once(") ")?;
+    let mut it = rest.split_whitespace();
+    let state = it.next()?.chars().next()?;
+    let ppid = it.next()?.parse::<i32>().ok()?;
+    Some((state, ppid))
+}
+
+pub(crate) fn list_proc_pids() -> Vec<i32> {
+    let Ok(rd) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in rd.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(pid) = name.parse::<i32>()
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+pub(crate) fn read_mounts() -> Vec<(String, String)> {
+    let Ok(text) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let _src = it.next();
+        let Some(mp) = it.next() else { continue };
+        let Some(fstype) = it.next() else { continue };
+        let decoded = mp.replace("\\040", " ").replace("\\011", "\t");
+        out.push((decoded, fstype.to_string()));
+    }
+    out
+}
+
+pub(crate) fn is_mount(path: &Path) -> bool {
+    let target = path.to_string_lossy();
+    let target_trim = target.trim_end_matches('/');
+    read_mounts().iter().any(|(mp, _)| {
+        let m = mp.trim_end_matches('/');
+        m == target_trim || (m.is_empty() && target_trim.is_empty())
+    })
+}
+
+pub(crate) fn parse_kscreen_monitors() -> Vec<(i32, i32, i32, i32)> {
+    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    static GEO_RE: OnceLock<Regex> = OnceLock::new();
+    let ansi = ANSI_RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+    let geo = GEO_RE
+        .get_or_init(|| Regex::new(r"Geometry:\s*(-?[0-9]+),(-?[0-9]+)\s+([0-9]+)x([0-9]+)").unwrap());
+
+    let mut mons = Vec::new();
+    if let Some(out) = run_with_timeout(Command::new("kscreen-doctor").arg("-o"), Duration::from_secs(4))
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let clean = ansi.replace_all(&raw, "");
+        let mut enabled = false;
+        for line in clean.lines() {
+            if line.starts_with("Output:") {
+                enabled = false;
+            } else if line.trim() == "enabled" {
+                enabled = true;
+            } else if enabled
+                && line.contains("Geometry:")
+                && let Some(caps) = geo.captures(line)
+                && let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                    caps[1].parse::<i32>(),
+                    caps[2].parse::<i32>(),
+                    caps[3].parse::<i32>(),
+                    caps[4].parse::<i32>(),
+                )
+            {
+                mons.push((x, y, w, h));
+            }
+        }
+    }
+    if mons.is_empty() {
+        mons.push((0, 0, 1920, 1080));
+    }
+    mons.sort_by_key(|g| (g.0, g.1));
+    mons
+}
+
+pub(crate) fn posix_shlex_split(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' => {
+                if in_token {
+                    out.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                for sc in chars.by_ref() {
+                    if sc == '\'' {
+                        break;
+                    }
+                    cur.push(sc);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(dc) = chars.next() {
+                    if dc == '"' {
+                        break;
+                    }
+                    if dc == '\\' {
+                        match chars.peek().copied() {
+                            Some(n @ ('"' | '\\' | '$' | '`')) => {
+                                chars.next();
+                                cur.push(n);
+                            }
+                            Some('\n') => {
+                                chars.next();
+                            }
+                            _ => cur.push('\\'),
+                        }
+                    } else {
+                        cur.push(dc);
+                    }
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(nc) = chars.next()
+                    && nc != '\n'
+                {
+                    cur.push(nc);
+                }
+            }
+            other => {
+                in_token = true;
+                cur.push(other);
+            }
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
+}
+
+/// Exact port of Python `subprocess.list2cmdline` for ColdClientLoader.ini.
+pub(crate) fn win_cmdline_quote(args: &[String]) -> String {
+    let mut result = String::new();
+    for arg in args {
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        let needquote = arg.is_empty() || arg.contains(' ') || arg.contains('\t');
+        if needquote {
+            result.push('"');
+        }
+        let mut bs_count = 0usize;
+        for c in arg.chars() {
+            if c == '\\' {
+                bs_count += 1;
+            } else if c == '"' {
+                for _ in 0..(bs_count * 2 + 1) {
+                    result.push('\\');
+                }
+                result.push('"');
+                bs_count = 0;
+            } else {
+                for _ in 0..bs_count {
+                    result.push('\\');
+                }
+                result.push(c);
+                bs_count = 0;
+            }
+        }
+        if needquote {
+            for _ in 0..(bs_count * 2) {
+                result.push('\\');
+            }
+            result.push('"');
+        } else {
+            for _ in 0..bs_count {
+                result.push('\\');
+            }
+        }
+    }
+    result
+}
+
+pub(crate) fn resolve_goldberg_root() -> PathBuf {
+    if let Some(eg) = std::env::var_os("SPLIT_GOLDBERG_DIR") {
+        let s = eg.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    base_dir().join("goldberg")
+}
+
+pub(crate) fn remove_dir_force(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let _ = make_writable_recursive(path);
+    let _ = fs::remove_dir_all(path);
+}
+
+fn make_writable_recursive(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let _ = make_writable_recursive(&entry.path());
+        }
+    } else {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_dir_recursive_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&sp)?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&sp)?;
+            let _ = fs::remove_file(&dp);
+            std::os::unix::fs::symlink(target, &dp)?;
+        } else if meta.is_dir() {
+            copy_dir_recursive_symlinks(&sp, &dp)?;
+        } else {
+            fs::copy(&sp, &dp)?;
+            let _ = fs::set_permissions(&dp, meta.permissions());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_reaper_cmdline(parts: &[String], target_slug: Option<&str>) -> bool {
+    if !parts.iter().any(|p| p == "--reaper") {
+        return false;
+    }
+    let is_bin = parts.iter().take(3).any(|a| {
+        let bn = path_basename(a);
+        bn == "split-run" || bn == "splitgames" || bn == "split-cli"
+    });
+    if !is_bin {
+        return false;
+    }
+    match target_slug {
+        Some(slug) => parts.iter().any(|p| p == slug),
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slug_validation_rules() {
+        assert!(valid_slug("cod-bo2-mp"));
+        assert!(valid_slug("dead_island.2"));
+        assert!(!valid_slug(""));
+        assert!(!valid_slug(".hidden"));
+        assert!(!valid_slug("-flag"));
+        assert!(!valid_slug("a..b"));
+        assert!(!valid_slug("a/b"));
+        assert!(!valid_slug("a b"));
+    }
+
+    #[test]
+    fn shlex_and_win_quote() {
+        assert_eq!(
+            posix_shlex_split("-w \"1920\" 'foo bar' a\\ b"),
+            vec!["-w", "1920", "foo bar", "a b"]
+        );
+        assert_eq!(
+            win_cmdline_quote(&["--name".into(), "Player 1".into(), "a\\b\"".into()]),
+            "--name \"Player 1\" a\\b\\\""
+        );
+    }
+}

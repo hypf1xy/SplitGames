@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SplitGames
+GenericName=Split-Screen Game Launcher
+Comment=Split-screen game launcher for Linux (Rust + CXX-Qt)
+Exec=split-gui-rs
+Icon=split-gui
+Terminal=false
+Categories=Game;
+StartupNotify=true
+StartupWMClass=split-gui

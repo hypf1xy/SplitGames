@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # ksni 0.3.9 (zbus 5) kaynaklı; zbus 6 içine birleştirildi, güvenlik açığı değil.
+    # ksni zbus 6'ya geçince bu dosyayı sil.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+]
