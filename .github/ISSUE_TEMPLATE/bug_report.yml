@@ -1,0 +1,74 @@
+name: Bug Report
+description: Report a bug in SplitGames v3 (Rust / CXX-Qt / TUI / CLI / split-net).
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Do not** paste real usernames, private paths, credentials, save files, or repack/site names.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - split-gui
+        - split-tui
+        - split-cli (splitgames / split-run / etc.)
+        - split-net (split-netexec / split-lan-relay)
+        - split-backdrop
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: SplitGames version or commit
+      placeholder: "v3.0.1 / f8d09c7"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Distro, kernel, and Wayland compositor
+      placeholder: "CachyOS, kernel 6.x, KDE Plasma 6.8 Wayland"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch ...
+        2. Select ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or diagnostics (sanitized)
+      render: shell
+      description: Output from terminal, `systemctl status split-lan-relay.service`, or `split-net-diag` with personal info removed.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I removed personal usernames, home paths, and any credentials from the report.
+          required: true
+        - label: I am using the `v3-rust` branch (not `legacy-python`).
+          required: true

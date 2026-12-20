@@ -326,3 +326,17 @@ If players cannot see each other on virtual LAN, verify `split-net.service` and 
 ## Security and license
 
 Read [SECURITY.md](SECURITY.md) for the privilege model and vulnerability reporting instructions. This project is licensed under the [MIT License](LICENSE).
+
+## Desktop Icon Installation
+
+Install the desktop entry and icon theme files into the standard XDG user directories:
+
+```bash
+install -Dm644 assets/icons/split-gui.svg ~/.local/share/icons/hicolor/scalable/apps/split-gui.svg
+for sz in 64 128 256; do
+  install -Dm644 "assets/icons/split-gui-${sz}.png" ~/.local/share/icons/hicolor/${sz}x${sz}/apps/split-gui.png
+done
+install -Dm644 desktop/split-gui.desktop ~/.local/share/applications/split-gui.desktop
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
+kbuildsycoca6 --noincremental 2>/dev/null || true
+```

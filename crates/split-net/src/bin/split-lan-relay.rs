@@ -256,10 +256,12 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("epoll add(p{}) hatasi: {e}", ep.slot))?;
     }
 
+    let mut active = vec![true; slots.len()];
+    let mut active_count = slots.len();
     let mut state = RelayState::new();
     let mut events = [EpollEvent::empty(); 16];
 
-    sd_notify("READY=1");
+    sd_notify(&format!("READY=1\n{}", format_status(active_count)));
 
     'main: loop {
         let n = match epoll.wait(&mut events, EpollTimeout::NONE) {
@@ -295,12 +297,22 @@ fn run() -> Result<(), String> {
                 .events()
                 .intersects(EpollFlags::EPOLLERR | EpollFlags::EPOLLHUP)
             {
-                let slot = slots[idx].slot;
-                eprintln!("[split-lan-relay] p{slot} soket hatasi, epoll'dan cikariliyor");
-                let _ = epoll.delete(slots[idx].rx_sock.as_fd());
+                if active[idx] {
+                    active[idx] = false;
+                    active_count = active_count.saturating_sub(1);
+                    let slot = slots[idx].slot;
+                    eprintln!("[split-lan-relay] p{slot} soket hatasi, epoll'dan cikariliyor");
+                    if let Err(e) = epoll.delete(slots[idx].rx_sock.as_fd()) {
+                        eprintln!("[split-lan-relay] Uyari: epoll delete(p{slot}) hatasi: {e}");
+                    }
+                    sd_notify(&format_status(active_count));
+                }
                 continue;
             }
 
+            if !active[idx] {
+                continue;
+            }
             drain_slot(idx, &slots, &mut state);
         }
     }
@@ -466,13 +478,19 @@ fn open_lo_packet_socket(slot: u8) -> Result<OwnedFd, String> {
     }
 
     let lock_val: libc::c_int = 1;
-    unsafe {
-        let _ = libc::setsockopt(
+    if unsafe {
+        libc::setsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_LOCK_FILTER,
             (&lock_val as *const libc::c_int).cast(),
             mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        eprintln!(
+            "[split-lan-relay] Uyari: SO_LOCK_FILTER hatasi (p{slot}): {}",
+            io::Error::last_os_error()
         );
     }
 
@@ -947,6 +965,10 @@ fn format_counters(slots: &[SlotEndpoint], stats: &[SlotStats; NUM_SLOTS]) -> St
     format!("[split-lan-relay] Sayaclar: {}", parts.join(" | "))
 }
 
+fn format_status(active: usize) -> String {
+    format!("STATUS=active ({active}/{NUM_SLOTS} slots)")
+}
+
 /// NOTIFY_SOCKET uzerinden systemd bildirimi gonderir (abstract '@' ve '/...' yolu destekli).
 fn sd_notify(msg: &str) {
     let Some(sock_os) = std::env::var_os("NOTIFY_SOCKET") else {
@@ -1274,5 +1296,12 @@ mod tests {
             line,
             "[split-lan-relay] Sayaclar: p1:rx=10,eos_bc=4,eos_p=3,gb=2,err=1 | p2:rx=0,eos_bc=0,eos_p=0,gb=0,err=0"
         );
+    }
+
+    #[test]
+    fn status_format_reports_active_slots() {
+        assert_eq!(format_status(4), "STATUS=active (4/4 slots)");
+        assert_eq!(format_status(2), "STATUS=active (2/4 slots)");
+        assert_eq!(format_status(0), "STATUS=active (0/4 slots)");
     }
 }

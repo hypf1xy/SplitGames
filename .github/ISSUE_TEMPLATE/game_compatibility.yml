@@ -1,0 +1,76 @@
+name: Game Compatibility Report
+description: Share test results for a game running in split-screen mode.
+title: "[Compat]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share what works and what quirks you hit. Do not attach game binaries, copyrighted assets, save profiles, or repack/site names.
+
+  - type: input
+    id: game
+    attributes:
+      label: Game title (and version/edition if relevant)
+      placeholder: "Example: Minecraft Java Edition 1.21"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: Status
+      options:
+        - Works cleanly
+        - Works with quirks / workarounds
+        - Does not work
+    validations:
+      required: true
+
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime
+      options:
+        - Native Linux
+        - Proton / Wine
+        - Custom launcher
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: layout
+    attributes:
+      label: Players & layout
+      placeholder: "2P horizontal, 1920x1080"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: network
+    attributes:
+      label: Networking mode
+      options:
+        - Host network (no netns)
+        - netns (split-net)
+        - EOS virtual LAN (split-lan-relay)
+        - Goldberg LAN (split-lan-relay)
+        - Offline / local only
+        - Unknown
+    validations:
+      required: true
+
+  - type: input
+    id: controllers
+    attributes:
+      label: Controllers tested
+      placeholder: "2x DualSense (Bluetooth), 1x Xbox + KB/M"
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Configuration notes & quirks (sanitized)
+      description: Mention compositor, required env vars, resolution hooks, or known limitations.
+    validations:
+      required: true
