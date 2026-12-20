@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)}"
+OUT_DIR="${2:-$ROOT_DIR/dist}"
+TOOLS_DIR="${TOOLS_DIR:-$ROOT_DIR/target/appimage-tools}"
+WORK_DIR="$(mktemp -d)"
+APPDIR="$WORK_DIR/SplitGames.AppDir"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+mkdir -p "$OUT_DIR" "$TOOLS_DIR" "$APPDIR/usr/bin" "$APPDIR/usr/lib/splitgames"
+
+QMAKE_BIN="$(command -v qmake6 || true)"
+[ -z "$QMAKE_BIN" ] && [ -x /usr/lib/qt6/bin/qmake6 ] && QMAKE_BIN=/usr/lib/qt6/bin/qmake6
+if [ -z "$QMAKE_BIN" ]; then
+  echo "ERROR: qmake6 not found." >&2
+  exit 1
+fi
+
+QT_QML_DIR="$("$QMAKE_BIN" -query QT_INSTALL_QML)"
+QT_PLUGINS_DIR="$("$QMAKE_BIN" -query QT_INSTALL_PLUGINS)"
+
+# 1) Release ikilileri zaten hazir degilse derle
+if [ ! -x "$ROOT_DIR/target/release/split-gui" ] || [ ! -x "$ROOT_DIR/target/release/splitgames" ]; then
+  (
+    cd "$ROOT_DIR"
+    cargo build --release -p split-cli -p split-backdrop -p split-tui -p split-net
+    cargo build --release -p split-gui
+  )
+fi
+
+# 2) AppImage araclarini indir ve FUSE'suz extract et (CI uyumlu)
+fetch_and_extract() {
+  local name="$1" url="$2"
+  local dir="$TOOLS_DIR/$name"
+  if [ ! -d "$dir" ]; then
+    local img="$TOOLS_DIR/${name}.AppImage"
+    curl -fsSL -o "$img" "$url"
+    chmod +x "$img"
+    (
+      cd "$TOOLS_DIR"
+      rm -rf squashfs-root
+      "$img" --appimage-extract >/dev/null
+      mv squashfs-root "$dir"
+      rm -f "$img"
+    )
+  fi
+}
+
+fetch_and_extract "linuxdeploy" \
+  "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+fetch_and_extract "linuxdeploy-plugin-qt" \
+  "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
+fetch_and_extract "appimagetool" \
+  "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+
+# 3) Desktop + icon hazirla (orijinal repo dosyalarini degistirme)
+DESKTOP_TMP="$WORK_DIR/split-gui.desktop"
+cp "$ROOT_DIR/desktop/split-gui.desktop" "$DESKTOP_TMP"
+
+install -m 0755 "$ROOT_DIR/target/release/split-gui" "$APPDIR/usr/bin/split-gui-rs"
+install -m 0755 "$ROOT_DIR/target/release/splitgames" "$APPDIR/usr/bin/splitgames"
+install -m 0755 "$ROOT_DIR/target/release/split-backdrop" "$APPDIR/usr/bin/split-backdrop"
+install -m 0755 "$ROOT_DIR/target/release/split-tui" "$APPDIR/usr/bin/split-tui"
+
+# 4) Qt 6 + Wayland + QML bagimliliklarini linuxdeploy ile topla
+export PATH="$TOOLS_DIR/linuxdeploy-plugin-qt/usr/bin:$PATH"
+export QMAKE="$QMAKE_BIN"
+export QML_SOURCES_PATHS="$ROOT_DIR/crates/split-gui/qml"
+export EXTRA_PLATFORM_PLUGINS="libqwayland-egl.so;libqwayland-generic.so"
+export DISABLE_COPYRIGHT_FILES_DEPLOYMENT=1
+export NO_STRIP=1
+
+"$TOOLS_DIR/linuxdeploy/usr/bin/linuxdeploy" \
+  --appdir "$APPDIR" \
+  --executable "$APPDIR/usr/bin/split-gui-rs" \
+  --executable "$APPDIR/usr/bin/splitgames" \
+  --executable "$APPDIR/usr/bin/split-backdrop" \
+  --executable "$APPDIR/usr/bin/split-tui" \
+  --desktop-file "$DESKTOP_TMP" \
+  --icon-file "$ROOT_DIR/assets/icons/split-gui-256.png" \
+  --icon-filename "split-gui" \
+  --plugin qt
+
+# 5) Kirigami + org.kde.desktop + Wayland eklentilerinin eksiksiz geldigini garanti et
+copy_qml_mod() {
+  local rel="$1"
+  if [ -d "$QT_QML_DIR/$rel" ] && [ ! -d "$APPDIR/usr/qml/$rel" ]; then
+    mkdir -p "$APPDIR/usr/qml/$(dirname "$rel")"
+    cp -a "$QT_QML_DIR/$rel" "$APPDIR/usr/qml/$rel"
+  fi
+}
+for mod in \
+  org/kde/kirigami \
+  org/kde/desktop \
+  org/kde/qqc2desktopstyle \
+  org/kde/sonnet \
+  org/kde/iconstheme \
+  QtQml/Models \
+  QtQuick/Dialogs; do
+  copy_qml_mod "$mod"
+done
+
+for pdir in \
+  wayland-decoration-client \
+  wayland-graphics-integration-client \
+  wayland-shell-integration \
+  kf6/kirigami \
+  iconengines \
+  imageformats; do
+  if [ -d "$QT_PLUGINS_DIR/$pdir" ] && [ ! -d "$APPDIR/usr/plugins/$pdir" ]; then
+    mkdir -p "$APPDIR/usr/plugins/$(dirname "$pdir")"
+    cp -a "$QT_PLUGINS_DIR/$pdir" "$APPDIR/usr/plugins/$pdir"
+  fi
+done
+
+if [ ! -d "$APPDIR/usr/qml/org/kde/kirigami" ]; then
+  echo "ERROR: org.kde.kirigami QML module missing from AppDir!" >&2
+  exit 1
+fi
+
+# Ekstra kopyalanan KDE eklentilerinin .so bagimliliklarini linuxdeploy ile tekrar coz
+mapfile -t EXTRA_SOS < <(find "$APPDIR/usr/qml/org/kde" "$APPDIR/usr/plugins" -name '*.so' -type f 2>/dev/null || true)
+if [ "${#EXTRA_SOS[@]}" -gt 0 ]; then
+  LD_ARGS=()
+  for so in "${EXTRA_SOS[@]}"; do
+    LD_ARGS+=(--library "$so")
+  done
+  "$TOOLS_DIR/linuxdeploy/usr/bin/linuxdeploy" --appdir "$APPDIR" "${LD_ARGS[@]}" >/dev/null || true
+fi
+
+# 6) 21 multicall symlink
+MULTICALL_LINKS=(
+  split-run split-wrap split-tile split-stop split-audio split-chord
+  split-add split-register split-remove split-upgrade split-handler
+  split-handler.py split-steam-shortcut split-emu-cfg split-modpack
+  split-recipe split-deps split-stream split-remote split-backup split-pad
+)
+for link in "${MULTICALL_LINKS[@]}"; do
+  ln -sfn splitgames "$APPDIR/usr/bin/$link"
+done
+
+# 7) Opt-in root yardimcilari ve referans sistem dosyalari
+install -m 0755 "$ROOT_DIR/target/release/split-netexec" "$APPDIR/usr/lib/splitgames/split-netexec"
+install -m 0755 "$ROOT_DIR/target/release/split-lan-relay" "$APPDIR/usr/lib/splitgames/split-lan-relay"
+install -m 0755 "$ROOT_DIR/system/sbin/split-net-setup" "$APPDIR/usr/lib/splitgames/split-net-setup"
+install -m 0755 "$ROOT_DIR/system/sbin/split-net-diag" "$APPDIR/usr/lib/splitgames/split-net-diag"
+cp -a "$ROOT_DIR/system" "$APPDIR/usr/lib/splitgames/system"
+install -m 0644 "$ROOT_DIR/assets/icons/split-gui.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/split-gui.svg"
+
+# 8) Ozel AppRun (CLI/TUI'da LD_LIBRARY_PATH sizintisi yok; GUI'de Qt/QML yollari izole)
+cat <<'APPRUN' > "$APPDIR/AppRun"
+#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+export PATH="$HERE/usr/bin:$PATH"
+
+case "${1:-}" in
+  --cli)
+    shift
+    exec "$HERE/usr/bin/splitgames" "$@"
+    ;;
+  --tui)
+    shift
+    exec "$HERE/usr/bin/split-tui" "$@"
+    ;;
+  --extract-net)
+    DEST="${2:-./splitgames-net}"
+    mkdir -p "$DEST"
+    cp -a "$HERE/usr/lib/splitgames/." "$DEST/"
+    echo "Extracted split-net helpers to $DEST"
+    echo "Install root helpers manually with:"
+    echo "  sudo install -o root -g root -m 0755 $DEST/split-netexec /usr/local/sbin/split-netexec"
+    echo "  sudo install -o root -g root -m 0755 $DEST/split-lan-relay /usr/local/sbin/split-lan-relay"
+    exit 0
+    ;;
+esac
+
+export SPLIT_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export QT_PLUGIN_PATH="$HERE/usr/plugins"
+export QT_QPA_PLATFORM_PLUGIN_PATH="$HERE/usr/plugins/platforms"
+export QML_IMPORT_PATH="$HERE/usr/qml"
+export QML2_IMPORT_PATH="$HERE/usr/qml"
+if [ -z "${QT_QUICK_CONTROLS_STYLE:-}" ]; then
+  if [ -d "$HERE/usr/qml/org/kde/desktop" ]; then
+    export QT_QUICK_CONTROLS_STYLE="org.kde.desktop"
+  else
+    export QT_QUICK_CONTROLS_STYLE="Fusion"
+  fi
+fi
+
+exec "$HERE/usr/bin/split-gui-rs" "$@"
+APPRUN
+chmod 0755 "$APPDIR/AppRun"
+
+# 9) Kasim 2026 appimagetool 0700 izinlerini reddeder
+chmod -R a+rX "$APPDIR"
+
+APPIMAGE_NAME="SplitGames-${VERSION}-x86_64.AppImage"
+ARCH=x86_64 "$TOOLS_DIR/appimagetool/usr/bin/appimagetool" \
+  --no-appstream \
+  --comp zstd \
+  "$APPDIR" \
+  "$OUT_DIR/$APPIMAGE_NAME"
+
+chmod 0755 "$OUT_DIR/$APPIMAGE_NAME"
+echo "OK: $OUT_DIR/$APPIMAGE_NAME"

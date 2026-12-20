@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,26 +19,32 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - name: Install Qt 6 and Kirigami dependencies
+      - name: Install Qt 6, Kirigami, and AppImage dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libgl-dev libxkbcommon-dev libwayland-dev \
+            build-essential cmake pkg-config curl file patchelf \
+            libgl-dev libxkbcommon-dev libwayland-dev libzstd-dev \
             qmake6 qt6-base-dev qt6-base-dev-tools qt6-declarative-dev \
             qt6-declarative-dev-tools qt6-svg-dev \
             libkirigami-dev qml6-module-org-kde-kirigami qml6-module-org-kde-desktop \
             qml6-module-qtquick-controls qml6-module-qtquick-layouts \
             qml6-module-qtquick-window qml6-module-qtquick-dialogs \
-            qml6-module-qtquick-templates qml6-module-qtqml-workerscript qml6-module-qtqml-models
+            qml6-module-qtquick-templates qml6-module-qtqml-workerscript \
+            qml6-module-qtqml-models
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
         run: |
           cargo build --release -p split-cli -p split-backdrop -p split-tui -p split-net
           cargo build --release -p split-gui
-      - name: Package tarball and SHA256SUMS
+      - name: Package tarball and AppImage
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          PKG="splitgames-${TAG}-x86_64-unknown-linux-gnu"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-dev"
+          fi
+          PKG="splitgames-${TAG}-linux-x86_64"
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}/bin" "${STAGE}/assets/icons" "${STAGE}/desktop"
           install -m 0755 target/release/splitgames "${STAGE}/bin/splitgames"
@@ -53,12 +60,34 @@ jobs:
           install -m 0644 README.md SECURITY.md "${STAGE}/"
           [ -f LICENSE ] && install -m 0644 LICENSE "${STAGE}/LICENSE" || true
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS)
+
+          ./scripts/build-appimage.sh "${TAG}" dist
+
+          (cd dist && sha256sum "${PKG}.tar.gz" "SplitGames-${TAG}-x86_64.AppImage" > SHA256SUMS)
+          ls -lh dist/
+      - name: Smoke test AppImage (extract-and-run)
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+          APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen ./dist/SplitGames-*-x86_64.AppImage --smoke
+          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/SplitGames-*-x86_64.AppImage --cli --version
+      - name: Upload workflow artifacts (manual run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: splitgames-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.AppImage
+            dist/SHA256SUMS
       - name: Publish GitHub Release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
+            dist/*.AppImage
             dist/SHA256SUMS
