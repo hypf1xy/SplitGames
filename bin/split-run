@@ -795,7 +795,17 @@ try:
             lower_str = ":".join(safe_ovl_arg(d, ovl_ldir, f"L{k}") for k, d in enumerate(lowers))
             up_arg = safe_ovl_arg(upperdir, ovl_ldir, "U")
             wk_arg = safe_ovl_arg(wrk, ovl_ldir, "W")
-            subprocess.run(["fuse-overlayfs", "-o", f"lowerdir={lower_str}", "-o", f"upperdir={up_arg}", "-o", f"workdir={wk_arg}", mnt], check=True)
+            _ovl_r = subprocess.run(["fuse-overlayfs", "-o", f"lowerdir={lower_str}", "-o", f"upperdir={up_arg}", "-o", f"workdir={wk_arg}", mnt], capture_output=True, text=True, check=False)
+            if _ovl_r.returncode != 0:
+                _has_colon = any(":" in os.path.realpath(d) for d in lowers + [upperdir, wrk])
+                if _has_colon:
+                    raise RuntimeError(
+                        "fuse-overlayfs failed on a path containing ':' "
+                        "(older fuse-overlayfs splits realpath on ':'). "
+                        "Upgrade fuse-overlayfs (>= 1.18 recommended), rename the directory, or set no_overlay=true. "
+                        f"stderr: {_ovl_r.stderr.strip()}"
+                    )
+                raise RuntimeError(f"fuse-overlayfs mount failed (rc={_ovl_r.returncode}): {_ovl_r.stderr.strip()}")
             exe_mnt = os.path.join(mnt, rel_exe)
             cwd_mnt = os.path.dirname(exe_mnt)
 
