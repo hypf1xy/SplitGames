@@ -146,16 +146,64 @@ if [ ! -d "$APPDIR/usr/qml/org/kde/kirigami" ]; then
   exit 1
 fi
 
-# Eklenen QML/plugin dizinlerinin yalnizca bagimliliklarini coz (eklentileri usr/lib'e kopyalama)
-DEP_DIRS=()
-for d in "$APPDIR/usr/qml/org/kde" "$APPDIR/usr/plugins"; do
-  if [ -d "$d" ] && [ -n "$(find "$d" -name '*.so*' -type f -print -quit)" ]; then
-    DEP_DIRS+=(--deploy-deps-only "$d")
-  fi
-done
-if [ "${#DEP_DIRS[@]}" -gt 0 ]; then
-  "$TOOLS_DIR/linuxdeploy/usr/bin/linuxdeploy" --appdir "$APPDIR" "${DEP_DIRS[@]}"
+# linuxdeploy --deploy-deps-only recursive DEGIL; .so iceren TUM alt klasorleri tek tek ver
+mapfile -t DEP_SUBDIRS < <(
+  find "$APPDIR/usr/qml" "$APPDIR/usr/plugins" -type f \( -name '*.so' -o -name '*.so.*' \) -printf '%h\n' 2>/dev/null | sort -u
+)
+if [ "${#DEP_SUBDIRS[@]}" -gt 0 ]; then
+  DEP_ARGS=()
+  for d in "${DEP_SUBDIRS[@]}"; do
+    DEP_ARGS+=(--deploy-deps-only "$d")
+  done
+  echo "Deploying dependencies recursively for ${#DEP_SUBDIRS[@]} QML/plugin subdirectory(ies)..."
+  "$TOOLS_DIR/linuxdeploy/usr/bin/linuxdeploy" --appdir "$APPDIR" "${DEP_ARGS[@]}"
 fi
+
+# Kati denetim: hicbir .so 'not found' vermemeli ve hicbir Qt6/KF6/Kirigami/ICU host /usr/lib'den gelmemeli
+python3 - "$APPDIR" <<'AUDIT'
+import os, re, subprocess, sys
+from pathlib import Path
+
+appdir = Path(sys.argv[1]).resolve()
+lib_dir = str((appdir / "usr" / "lib").resolve()) + os.sep
+env = os.environ.copy()
+env["LD_LIBRARY_PATH"] = str((appdir / "usr" / "lib").resolve())
+
+targets = []
+for sub in ("usr/bin", "usr/qml", "usr/plugins", "usr/lib"):
+    base = appdir / sub
+    if not base.is_dir():
+        continue
+    for p in sorted(base.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        if sub == "usr/bin" or p.name.endswith(".so") or ".so." in p.name:
+            targets.append(p)
+
+sensitive = re.compile(r"^(libQt6|libKF6|libKirigami|libicu)")
+errors = []
+for t in targets:
+    res = subprocess.run(["ldd", str(t)], env=env, text=True, capture_output=True)
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if "not found" in s:
+            errors.append(f"{t.relative_to(appdir)}: {s}")
+        elif "=>" in s:
+            left, right = s.split("=>", 1)
+            soname = left.strip()
+            rpath = right.strip().split(" ", 1)[0]
+            if sensitive.match(soname) and rpath.startswith("/") and not rpath.startswith(lib_dir):
+                errors.append(f"{t.relative_to(appdir)}: LEAKED {soname} -> {rpath}")
+
+if errors:
+    print("ERROR: AppDir library audit failed:", file=sys.stderr)
+    for e in errors[:80]:
+        print("  " + e, file=sys.stderr)
+    if len(errors) > 80:
+        print(f"  ... ({len(errors) - 80} more)", file=sys.stderr)
+    sys.exit(1)
+print(f"OK: Audited {len(targets)} ELF/plugin file(s); zero missing or leaked Qt6/KF6/Kirigami/ICU libs.")
+AUDIT
 
 # 6) 21 multicall symlink
 MULTICALL_LINKS=(
@@ -211,6 +259,9 @@ export QT_PLUGIN_PATH="$HERE/usr/plugins"
 export QT_QPA_PLATFORM_PLUGIN_PATH="$HERE/usr/plugins/platforms"
 export QML_IMPORT_PATH="$HERE/usr/qml"
 export QML2_IMPORT_PATH="$HERE/usr/qml"
+if [ "${SPLIT_KEEP_QT_THEME:-0}" != "1" ]; then
+  unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
+fi
 if [ -z "${QT_QUICK_CONTROLS_STYLE:-}" ]; then
   if [ -d "$HERE/usr/qml/org/kde/desktop" ]; then
     export QT_QUICK_CONTROLS_STYLE="org.kde.desktop"
