@@ -23,6 +23,9 @@ Kirigami.ApplicationWindow {
     property bool trayNotified: false
 
     SplitApp { id: appBackend }
+    GameListModel { id: sharedGameModel }
+    PadListModel { id: sharedPadModel }
+    ProfileListModel { id: sharedProfileModel }
 
     readonly property var palettes: ({
         system:   { bg: String(Kirigami.Theme.backgroundColor), bar: String(Kirigami.Theme.alternateBackgroundColor), side: String(Kirigami.Theme.backgroundColor), card: String(Kirigami.Theme.alternateBackgroundColor), hover: String(Kirigami.Theme.hoverColor), border: "#3a4152", accent: String(Kirigami.Theme.highlightColor), btn: String(Kirigami.Theme.highlightColor), txt: String(Kirigami.Theme.textColor), sub: "#9aa3b5" },
@@ -56,7 +59,7 @@ Kirigami.ApplicationWindow {
 
     onActiveChanged: syncGamepad()
     onVisibleChanged: syncGamepad()
-    Component.onCompleted: { logDrawer.opened = appBackend.logOpenDefault; syncGamepad() }
+    Component.onCompleted: { sharedGameModel.syncFromStore(); sharedPadModel.syncFromStore(); sharedProfileModel.syncFromStore(); libPage.syncFiltered(); logDrawer.opened = appBackend.logOpenDefault; syncGamepad() }
 
     onClosing: (close) => {
         appBackend.saveState(root.width, root.height, logDrawer.opened)
@@ -81,6 +84,9 @@ Kirigami.ApplicationWindow {
         function onPadNavAction(action) { if (!appBackend.anySessionRunning && root.pageIndex === 0 && root.active) libPage.handlePadNav(action) }
         function onAnySessionRunningChanged() { root.syncGamepad() }
         function onUiCfgJsonChanged() { if (!settingsPage.hasUnsavedChanges()) settingsPage.loadFromJson(appBackend.uiCfgJson) }
+        function onGamesModelUpdated() { sharedGameModel.syncFromStore(); libPage.syncFiltered() }
+        function onPadsModelUpdated() { sharedPadModel.syncFromStore() }
+        function onProfilesModelUpdated() { sharedProfileModel.syncFromStore() }
     }
 
     Timer { interval: 2500; running: !appBackend.smokeMode; repeat: true; onTriggered: appBackend.pollStatus() }
@@ -144,16 +150,16 @@ Kirigami.ApplicationWindow {
                     Controls.CheckBox { text: "Hide to tray on launch"; checked: appBackend.hideOnLaunch; onToggled: { appBackend.setSidebarToggles(checked, appBackend.minimizeOnClose, appBackend.padNav); root.syncGamepad() } }
                     Controls.CheckBox { text: "Minimize to tray on close"; checked: appBackend.minimizeOnClose; onToggled: appBackend.setSidebarToggles(appBackend.hideOnLaunch, checked, appBackend.padNav) }
                     Controls.CheckBox { text: "Gamepad UI navigation"; checked: appBackend.padNav; onToggled: { appBackend.setSidebarToggles(appBackend.hideOnLaunch, appBackend.minimizeOnClose, checked); root.syncGamepad() } }
-                    Text { Layout.leftMargin: 4; Layout.topMargin: 4; text: "v1.0 · CXX-Qt 0.10"; color: root.pal.sub; font.pixelSize: 11 }
+                    Text { Layout.leftMargin: 4; Layout.topMargin: 4; text: "v3.2 · CXX-Qt 0.10"; color: root.pal.sub; font.pixelSize: 11 }
                 }
             }
 
             StackLayout {
                 Layout.fillWidth: true; Layout.fillHeight: true; currentIndex: root.pageIndex
-                LibraryPage  { id: libPage;      backend: appBackend; pal: root.pal; rootWin: root }
-                EditorPage   { id: editorPage;   backend: appBackend; pal: root.pal; rootWin: root }
-                ManagerPage  { id: mgrPage;      backend: appBackend; pal: root.pal; rootWin: root }
-                PadsPage     { id: padsPage;     backend: appBackend; pal: root.pal; rootWin: root }
+                LibraryPage  { id: libPage;      backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
+                EditorPage   { id: editorPage;   backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
+                ManagerPage  { id: mgrPage;      backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
+                PadsPage     { id: padsPage;     backend: appBackend; padModel: sharedPadModel; profileModel: sharedProfileModel; pal: root.pal; rootWin: root }
                 SystemPage   { id: sysPage;      backend: appBackend; pal: root.pal; rootWin: root }
                 SettingsPage { id: settingsPage; backend: appBackend; pal: root.pal; rootWin: root }
             }

@@ -3,6 +3,7 @@ import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Dialogs as Dialogs
 import QtQuick.Layouts
+import io.splitgames.ui
 
 Item {
     id: mgr
@@ -22,7 +23,7 @@ Item {
     property string msgBody: ""
     property string pendingPathOrSlug: ""
 
-    readonly property var gamesList: { try { const a = JSON.parse(mgr.backend.gamesJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
+    required property GameListModel gameModel
     readonly property var lutrisAll: { try { const a = JSON.parse(mgr.backend.lutrisJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
     readonly property var lutrisFiltered: { const q = edLsearch.text.trim().toLowerCase(); return q ? lutrisAll.filter(r => r.name.toLowerCase().indexOf(q) >= 0 || r.slug.toLowerCase().indexOf(q) >= 0) : lutrisAll }
     readonly property var runnersList: { try { const a = JSON.parse(mgr.backend.runnersJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
@@ -30,10 +31,10 @@ Item {
     readonly property var handlersList: { try { const a = JSON.parse(mgr.backend.handlersJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
 
     function showMsg(t, b) { msgTitle = t; msgBody = b; infoDlg.open() }
-    function hasGameSlug(sg) { for (let i = 0; i < gamesList.length; i++) if (gamesList[i].slug === sg) return true; return false }
+    function hasGameSlug(sg) { void mgr.gameModel.count; return mgr.gameModel.hasSlug(sg) }
     function toggleMgrSlug(sg) { const c = selMgrSlugs.slice(); const ix = c.indexOf(sg); if (ix >= 0) c.splice(ix, 1); else c.push(sg); selMgrSlugs = c }
-    function toolSlug() { const i = cbToolSlug.currentIndex; return (i >= 0 && i < gamesList.length) ? gamesList[i].slug : "" }
-    function mpSlug() { const i = cbMpSlug.currentIndex; return (i >= 0 && i < gamesList.length) ? gamesList[i].slug : "" }
+    function toolSlug() { return mgr.gameModel.slugAt(cbToolSlug.currentIndex) }
+    function mpSlug() { return mgr.gameModel.slugAt(cbMpSlug.currentIndex) }
     function refreshPlugins() {
         const sg = mpSlug()
         if (!sg) { pluginsList = []; return }
@@ -165,21 +166,24 @@ RowLayout { spacing: 4; Controls.ComboBox { id: cbAddDbus; model: ["auto", "isol
                                     RowLayout { anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8; Text { Layout.preferredWidth: 30; text: "✓"; color: mgr.pal.txt; font.bold: true } Text { Layout.fillWidth: true; text: "Game"; color: mgr.pal.txt; font.bold: true; font.pixelSize: 12 } Text { Layout.fillWidth: true; text: "Slug"; color: mgr.pal.txt; font.bold: true; font.pixelSize: 12 } Text { Layout.preferredWidth: 90; text: "Type"; color: mgr.pal.txt; font.bold: true; font.pixelSize: 12 } Text { Layout.preferredWidth: 120; text: "System / Prefix"; color: mgr.pal.txt; font.bold: true; font.pixelSize: 12 } Text { Layout.preferredWidth: 120; text: "Overlay Saves"; color: mgr.pal.txt; font.bold: true; font.pixelSize: 12 } }
                                 }
                                 ListView {
-                                    Layout.fillWidth: true; Layout.fillHeight: true; clip: true; model: mgr.gamesList
+                                    Layout.fillWidth: true; Layout.fillHeight: true; clip: true; model: mgr.gameModel
                                     delegate: Rectangle {
                                         id: gameRow
-                                        required property int index; required property var modelData
-                                        readonly property bool picked: mgr.selMgrSlugs.indexOf(modelData.slug) >= 0
-                                        readonly property var du: mgr.diskUsage[modelData.slug] || { app: "-", saves: "-" }
+                                        required property int index
+                                        required property string slug
+                                        required property string gameName
+                                        required property bool isNative
+                                        readonly property bool picked: mgr.selMgrSlugs.indexOf(gameRow.slug) >= 0
+                                        readonly property var du: mgr.diskUsage[gameRow.slug] || { app: "-", saves: "-" }
                                         width: ListView.view.width; height: 30
                                         color: picked ? mgr.pal.btn : (index % 2 === 1 ? mgr.pal.card : mgr.pal.bar)
-                                        MouseArea { anchors.fill: parent; onClicked: mgr.toggleMgrSlug(gameRow.modelData.slug) }
+                                        MouseArea { anchors.fill: parent; onClicked: mgr.toggleMgrSlug(gameRow.slug) }
                                         RowLayout {
                                             anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
                                             Text { Layout.preferredWidth: 30; text: gameRow.picked ? "☑" : "☐"; color: mgr.pal.txt }
-                                            Text { Layout.fillWidth: true; text: gameRow.modelData.name; color: mgr.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                                            Text { Layout.fillWidth: true; text: gameRow.modelData.slug; color: mgr.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                                            Text { Layout.preferredWidth: 90; text: gameRow.modelData.native ? "Native" : "Proton"; color: mgr.pal.txt; font.pixelSize: 12 }
+                                            Text { Layout.fillWidth: true; text: gameRow.gameName; color: mgr.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+                                            Text { Layout.fillWidth: true; text: gameRow.slug; color: mgr.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+                                            Text { Layout.preferredWidth: 90; text: gameRow.isNative ? "Native" : "Proton"; color: mgr.pal.txt; font.pixelSize: 12 }
                                             Text { Layout.preferredWidth: 120; text: gameRow.du.app; color: mgr.pal.txt; font.pixelSize: 12 }
                                             Text { Layout.preferredWidth: 120; text: gameRow.du.saves; color: mgr.pal.txt; font.pixelSize: 12 }
                                         }
@@ -243,7 +247,7 @@ RowLayout { spacing: 4; Controls.ComboBox { id: cbAddDbus; model: ["auto", "isol
                         RowLayout {
                             Layout.fillWidth: true; spacing: 6
                             Controls.Label { text: "Game:" }
-                            Controls.ComboBox { id: cbMpSlug; Layout.fillWidth: true; model: mgr.gamesList.map(g => g.name + " (" + g.slug + ")"); onActivated: mgr.refreshPlugins() }
+                            Controls.ComboBox { id: cbMpSlug; Layout.fillWidth: true; model: mgr.gameModel; textRole: "displayLabel"; onActivated: mgr.refreshPlugins() }
                             Controls.Button { text: "Enable BepInEx"; onClicked: { if (mgr.mpSlug()) { mgr.rootWin.openGuiLog(); mgr.backend.runToolAction("Enable BepInEx", ["split-modpack", "--enable-bepinex", mgr.mpSlug()]) } } }
                             Controls.Button { text: "Install Plugin"; onClicked: { if (mgr.mpSlug()) { mgr.dlgMode = "plugin"; openFileDlg.nameFilters = ["Plugins (*.zip *.dll)", "All (*)"]; openFileDlg.currentFolder = mgr.backend.homeUrl; openFileDlg.open() } } }
                             Controls.Button { text: "EOSLAN ON"; onClicked: { if (mgr.mpSlug()) { mgr.rootWin.openGuiLog(); mgr.backend.runToolAction("EOSLAN on", ["split-modpack", "--set-eoslan-env", mgr.mpSlug(), "on"]) } } }
@@ -279,7 +283,7 @@ RowLayout { spacing: 4; Controls.ComboBox { id: cbAddDbus; model: ["auto", "isol
                     GridLayout {
                         width: parent.width - 32; x: 16; y: 16; columns: 2; columnSpacing: 14; rowSpacing: 12
                         Controls.Label { text: "Target Game:" }
-                        Controls.ComboBox { id: cbToolSlug; Layout.fillWidth: true; model: mgr.gamesList.map(g => g.name + " (" + g.slug + ")") }
+                        Controls.ComboBox { id: cbToolSlug; Layout.fillWidth: true; model: mgr.gameModel; textRole: "displayLabel" }
                         Controls.Label { text: "Steam Shortcut:" }
                         RowLayout {
                             Layout.fillWidth: true; spacing: 6

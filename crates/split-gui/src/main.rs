@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod bridge;
+pub mod models;
 mod gamepad;
 mod ipc;
 mod runner;

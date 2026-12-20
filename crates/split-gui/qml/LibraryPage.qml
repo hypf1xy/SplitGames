@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Layouts
+import io.splitgames.ui
 
 Item {
     id: lib
@@ -15,44 +16,38 @@ Item {
     property bool selGamescope: true
     property bool selNetns: false
     property bool selDebug: false
+    required property GameListModel gameModel
     property string lastSlug: ""
 
-    readonly property var allGames: {
-        try { const a = JSON.parse(lib.backend.gamesJson || "[]"); return Array.isArray(a) ? a : [] }
-        catch (e) { return [] }
-    }
+    GameListModel { id: filteredGamesModel }
+    function syncFiltered() { filteredGamesModel.syncFromStore() }
+
     readonly property var monitors: {
         try { const a = JSON.parse(lib.backend.monitorsJson || "[]"); return Array.isArray(a) ? a : [] }
         catch (e) { return [] }
     }
-    readonly property var filteredGames: {
-        const q = searchEdit.text.trim().toLowerCase()
-        if (!q) return allGames
-        return allGames.filter(g => g.name.toLowerCase().indexOf(q) >= 0 || g.slug.toLowerCase().indexOf(q) >= 0)
-    }
-    readonly property var selectedGame: {
-        for (let i = 0; i < allGames.length; i++) {
-            if (allGames[i].slug === lib.backend.selectedSlug) return allGames[i]
-        }
-        return null
+    readonly property int selectedRow: {
+        void lib.gameModel.count
+        return lib.gameModel.indexOfSlug(lib.backend.selectedSlug)
     }
 
     function syncControlsFromSelected() {
-        const g = selectedGame
-        if (!g) return
-        if (g.slug === lastSlug) return
-        lastSlug = g.slug
-        selPlayers = g.players || 2
-        selVert = !!g.vertical_2p
-        selForceSplit = !!g.single_monitor_split
+        const row = lib.selectedRow
+        if (row < 0) return
+        const sg = lib.gameModel.slugAt(row)
+        if (sg === lastSlug) return
+        lastSlug = sg
+        selPlayers = lib.gameModel.playersAt(row) || 2
+        selVert = lib.gameModel.vertical2pAt(row)
+        selForceSplit = lib.gameModel.singleMonitorSplitAt(row)
         selGamescope = lib.backend.defaultUseGamescope
-        selNetns = !!g.netns
+        selNetns = lib.gameModel.netnsAt(row)
         layoutPreview.clearPick()
         lib.backend.updatePreview(selPlayers, selVert, selForceSplit)
     }
 
     function doLaunch() {
-        if (!selectedGame) return
+        if (lib.selectedRow < 0) return
         lib.backend.launchSelected(
             selPlayers, selVert, selForceSplit, selGamescope, selNetns,
             cbDbus.currentText, cbWl.currentText, cbDev.currentText, cbWm.currentText,
@@ -61,13 +56,12 @@ Item {
     }
 
     function handlePadNav(act) {
-        if (searchEdit.activeFocus || filteredGames.length === 0) return
-        let curIdx = 0
-        for (let i = 0; i < filteredGames.length; i++) {
-            if (filteredGames[i].slug === lib.backend.selectedSlug) { curIdx = i; break }
-        }
-        if (act === "right") lib.backend.selectGame(filteredGames[(curIdx + 1) % filteredGames.length].slug)
-        else if (act === "left") lib.backend.selectGame(filteredGames[(curIdx - 1 + filteredGames.length) % filteredGames.length].slug)
+        const n = filteredGamesModel.count
+        if (searchEdit.activeFocus || n === 0) return
+        const cur = filteredGamesModel.indexOfSlug(lib.backend.selectedSlug)
+        const curIdx = cur >= 0 ? cur : 0
+        if (act === "right") lib.backend.selectGame(filteredGamesModel.slugAt((curIdx + 1) % n))
+        else if (act === "left") lib.backend.selectGame(filteredGamesModel.slugAt((curIdx - 1 + n) % n))
         else if (act === "up") { selPlayers = Math.min(4, selPlayers + 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit) }
         else if (act === "down") { selPlayers = Math.max(1, selPlayers - 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit) }
         else if (act === "layout" && selPlayers === 2) { selVert = !selVert; lib.backend.updatePreview(selPlayers, selVert, selForceSplit) }
@@ -76,7 +70,7 @@ Item {
         else if (act === "confirm") doLaunch()
     }
 
-    onSelectedGameChanged: syncControlsFromSelected()
+    onSelectedRowChanged: syncControlsFromSelected()
     Component.onCompleted: syncControlsFromSelected()
 
     RowLayout {
@@ -94,6 +88,7 @@ Item {
                 id: searchEdit
                 Layout.fillWidth: true
                 placeholderText: "Search games..."
+                onTextChanged: filteredGamesModel.setFilter(text)
             }
 
             GridView {
@@ -103,27 +98,36 @@ Item {
                 clip: true
                 cellWidth: 208
                 cellHeight: 332
-                model: lib.filteredGames
+                model: filteredGamesModel
 
                 delegate: Item {
                     id: cardSlot
-                    required property var modelData
+                    required property string slug
+                    required property string gameName
+                    required property bool isNative
+                    required property bool netns
+                    required property bool hasGb
+                    required property bool hasEos
+                    required property bool running
+                    required property int pids
+                    required property string artUrl
+                    required property string artKind
                     width: grid.cellWidth
                     height: grid.cellHeight
 
                     GameCard {
                         anchors.centerIn: parent
-                        slug: cardSlot.modelData.slug
-                        gameName: cardSlot.modelData.name
-                        isNative: cardSlot.modelData.native
-                        hasNetns: cardSlot.modelData.netns
-                        hasGb: cardSlot.modelData.goldberg_mode !== "none"
-                        hasEos: cardSlot.modelData.eos_mode !== "none"
-                        running: cardSlot.modelData.running
-                        pids: cardSlot.modelData.pids
-                        artUrl: cardSlot.modelData.art_url
-                        artKind: cardSlot.modelData.art_kind
-                        selected: lib.backend.selectedSlug === cardSlot.modelData.slug
+                        slug: cardSlot.slug
+                        gameName: cardSlot.gameName
+                        isNative: cardSlot.isNative
+                        hasNetns: cardSlot.netns
+                        hasGb: cardSlot.hasGb
+                        hasEos: cardSlot.hasEos
+                        running: cardSlot.running
+                        pids: cardSlot.pids
+                        artUrl: cardSlot.artUrl
+                        artKind: cardSlot.artKind
+                        selected: lib.backend.selectedSlug === cardSlot.slug
                         pal: lib.pal
                         onClicked: (sg) => lib.backend.selectGame(sg)
                     }
@@ -173,7 +177,7 @@ Item {
 
                     Text {
                         Layout.fillWidth: true
-                        text: lib.selectedGame ? lib.selectedGame.name : "Select a game"
+                        text: { void lib.gameModel.count; return lib.selectedRow >= 0 ? lib.gameModel.nameAt(lib.selectedRow) : "Select a game" }
                         color: "#f4f7fc"
                         font.pixelSize: 17
                         font.bold: true
@@ -186,11 +190,8 @@ Item {
                         font.pixelSize: 11
                         wrapMode: Text.WordWrap
                         text: {
-                            const g = lib.selectedGame
-                            if (!g) return "-"
-                            const mode = g.native ? ("Native (" + g.arch + ")") : g.proton
-                            const aid = g.steam_appid ? String(g.steam_appid) : "-"
-                            return mode + " · AppID: " + aid + "\n" + g.exe
+                            void lib.gameModel.count
+                            return lib.gameModel.detailTextAt(lib.selectedRow)
                         }
                     }
 
@@ -349,7 +350,7 @@ Item {
                         Layout.preferredHeight: 40
                         text: "LAUNCH"
                         highlighted: true
-                        enabled: !!lib.selectedGame
+                        enabled: lib.selectedRow >= 0
                         onClicked: lib.doLaunch()
                     }
 

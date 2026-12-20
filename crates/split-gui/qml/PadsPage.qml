@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Layouts
+import io.splitgames.ui
 
 Item {
     id: padsPage
@@ -13,19 +14,13 @@ Item {
     property int curProfRow: -1
     property alias padTestChecked: cbPadTest.checked
 
-    readonly property var padsList: {
-        try { const a = JSON.parse(padsPage.backend.padsJson || "[]"); return Array.isArray(a) ? a : [] }
-        catch (e) { return [] }
-    }
-    readonly property var profsList: {
-        try { const a = JSON.parse(padsPage.backend.profilesJson || "[]"); return Array.isArray(a) ? a : [] }
-        catch (e) { return [] }
-    }
+    required property PadListModel padModel
+    required property ProfileListModel profileModel
 
     Connections {
         target: padsPage.backend
         function onSelectedPadRowChanged() {
-            if (padsPage.backend.selectedPadRow >= 0 && padsPage.backend.selectedPadRow < padsPage.padsList.length) {
+            if (padsPage.backend.selectedPadRow >= 0 && padsPage.backend.selectedPadRow < padsPage.padModel.count) {
                 padsPage.curPadRow = padsPage.backend.selectedPadRow
             }
         }
@@ -79,11 +74,15 @@ Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
-                    model: padsPage.padsList
+                    model: padsPage.padModel
                     delegate: Rectangle {
                         id: padRow
                         required property int index
-                        required property var modelData
+                        required property string name
+                        required property string event
+                        required property string jsText
+                        required property string phys
+                        required property string uniq
                         width: ListView.view.width
                         height: 30
                         color: padsPage.curPadRow === index ? padsPage.pal.btn : (index % 2 === 1 ? padsPage.pal.card : padsPage.pal.bar)
@@ -91,11 +90,11 @@ Item {
                         RowLayout {
                             anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
                             Text { Layout.preferredWidth: 46; text: String(padRow.index + 1); color: padsPage.pal.txt; font.pixelSize: 12 }
-                            Text { Layout.fillWidth: true; text: String(padRow.modelData.name || ""); color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.preferredWidth: 150; text: String(padRow.modelData.event || ""); color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.preferredWidth: 80; text: (Array.isArray(padRow.modelData.js) ? padRow.modelData.js.join(", ") : ""); color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.fillWidth: true; text: String(padRow.modelData.phys || ""); color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.preferredWidth: 110; text: String(padRow.modelData.uniq || ""); color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+                            Text { Layout.fillWidth: true; text: padRow.name; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+                            Text { Layout.preferredWidth: 150; text: padRow.event; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+                            Text { Layout.preferredWidth: 80; text: padRow.jsText; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+                            Text { Layout.fillWidth: true; text: padRow.phys; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+                            Text { Layout.preferredWidth: 110; text: padRow.uniq; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
                         }
                     }
                 }
@@ -150,20 +149,20 @@ Item {
             Controls.Button {
                 text: "Set SteamID64"
                 onClicked: {
-                    if (padsPage.curProfRow < 0 || padsPage.curProfRow >= padsPage.profsList.length) return
-                    const pr = padsPage.profsList[padsPage.curProfRow]
+                    if (padsPage.curProfRow < 0 || padsPage.curProfRow >= padsPage.profileModel.count) return
+                    const curSid = padsPage.profileModel.steamidAt(padsPage.curProfRow)
                     sidErrLbl.text = ""
-                    sidInput.text = pr.steamid === "-" ? "" : pr.steamid
-                    sidDialog.profName = pr.name
+                    sidInput.text = curSid === "-" ? "" : curSid
+                    sidDialog.profName = padsPage.profileModel.nameAt(padsPage.curProfRow)
                     sidDialog.open()
                 }
             }
             Controls.Button {
                 text: "Open Profile Folder"
                 onClicked: {
-                    if (padsPage.profsList.length === 0) return
-                    const idx = (padsPage.curProfRow >= 0 && padsPage.curProfRow < padsPage.profsList.length) ? padsPage.curProfRow : 0
-                    padsPage.backend.openPath(padsPage.profsList[idx].path)
+                    if (padsPage.profileModel.count === 0) return
+                    const idx = (padsPage.curProfRow >= 0 && padsPage.curProfRow < padsPage.profileModel.count) ? padsPage.curProfRow : 0
+                    padsPage.backend.openPath(padsPage.profileModel.pathAt(idx))
                 }
             }
         }
@@ -198,21 +197,24 @@ Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
-                    model: padsPage.profsList
+                    model: padsPage.profileModel
                     delegate: Rectangle {
                         id: profRow
                         required property int index
-                        required property var modelData
+                        required property string name
+                        required property string steamid
+                        required property string savesText
+                        required property string path
                         width: ListView.view.width
                         height: 30
                         color: padsPage.curProfRow === index ? padsPage.pal.btn : (index % 2 === 1 ? padsPage.pal.card : padsPage.pal.bar)
                         MouseArea { anchors.fill: parent; onClicked: padsPage.curProfRow = profRow.index }
                         RowLayout {
                             anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
-                            Text { Layout.preferredWidth: 120; text: profRow.modelData.name; color: padsPage.pal.txt; font.pixelSize: 12 }
-                            Text { Layout.preferredWidth: 170; text: profRow.modelData.steamid; color: padsPage.pal.txt; font.pixelSize: 12 }
-                            Text { Layout.fillWidth: true; text: (profRow.modelData.saves && profRow.modelData.saves.length > 0) ? profRow.modelData.saves.join(", ") : "-"; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.fillWidth: true; text: profRow.modelData.path; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideMiddle }
+                            Text { Layout.preferredWidth: 120; text: profRow.name; color: padsPage.pal.txt; font.pixelSize: 12 }
+                            Text { Layout.preferredWidth: 170; text: profRow.steamid; color: padsPage.pal.txt; font.pixelSize: 12 }
+                            Text { Layout.fillWidth: true; text: profRow.savesText; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+                            Text { Layout.fillWidth: true; text: profRow.path; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideMiddle }
                         }
                     }
                 }

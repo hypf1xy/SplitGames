@@ -84,7 +84,7 @@ Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
 1. **[x] Virtual Xbox 360 (`uinput`) + `/dev/input` whitelist isolation** (`split-pad` + opt-in `input_whitelist` in `split-wrap`)
    - Replace `/dev/null` bind-masking with clean per-slot `/dev/input` whitelisting.
    - Add optional per-player virtual Xbox 360 controller via `/dev/uinput` so DualSense/Switch/unusual pads behave uniformly as XInput and survive wireless sleep/reconnect without losing slots.
-2. **Replace JSON string props in `crates/split-gui/src/bridge.rs` (~1,000+ lines)**
+2. **[x] Replace JSON string props in `crates/split-gui/src/bridge.rs` (~1,000+ lines)** (`GameListModel`, `PadListModel`, `ProfileListModel` via `QAbstractListModel` in `models.rs`)
    - Move `gamesJson`, `padsJson`, `profilesJson`, etc. to `QAbstractListModel` / typed `QObject`s so QML stops calling `JSON.parse()` on updates and gets real `qmllint` type checking.
 3. **[x] PipeWire capture + VA-API for `split-remote`** (`gst-launch-1.0 pipewiresrc` + `vah264enc`, automatic `x11grab` fallback)
    - Replace `ffmpeg x11grab` MJPEG preview with `gamescope`'s native PipeWire video node and hardware encoding where available.

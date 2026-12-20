@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Dialogs as Dialogs
 import QtQuick.Layouts
+import io.splitgames.ui
 
 Item {
     id: ed
@@ -19,10 +20,7 @@ Item {
     property string pickTarget: ""
     property int tabIdx: 0
 
-    readonly property var gamesList: {
-        try { const a = JSON.parse(backend.gamesJson || "[]"); return Array.isArray(a) ? a : [] }
-        catch (e) { return [] }
-    }
+    required property GameListModel gameModel
     readonly property var runnersList: {
         try { const a = JSON.parse(backend.runnersJson || "[]"); return Array.isArray(a) ? a : [] }
         catch (e) { return [] }
@@ -36,10 +34,8 @@ Item {
         catch (e) { return [] }
     }
     readonly property bool isRunning: {
-        for (let i = 0; i < gamesList.length; i++) {
-            if (gamesList[i].slug === slug) return !!gamesList[i].running
-        }
-        return false
+        void ed.gameModel.count
+        return ed.gameModel.isRunningSlug(slug)
     }
 
     function showMsg(t, b) { msgTitle = t; msgBody = b; infoDialog.open() }
@@ -56,9 +52,8 @@ Item {
         loading = true
         slug = targetSlug
         rawObj = d
-        for (let i = 0; i < gamesList.length; i++) {
-            if (gamesList[i].slug === targetSlug) { gameCombo.currentIndex = i; break }
-        }
+        const gIdx = ed.gameModel.indexOfSlug(targetSlug)
+        if (gIdx >= 0) gameCombo.currentIndex = gIdx
         edName.text = String(d.name !== undefined ? d.name : targetSlug)
         spPlayers.value = Math.min(4, Math.max(1, parseInt(d.players ?? 2) || 2))
         cbVert.checked = d.vertical_2p !== undefined ? !!d.vertical_2p : true
@@ -302,8 +297,8 @@ Item {
             Text { text: "Game Settings:"; color: "#f2f4fa"; font.pixelSize: 17; font.bold: true }
             Controls.ComboBox {
                 id: gameCombo; Layout.preferredWidth: 260
-                model: ed.gamesList.map(g => g.name + " (" + g.slug + ")")
-                onActivated: (idx) => { if (idx >= 0 && idx < ed.gamesList.length && ed.gamesList[idx].slug !== ed.slug) ed.loadGame(ed.gamesList[idx].slug) }
+                model: ed.gameModel; textRole: "displayLabel"
+                onActivated: (idx) => { const sg = ed.gameModel.slugAt(idx); if (sg && sg !== ed.slug) ed.loadGame(sg) }
             }
             Item { Layout.fillWidth: true }
             Controls.Button { text: "Reload"; onClicked: ed.loadGame(ed.slug) }

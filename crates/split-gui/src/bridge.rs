@@ -46,10 +46,7 @@ pub mod qobject {
         #[qproperty(QString, log_sources_json, cxx_name = "logSourcesJson")]
         #[qproperty(i32, game_count, cxx_name = "gameCount")]
         #[qproperty(QString, selected_slug, cxx_name = "selectedSlug")]
-        #[qproperty(QString, games_json, cxx_name = "gamesJson")]
         #[qproperty(QString, monitors_json, cxx_name = "monitorsJson")]
-        #[qproperty(QString, pads_json, cxx_name = "padsJson")]
-        #[qproperty(QString, profiles_json, cxx_name = "profilesJson")]
         #[qproperty(QString, sys_json, cxx_name = "sysJson")]
         #[qproperty(bool, has_gs_evdev, cxx_name = "hasGsEvdev")]
         #[qproperty(QString, preview_slots_json, cxx_name = "previewSlotsJson")]
@@ -77,6 +74,9 @@ pub mod qobject {
         #[qsignal] #[cxx_name = "cliTaskFinished"] fn cli_task_finished(self: Pin<&mut SplitApp>, kind: QString, code: i32);
         #[qsignal] #[cxx_name = "padNavAction"] fn pad_nav_action(self: Pin<&mut SplitApp>, action: QString);
         #[qsignal] #[cxx_name = "gameSaved"] fn game_saved(self: Pin<&mut SplitApp>, slug: QString);
+        #[qsignal] #[cxx_name = "gamesModelUpdated"] fn games_model_updated(self: Pin<&mut SplitApp>);
+        #[qsignal] #[cxx_name = "padsModelUpdated"] fn pads_model_updated(self: Pin<&mut SplitApp>);
+        #[qsignal] #[cxx_name = "profilesModelUpdated"] fn profiles_model_updated(self: Pin<&mut SplitApp>);
 
         #[qinvokable] #[cxx_name = "refreshAll"] fn refresh_all(self: Pin<&mut SplitApp>);
         #[qinvokable] #[cxx_name = "pollStatus"] fn poll_status(self: Pin<&mut SplitApp>);
@@ -136,7 +136,6 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QStringList};
 use ksni::blocking::Handle as TrayHandle;
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 use split_core::atomic::save_game_json;
 use split_core::config::{GameConfig, UiConfig, load_all_games};
@@ -160,13 +159,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Serialize)]
-struct GameCardDto {
-    slug: String, name: String, native: bool, arch: String, proton: String, exe: String,
-    steam_appid: Option<u64>, netns: bool, goldberg_mode: String, eos_mode: String,
-    players: u8, vertical_2p: bool, single_monitor_split: bool, art_url: String,
-    art_kind: String, running: bool, pids: u32, mounts: u32,
-}
 
 pub struct SplitAppRust {
     win_width: i32, win_height: i32, ui_theme: QString, ui_cfg_json: QString,
@@ -177,8 +169,8 @@ pub struct SplitAppRust {
     status_message: QString, net_state: QString, relay_state: QString, pad_count: i32,
     ram_text: QString, ram_level: i32, relay_stats: QString,
     gui_log_text: QString, log_file_text: QString, log_sources_json: QString,
-    game_count: i32, selected_slug: QString, games_json: QString, monitors_json: QString,
-    pads_json: QString, profiles_json: QString, sys_json: QString, has_gs_evdev: bool,
+    game_count: i32, selected_slug: QString, monitors_json: QString,
+    sys_json: QString, has_gs_evdev: bool,
     preview_slots_json: QString, preview_mon_label: QString, pad_map_text: QString,
     selected_running: bool, selected_state_text: QString, any_session_running: bool,
     pad_test_text: QString, pad_test_level: i32, assign_mode: bool, selected_pad_row: i32,
@@ -209,9 +201,9 @@ impl Default for SplitAppRust {
             pad_count: 0, ram_text: QString::from("RAM"), ram_level: 0,
             relay_stats: QString::from("..."), gui_log_text: QString::default(),
             log_file_text: QString::default(), log_sources_json: QString::from("[]"),
-            game_count: 0, selected_slug: QString::default(), games_json: QString::from("[]"),
-            monitors_json: QString::from("[]"), pads_json: QString::from("[]"),
-            profiles_json: QString::from("[]"), sys_json: QString::from("{}"),
+            game_count: 0, selected_slug: QString::default(),
+            monitors_json: QString::from("[]"),
+            sys_json: QString::from("{}"),
             has_gs_evdev: false, preview_slots_json: QString::from("[]"),
             preview_mon_label: QString::from("1920x1080"), pad_map_text: QString::from("-"),
             selected_running: false, selected_state_text: QString::from("READY"),
@@ -302,11 +294,11 @@ impl qobject::SplitApp {
         let cur_slug = self.selected_slug().to_string();
         let chosen = if games.iter().any(|(s, _)| s == &cur_slug) { cur_slug } else { games.first().map(|(s, _)| s.clone()).unwrap_or_default() };
         let mon_json = json!(monitors.iter().map(|m| json!({"x": m.x, "y": m.y, "w": m.w, "h": m.h})).collect::<Vec<_>>()).to_string();
-        let pads_json = serde_json::to_string(&pads).unwrap_or_else(|_| "[]".to_string());
-        let profs_json = serde_json::to_string(&profiles).unwrap_or_else(|_| "[]".to_string());
         let runners_json = serde_json::to_string(&runners).unwrap_or_else(|_| "[]".to_string());
         let (gcount, pcount) = (games.len() as i32, pads.len() as i32);
         let keep_order = self.rust().pad_order.clone();
+        crate::models::publish_pads_from_values(&pads);
+        if let Ok(pv) = serde_json::to_value(&profiles) { crate::models::publish_profiles_from_value(&pv); }
         {
             let mut r = self.as_mut().rust_mut();
             r.monitors = monitors; r.games = games; r.pads = pads;
@@ -314,8 +306,8 @@ impl qobject::SplitApp {
         self.as_mut().set_game_count(gcount);
         self.as_mut().set_pad_count(pcount);
         self.as_mut().set_monitors_json(QString::from(mon_json.as_str()));
-        self.as_mut().set_pads_json(QString::from(pads_json.as_str()));
-        self.as_mut().set_profiles_json(QString::from(profs_json.as_str()));
+        self.as_mut().pads_model_updated();
+        self.as_mut().profiles_model_updated();
         self.as_mut().set_runners_json(QString::from(runners_json.as_str()));
         self.as_mut().rebuild_games_json();
         if !chosen.is_empty() {
@@ -355,9 +347,9 @@ impl qobject::SplitApp {
         }
         if pads_updated {
             let pcount = self.rust().pads.len() as i32;
-            let pjson = serde_json::to_string(&self.rust().pads).unwrap_or_else(|_| "[]".to_string());
+            crate::models::publish_pads_from_values(&self.rust().pads);
             self.as_mut().set_pad_count(pcount);
-            self.as_mut().set_pads_json(QString::from(pjson.as_str()));
+            self.as_mut().pads_model_updated();
             let (p, v, f) = self.current_game_defaults();
             self.as_mut().update_preview(p, v, f);
         }
@@ -403,13 +395,13 @@ impl qobject::SplitApp {
 
     fn rebuild_games_json(mut self: Pin<&mut Self>) {
         let Some(paths) = self.rust().paths.clone() else { return };
-        let dtos: Vec<GameCardDto> = self.rust().games.iter().map(|(slug, cfg)| {
+        let rows: Vec<crate::models::GameRow> = self.rust().games.iter().map(|(slug, cfg)| {
             let lslug = cfg.lutris_slug.as_deref().unwrap_or("");
             let appid = cfg.steam_appid.flatten();
             let (art_path, art_kind) = find_artwork(&paths, slug, lslug, appid);
             let sess = self.rust().sessions.get(slug);
             let (pids, mounts) = sess.map_or((0, 0), |s| (s.pids, s.mounts));
-            GameCardDto {
+            crate::models::GameRow {
                 slug: slug.clone(), name: cfg.display_name(slug).to_string(),
                 native: cfg.native.unwrap_or(false), arch: cfg.arch.clone().unwrap_or_else(|| "x64".into()),
                 proton: cfg.proton.clone().unwrap_or_else(|| "Proton".into()),
@@ -417,16 +409,16 @@ impl qobject::SplitApp {
                 netns: cfg.netns.unwrap_or(false),
                 goldberg_mode: cfg.goldberg_mode.clone().unwrap_or_else(|| "none".into()),
                 eos_mode: cfg.eos_mode.clone().unwrap_or_else(|| "none".into()),
-                players: cfg.players.unwrap_or(2).clamp(1, 4),
+                players: i32::from(cfg.players.unwrap_or(2).clamp(1, 4)),
                 vertical_2p: cfg.vertical_2p.unwrap_or(true),
                 single_monitor_split: cfg.single_monitor_split.unwrap_or(false),
                 art_url: path_to_file_url(&art_path),
                 art_kind: if art_kind.is_empty() { "cover".into() } else { art_kind },
-                running: pids > 0 || mounts > 0, pids, mounts,
+                running: pids > 0 || mounts > 0, pids: pids as i32,
             }
         }).collect();
-        let js = serde_json::to_string(&dtos).unwrap_or_else(|_| "[]".into());
-        self.as_mut().set_games_json(QString::from(js.as_str()));
+        crate::models::publish_games(rows);
+        self.as_mut().games_model_updated();
     }
 
     fn current_game_defaults(&self) -> (i32, bool, bool) {
@@ -610,8 +602,8 @@ impl qobject::SplitApp {
         let Some(paths) = self.rust().paths.clone() else { return QString::from("Paths not initialized."); };
         match set_profile_steamid(&paths, &name.to_string(), &sid.to_string()) {
             Ok(_) => {
-                let js = serde_json::to_string(&get_profiles_info(&paths)).unwrap_or_else(|_| "[]".into());
-                self.as_mut().set_profiles_json(QString::from(js.as_str()));
+                if let Ok(pv) = serde_json::to_value(&get_profiles_info(&paths)) { crate::models::publish_profiles_from_value(&pv); }
+                self.as_mut().profiles_model_updated();
                 let m = format!("SteamID64 updated for {}.", name);
                 self.as_mut().set_status_message(QString::from(m.as_str()));
                 QString::default()
@@ -1035,11 +1027,11 @@ impl qobject::SplitApp {
             "stop" => self.as_mut().poll_status(),
             "pads" => if let Some(paths) = self.rust().paths.clone() {
                 let pads = get_pads(&paths);
-                let pjson = serde_json::to_string(&pads).unwrap_or_else(|_| "[]".into());
+                crate::models::publish_pads_from_values(&pads);
                 let (pcount, order) = (pads.len() as i32, (0..pads.len().max(4) as i32).collect());
                 { let mut r = self.as_mut().rust_mut(); r.pads = pads; r.pad_order = order; }
                 self.as_mut().set_pad_count(pcount);
-                self.as_mut().set_pads_json(QString::from(pjson.as_str()));
+                self.as_mut().pads_model_updated();
                 let (p, v, f) = self.current_game_defaults();
                 self.as_mut().update_preview(p, v, f);
             },

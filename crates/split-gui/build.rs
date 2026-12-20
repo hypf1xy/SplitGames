@@ -4,7 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/helper.h");
     println!("cargo:rerun-if-changed=cpp/helper.cpp");
 
-    CxxQtBuilder::new_qml_module(QmlModule::new("io.splitgames.ui").qml_files([
+    CxxQtBuilder::new_qml_module(QmlModule::new("io.splitgames.ui").depends(["QtQml", "QtQml.Models"]).qml_files([
         "qml/Main.qml",
         "qml/PathField.qml",
         "qml/GameCard.qml",
@@ -18,7 +18,7 @@ fn main() {
         "qml/LogDrawer.qml",
     ]))
     .qt_module("Gui")
-    .files(["src/bridge.rs"])
+    .files(["src/bridge.rs", "src/models.rs"])
     .cpp_file("cpp/helper.cpp")
     .build();
 }
