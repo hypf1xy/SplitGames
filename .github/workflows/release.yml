@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Qt 6 and Kirigami dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libgl-dev libxkbcommon-dev libwayland-dev \
+            qmake6 qt6-base-dev qt6-base-dev-tools qt6-declarative-dev \
+            qt6-declarative-dev-tools qt6-svg-dev \
+            libkirigami-dev qml6-module-org-kde-kirigami qml6-module-org-kde-desktop \
+            qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            qml6-module-qtquick-window qml6-module-qtquick-dialogs \
+            qml6-module-qtquick-templates qml6-module-qtqml-workerscript
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: |
+          cargo build --release -p split-cli -p split-backdrop -p split-tui -p split-net
+          cargo build --release -p split-gui
+      - name: Package tarball and SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="splitgames-${TAG}-x86_64-unknown-linux-gnu"
+          STAGE="dist/${PKG}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/assets/icons" "${STAGE}/desktop"
+          install -m 0755 target/release/splitgames "${STAGE}/bin/splitgames"
+          install -m 0755 target/release/split-gui "${STAGE}/bin/split-gui-rs"
+          install -m 0755 target/release/split-backdrop "${STAGE}/bin/split-backdrop"
+          install -m 0755 target/release/split-tui "${STAGE}/bin/split-tui"
+          install -m 0755 target/release/split-netexec "${STAGE}/bin/split-netexec"
+          install -m 0755 target/release/split-lan-relay "${STAGE}/bin/split-lan-relay"
+          install -m 0644 assets/icons/* "${STAGE}/assets/icons/"
+          install -m 0644 desktop/*.desktop "${STAGE}/desktop/"
+          cp -a system "${STAGE}/system"
+          install -m 0755 install.sh "${STAGE}/install.sh"
+          install -m 0644 README.md SECURITY.md "${STAGE}/"
+          [ -f LICENSE ] && install -m 0644 LICENSE "${STAGE}/LICENSE" || true
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS)
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS

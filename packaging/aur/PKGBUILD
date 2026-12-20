@@ -1,0 +1,107 @@
+# Maintainer: hypf1xy
+pkgname=splitgames-git
+pkgver=3.0.1.r0.g0000000
+pkgrel=1
+pkgdesc="Split-screen game launcher for Linux Wayland (Rust + CXX-Qt / Kirigami + TUI)"
+arch=('x86_64')
+url="https://github.com/hypf1xy/SplitGames"
+license=('MIT')
+depends=(
+  'glibc'
+  'libstdc++'
+  'libxkbcommon'
+  'wayland'
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-svg'
+  'kirigami'
+  'qqc2-desktop-style'
+)
+makedepends=(
+  'cargo'
+  'cmake'
+  'git'
+  'pkgconf'
+)
+optdepends=(
+  'gamescope: per-player isolated Wayland compositing'
+  'bubblewrap: filesystem/input sandboxing'
+  'wireplumber: per-player audio routing'
+  'iproute2: optional netns virtual LAN isolation'
+  'nftables: optional netns firewall rules'
+  'umu-launcher: Proton/Wine game execution'
+  'ffmpeg: optional split-remote capture'
+)
+provides=('splitgames')
+conflicts=('splitgames')
+options=('!lto')
+source=("$pkgname::git+https://github.com/hypf1xy/SplitGames.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  git describe --long --tags --abbrev=7 2>/dev/null \
+    | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' \
+    || printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target host-tuple
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p split-cli -p split-backdrop -p split-tui -p split-net
+  cargo build --frozen --release -p split-gui
+}
+
+check() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen -p split-core --lib
+  cargo test --frozen -p split-net
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 target/release/splitgames "$pkgdir/usr/bin/splitgames"
+  install -Dm755 target/release/split-gui "$pkgdir/usr/bin/split-gui-rs"
+  install -Dm755 target/release/split-backdrop "$pkgdir/usr/bin/split-backdrop"
+  install -Dm755 target/release/split-tui "$pkgdir/usr/bin/split-tui"
+
+  local link
+  for link in \
+    split-run split-wrap split-tile split-stop split-audio split-chord \
+    split-add split-register split-remove split-upgrade split-handler \
+    split-handler.py split-steam-shortcut split-emu-cfg split-modpack \
+    split-recipe split-deps split-stream split-remote; do
+    ln -s splitgames "$pkgdir/usr/bin/$link"
+  done
+
+  install -Dm644 assets/icons/split-gui.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/split-gui.svg"
+  local sz
+  for sz in 64 128 256; do
+    install -Dm644 "assets/icons/split-gui-${sz}.png" \
+      "$pkgdir/usr/share/icons/hicolor/${sz}x${sz}/apps/split-gui.png"
+  done
+  install -Dm644 desktop/split-gui.desktop "$pkgdir/usr/share/applications/split-gui.desktop"
+  install -Dm644 desktop/split-stop.desktop "$pkgdir/usr/share/applications/split-stop.desktop"
+
+  # Opt-in root helpers and reference system files (never touch /usr/local from pacman)
+  install -Dm755 target/release/split-netexec "$pkgdir/usr/lib/splitgames/split-netexec"
+  install -Dm755 target/release/split-lan-relay "$pkgdir/usr/lib/splitgames/split-lan-relay"
+  install -Dm755 system/sbin/split-net-setup "$pkgdir/usr/lib/splitgames/split-net-setup"
+  install -Dm755 system/sbin/split-net-diag "$pkgdir/usr/lib/splitgames/split-net-diag"
+  install -Dm644 system/etc/sudoers.d/split-net.example \
+    "$pkgdir/usr/share/doc/splitgames/split-net.sudoers.example"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/splitgames/README.md"
+  install -Dm644 SECURITY.md "$pkgdir/usr/share/doc/splitgames/SECURITY.md"
+  if [ -f LICENSE ]; then
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+}

@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PREFIX="${PREFIX:-$HOME/.local}"
+BIN_DIR="$PREFIX/bin"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+ICON_DIR="$DATA_DIR/icons/hicolor"
+APP_DIR="$DATA_DIR/applications"
+
+WITH_NET=0
+FORCE_BUILD=0
+for arg in "$@"; do
+  case "$arg" in
+    --with-net) WITH_NET=1 ;;
+    --build) FORCE_BUILD=1 ;;
+    -h|--help)
+      cat <<'USAGE'
+Usage: ./install.sh [--build] [--with-net]
+
+Options:
+  --build     Force cargo build --release even if prebuilt bin/ exists
+  --with-net  Install root helpers (split-netexec, split-lan-relay) to /usr/local/sbin via sudo
+  -h, --help  Show this help message
+
+Environment:
+  PREFIX      Installation prefix for user binaries (default: ~/.local)
+USAGE
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+MULTICALL_LINKS=(
+  split-run
+  split-wrap
+  split-tile
+  split-stop
+  split-audio
+  split-chord
+  split-add
+  split-register
+  split-remove
+  split-upgrade
+  split-handler
+  split-handler.py
+  split-steam-shortcut
+  split-emu-cfg
+  split-modpack
+  split-recipe
+  split-deps
+  split-stream
+  split-remote
+)
+
+if [ "$FORCE_BUILD" -eq 1 ] || [ ! -d "$ROOT_DIR/bin" ]; then
+  if [ ! -f "$ROOT_DIR/Cargo.toml" ]; then
+    echo "ERROR: Neither prebuilt bin/ nor Cargo.toml found in $ROOT_DIR" >&2
+    exit 1
+  fi
+  echo "[install.sh] Building release binaries..."
+  (
+    cd "$ROOT_DIR"
+    cargo build --release -p split-cli -p split-backdrop -p split-tui -p split-net
+    cargo build --release -p split-gui
+  )
+  SRC_BIN="$ROOT_DIR/target/release"
+  GUI_SRC="$SRC_BIN/split-gui"
+else
+  SRC_BIN="$ROOT_DIR/bin"
+  GUI_SRC="$SRC_BIN/split-gui-rs"
+fi
+
+echo "[install.sh] Installing user binaries into $BIN_DIR..."
+install -d "$BIN_DIR"
+install -m 0755 "$SRC_BIN/splitgames" "$BIN_DIR/splitgames"
+install -m 0755 "$GUI_SRC" "$BIN_DIR/split-gui-rs"
+install -m 0755 "$SRC_BIN/split-backdrop" "$BIN_DIR/split-backdrop"
+install -m 0755 "$SRC_BIN/split-tui" "$BIN_DIR/split-tui"
+
+echo "[install.sh] Creating ${#MULTICALL_LINKS[@]} multicall symlinks..."
+for link in "${MULTICALL_LINKS[@]}"; do
+  ln -sfn splitgames "$BIN_DIR/$link"
+done
+
+echo "[install.sh] Installing icons and desktop entries..."
+install -Dm644 "$ROOT_DIR/assets/icons/split-gui.svg" "$ICON_DIR/scalable/apps/split-gui.svg"
+for sz in 64 128 256; do
+  install -Dm644 "$ROOT_DIR/assets/icons/split-gui-${sz}.png" "$ICON_DIR/${sz}x${sz}/apps/split-gui.png"
+done
+for df in "$ROOT_DIR"/desktop/*.desktop; do
+  [ -f "$df" ] && install -Dm644 "$df" "$APP_DIR/$(basename "$df")"
+done
+
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$ICON_DIR" >/dev/null 2>&1 || true
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+
+if [ "$WITH_NET" -eq 1 ]; then
+  echo "[install.sh] Installing split-net root helpers to /usr/local/sbin (via sudo)..."
+  sudo install -o root -g root -m 0755 "$SRC_BIN/split-netexec" /usr/local/sbin/split-netexec
+  sudo install -o root -g root -m 0755 "$SRC_BIN/split-lan-relay" /usr/local/sbin/split-lan-relay
+  echo "[install.sh] Done. Restart split-lan-relay.service if it is currently active:"
+  echo "  sudo systemctl restart split-lan-relay.service"
+else
+  echo "[install.sh] Skipped root helpers. To install/update /usr/local/sbin/split-{netexec,lan-relay}, re-run with --with-net."
+fi
+
+echo "[install.sh] Installation complete."
