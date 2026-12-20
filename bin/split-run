@@ -240,9 +240,9 @@ def sync_user_ini(path, pname, steamid):
         out = ["[user::general]", f"account_name={pname}", f"account_steamid={steamid}", "language=english", "ip_country=US", ""] + out
     _write_ini_atomic(path, chr(10).join(out) + chr(10))
 
-def fmt_args(raw_args, iw, ih, ow, oh, slot):
+def fmt_args(raw_args, iw, ih, ow, oh, slot, profile="", players=1):
     toks = shlex.split(raw_args) if isinstance(raw_args, str) else [str(x) for x in raw_args]
-    reps = {"{iw}": str(iw), "{ih}": str(ih), "{ow}": str(ow), "{oh}": str(oh), "{slot}": str(slot)}
+    reps = {"{iw}": str(iw), "{ih}": str(ih), "{ow}": str(ow), "{oh}": str(oh), "{slot}": str(slot), "{profile}": str(profile or f"Player{slot}"), "{players}": str(players)}
     out = []
     for tk in toks:
         for k, v in reps.items():
@@ -837,7 +837,7 @@ try:
             cwd_mnt = os.path.dirname(exe_mnt)
 
         iw, ih, ow, oh, stretch = inst_res(i)
-        extra_args = fmt_args(cfg.get("args", ""), iw, ih, ow, oh, slot)
+        extra_args = fmt_args(cfg.get("args", ""), iw, ih, ow, oh, slot, pname, players)
 
         env_d = dict(cfg.get("env", {}))
         env_d["SPLIT_SESSION"] = "1"
