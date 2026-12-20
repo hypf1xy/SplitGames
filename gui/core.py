@@ -11,6 +11,8 @@ PROFILES_DIR = os.path.join(BASE, "profiles")
 PREFIXES_DIR = os.path.join(BASE, "prefixes")
 TMP_DIR = os.path.join(BASE, "tmp")
 BACKUPS_DIR = os.path.join(BASE, "backups")
+HANDLERS_DIR = os.path.join(BASE, "handlers")
+TOOLS_DIR = os.path.join(BASE, "tools")
 PAD_ORDER_FILE = os.path.join(BASE, "pad_order.json")
 BIN_DIR = os.path.join(HOME, ".local/bin")
 LUTRIS_DIR = os.path.join(HOME, ".local/share/lutris")
@@ -25,7 +27,7 @@ GUI_CFG_PATH = os.path.join(HOME, ".config/split-gui/ui.json")
 BAGLAM_MD = os.path.join(HOME, "SplitScreen-Context.md")
 
 SKIP_COMM = {"lutris", "fish", "zsh", "konsole", "kwin_wayland", "systemd", "fuse-overlayfs", "fusermount3", "game-performance", "game-performanc", "systemd-inhibit", "powerprofilesctl", "powerprofilesct", "tlpctl"}
-SKIP_SCRIPTS = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui", "split-audio", "split-chord", "split-handler.py", "split-steam-shortcut", "split-stream", "split-backdrop"}
+SKIP_SCRIPTS = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui", "split-audio", "split-chord", "split-handler.py", "split-steam-shortcut", "split-stream", "split-backdrop", "split-tui", "split-deps", "split-modpack", "split-recipe", "split-emu-cfg", "split-remote"}
 
 def resolve_goldberg_root():
     eg = os.environ.get("SPLIT_GOLDBERG_DIR", "").strip()
@@ -108,6 +110,19 @@ DEFAULT_UI_CFG: dict[str, Any] = {
     "default_isolate_dev": False,
     "default_no_overlay_mode": "auto",
     "default_steam_runtime": "auto",
+    "ui_theme": "midnight",
+    "recipe_index_url": "",
+    "emergency_shortcut": "Meta+Shift+Escape",
+    "default_wm_backend": "auto",
+    "default_border_color": "",
+    "default_galaxy_mode": "auto",
+    "default_net_backend": "auto",
+    "default_layout_mode": "auto",
+    "default_divider_px": 0,
+    "default_hide_panels": False,
+    "default_cpu_affinity": "",
+    "default_exit_chord": True,
+    "default_black_backdrop": False,
     "default_env": {},
 }
 
@@ -275,7 +290,7 @@ def get_game_disk_usage(slug):
     save_b = sum(dir_size(p) for p in glob.glob(os.path.join(PROFILES_DIR, "*", "gamesaves", slug)))
     return app_b, save_b
 
-def find_artwork(slug, lutris_slug=""):
+def find_artwork(slug, lutris_slug="", steam_appid=None):
     cands = [slug]
     if lutris_slug and lutris_slug not in cands: cands.append(lutris_slug)
     exts = (".jpg", ".jpeg", ".png", ".webp")
@@ -283,6 +298,12 @@ def find_artwork(slug, lutris_slug=""):
         for ext in exts:
             p = os.path.join(LUTRIS_COVER, sg + ext)
             if os.path.isfile(p): return p, "cover"
+    if steam_appid is not None and str(steam_appid).isdigit():
+        aid = str(steam_appid)
+        for sr in (os.path.join(HOME, ".local/share/Steam"), os.path.join(HOME, ".steam/steam"), os.path.join(HOME, ".steam/root")):
+            for rel, kind in ((f"appcache/librarycache/{aid}_library_600x900.jpg", "cover"), (f"appcache/librarycache/{aid}/library_600x900.jpg", "cover"), (f"appcache/librarycache/{aid}_header.jpg", "banner"), (f"appcache/librarycache/{aid}/header.jpg", "banner"), (f"appcache/librarycache/{aid}_icon.jpg", "icon")):
+                p = os.path.join(sr, rel)
+                if os.path.isfile(p): return p, kind
     for sg in cands:
         for ext in exts:
             p = os.path.join(LUTRIS_BANNER, sg + ext)
@@ -517,15 +538,23 @@ def read_log_tail(path, max_bytes=131072):
     except Exception as e:
         return "[Failed to read log: " + str(e) + "]"
 
-def build_launch_cmd(slug, players, vertical_2p, force_split, use_gs, netns_ovr=None, pads_override=None):
+def build_launch_cmd(slug, players, vertical_2p, force_split, use_gs, netns_ovr=None, pads_override=None, iso_dbus_ovr=None, exp_wl_ovr=None, iso_dev_ovr=None, no_split=False, wm_ovr="", mon_ovr=None):
     cmd = [os.path.join(BIN_DIR, "split-run"), slug, "--players", str(players)]
     cmd.append("--vertical" if vertical_2p else "--horizontal")
     if force_split: cmd.append("--split")
+    elif no_split: cmd.append("--no-split")
     if not use_gs: cmd.append("--no-gamescope")
     if netns_ovr is True: cmd.append("--netns")
     elif netns_ovr is False: cmd.append("--no-netns")
-    if pads_override:
-        cmd += ["--pads", ",".join(str(x) for x in pads_override)]
+    if iso_dbus_ovr is True: cmd.append("--isolate-dbus")
+    elif iso_dbus_ovr is False: cmd.append("--no-isolate-dbus")
+    if exp_wl_ovr is True: cmd.append("--expose-wayland")
+    elif exp_wl_ovr is False: cmd.append("--no-expose-wayland")
+    if iso_dev_ovr is True: cmd.append("--isolate-dev")
+    elif iso_dev_ovr is False: cmd.append("--no-isolate-dev")
+    if wm_ovr in ("kwin", "hyprland", "niri"): cmd += ["--wm", wm_ovr]
+    if mon_ovr is not None: cmd += ["--monitor", str(mon_ovr)]
+    if pads_override: cmd += ["--pads", ",".join(str(x) for x in pads_override)]
     return cmd
 
 def get_relay_stats():
@@ -589,3 +618,51 @@ def get_input_fingerprint():
         return tuple(sorted(fn for fn in os.listdir("/sys/class/input") if fn.startswith("event")))
     except OSError:
         return ()
+
+def list_audio_sinks() -> list[dict[str, str]]:
+    ab = os.path.join(BIN_DIR, "split-audio")
+    if not os.path.isfile(ab): return []
+    try:
+        data = json.loads(subprocess.check_output([ab, "--list"], text=True, stderr=subprocess.DEVNULL, env=clean_env(), timeout=3))
+        return [{"name": str(x["name"]), "desc": str(x.get("desc", x["name"]))} for x in data if isinstance(x, dict) and x.get("name")]
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return []
+
+
+def list_kbm_devices() -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for ep in sorted(glob.glob("/sys/class/input/event*"), key=lambda e: int(os.path.basename(e)[5:]) if os.path.basename(e)[5:].isdigit() else 0):
+        ev = f"/dev/input/{os.path.basename(ep)}"
+        if not os.path.exists(ev): continue
+        try:
+            mm = open(os.path.join(ep, "dev"), encoding="utf-8").read().strip()
+            ut = open(f"/run/udev/data/c{mm}", encoding="utf-8", errors="ignore").read().lower()
+        except OSError: continue
+        if "e:id_input_joystick=1" in ut or "e:id_input_touchpad=1" in ut: continue
+        ik, im = "e:id_input_keyboard=1" in ut, "e:id_input_mouse=1" in ut
+        if not (ik or im): continue
+        try: nm = open(os.path.join(ep, "device", "name"), encoding="utf-8", errors="ignore").read().strip()
+        except OSError: nm = os.path.basename(ep)
+        out.append({"event": ev, "kind": "kbm" if (ik and im) else ("kbd" if ik else "mouse"), "name": nm})
+    return out
+
+
+def list_handlers() -> list[dict[str, Any]]:
+    if not os.path.isdir(HANDLERS_DIR): return []
+    out: list[dict[str, Any]] = []
+    for fn in sorted(os.listdir(HANDLERS_DIR)):
+        fp = os.path.join(HANDLERS_DIR, fn)
+        if os.path.islink(fp): continue
+        if os.path.isfile(fp) and fn.lower().endswith(".json"): out.append({"name": fn, "path": fp, "kind": "json", "size": dir_size(fp)})
+        elif os.path.isdir(fp): out.append({"name": fn, "path": fp, "kind": "dir", "size": dir_size(fp)})
+    return out
+
+
+def list_overlay_plugins(slug: str) -> list[dict[str, Any]]:
+    mp = os.path.join(BIN_DIR, "split-modpack")
+    if not slug or not os.path.isfile(mp): return []
+    try:
+        r = subprocess.run([mp, "--list", slug], capture_output=True, text=True, timeout=3, check=False)
+        return json.loads(r.stdout).get("plugins", []) if r.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return []

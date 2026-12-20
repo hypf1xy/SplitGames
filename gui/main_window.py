@@ -1,7 +1,7 @@
 import os, sys, time
 from PySide6.QtCore import QEvent, QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, Qt, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -82,6 +82,8 @@ class MainWindow(QMainWindow):
         self._refresh_relay_stats()
         if not smoke_mode:
             self._status_timer.start(); self._log_timer.start(); self._sync_gamepad_mon()
+            for _seq, _fn in (("Ctrl+L", self.launch_selected), ("Ctrl+K", self.stop_selected), ("Ctrl+T", self.swap_live_screens), ("Ctrl+R", self.refresh_all)):
+                QShortcut(QKeySequence(_seq), self).activated.connect(_fn)
 
         if core.LAST_UI_CFG_ERR:
             self._set_status("WARN: " + core.LAST_UI_CFG_ERR)
@@ -239,9 +241,22 @@ class MainWindow(QMainWindow):
         self.cb_gamescope = QCheckBox("Use gamescope"); self.cb_gamescope.setChecked(True)
         self.cb_netns = QCheckBox("Virtual LAN isolation (netns)")
         rl.addWidget(self.cb_force_split); rl.addWidget(self.cb_gamescope); rl.addWidget(self.cb_netns)
+        self.cb_iso_dbus_ovr = QComboBox(); self.cb_iso_dbus_ovr.addItems(["Default", "On", "Off"])
+        self.cb_exp_wl_ovr = QComboBox(); self.cb_exp_wl_ovr.addItems(["Default", "On", "Off"])
+        self.cb_iso_dev_ovr = QComboBox(); self.cb_iso_dev_ovr.addItems(["Default", "On", "Off"])
+        self.cb_wm_ovr = QComboBox(); self.cb_wm_ovr.addItems(["auto", "kwin", "hyprland", "niri"])
+        self.cb_mon_ovr = QComboBox(); self.cb_mon_ovr.addItem("Auto", None)
+        for _mi in range(len(self.monitors)): self.cb_mon_ovr.addItem(f"Mon {_mi}", _mi)
+        _og = QGridLayout(); _og.setSpacing(4)
+        for _ci, (_lt, _cw) in enumerate((("D-Bus", self.cb_iso_dbus_ovr), ("Wayland", self.cb_exp_wl_ovr), ("/dev", self.cb_iso_dev_ovr))):
+            _og.addWidget(QLabel(_lt), 0, _ci); _og.addWidget(_cw, 1, _ci)
+        _og.addWidget(QLabel("WM"), 2, 0); _og.addWidget(self.cb_wm_ovr, 2, 1)
+        _og.addWidget(self.cb_mon_ovr, 2, 2); rl.addLayout(_og)
+        self.cb_split_debug = QCheckBox("Debug env (SPLIT_DEBUG=1)"); rl.addWidget(self.cb_split_debug)
         pad_hdr = QHBoxLayout(); pad_hdr.addWidget(self._sec_lbl("CONTROLLER MAPPING")); pad_hdr.addStretch(1)
+        btn_pad_swp = QPushButton("Swap P1↔P2"); btn_pad_swp.setObjectName("MiniBtn"); btn_pad_swp.setFixedHeight(22); btn_pad_swp.clicked.connect(lambda: self._on_preview_swap(0, 1))
         btn_pad_rst = QPushButton("Reset"); btn_pad_rst.setObjectName("MiniBtn"); btn_pad_rst.setFixedHeight(22); btn_pad_rst.clicked.connect(self._reset_launch_pads)
-        pad_hdr.addWidget(btn_pad_rst); rl.addLayout(pad_hdr)
+        pad_hdr.addWidget(btn_pad_swp); pad_hdr.addWidget(btn_pad_rst); rl.addLayout(pad_hdr)
         self.pad_map_lbl = QLabel("-"); self.pad_map_lbl.setObjectName("SubLbl"); self.pad_map_lbl.setWordWrap(True); rl.addWidget(self.pad_map_lbl)
         self.btn_launch = QPushButton("LAUNCH"); self.btn_launch.setObjectName("PrimaryBtn"); self.btn_launch.clicked.connect(self.launch_selected)
         rl.addWidget(self.btn_launch)
@@ -314,6 +329,15 @@ class MainWindow(QMainWindow):
         b_md = QPushButton("Context File"); b_md.clicked.connect(lambda: self._open_path(core.BAGLAM_MD))
         b_sudo = QPushButton("Copy Sudo Check Command"); b_sudo.clicked.connect(self._copy_sudo_cmd)
         ar2.addWidget(b_dir); ar2.addWidget(b_rt); ar2.addWidget(b_md); ar2.addWidget(b_sudo); ar2.addStretch(1); v.addLayout(ar2)
+        ar3 = QHBoxLayout(); ar3.setSpacing(8)
+        for _lbl, _cmd in (("Check Only", ["split-update", "--no-context"]), ("Full Context", ["split-update", "--full"]), ("Check Deps", ["split-deps", "--check"]), ("Check Remote", ["split-remote", "--check"])):
+            _bt = QPushButton(_lbl); _bt.clicked.connect(lambda _c=False, lb=_lbl, cm=_cmd: self._start_cli(lb, [os.path.join(core.BIN_DIR, cm[0])] + cm[1:], open_log=True)); ar3.addWidget(_bt)
+        _bs1 = QPushButton("Sync Selected"); _bs1.clicked.connect(lambda: self._start_cli("Sync " + self.selected_slug, [os.path.join(core.BIN_DIR, "split-update"), self.selected_slug], open_log=True) if self.selected_slug else None); ar3.addWidget(_bs1); v.addLayout(ar3)
+        ar4 = QHBoxLayout(); ar4.setSpacing(8)
+        for _lbl, _cmd in (("Restore Panels", ["split-tile", "--restore-panels"]), ("Unload Script", ["split-tile", "--unload"]), ("Cleanup Audio", ["split-audio", "--cleanup"])):
+            _bt = QPushButton(_lbl); _bt.clicked.connect(lambda _c=False, lb=_lbl, cm=_cmd: self._start_cli(lb, [os.path.join(core.BIN_DIR, cm[0])] + cm[1:], open_log=True)); ar4.addWidget(_bt)
+        _btui = QPushButton("Copy TUI Cmd"); _btui.clicked.connect(lambda: (QApplication.clipboard().setText("split-tui") if QApplication.clipboard() is not None else None, self._set_status("Copied: split-tui"))); ar4.addWidget(_btui)
+        _bnet = QPushButton("Copy --net Cmd"); _bnet.clicked.connect(lambda: (QApplication.clipboard().setText("split-upgrade --net") if QApplication.clipboard() is not None else None, self._set_status("Copied: split-upgrade --net"))); ar4.addWidget(_bnet); v.addLayout(ar4)
         note = QLabel("Note: For safety, the GUI never runs sudo silently. Run split-net restart or split-update --sudo in a terminal.")
         note.setObjectName("SubLbl"); note.setWordWrap(True); v.addWidget(note)
         v.addWidget(self._sec_lbl("SPLIT-LAN-RELAY COUNTERS"))
@@ -400,7 +424,7 @@ class MainWindow(QMainWindow):
         self._cards.clear()
         for g in self.games:
             sg = g["_slug"]
-            art, kind = core.find_artwork(sg, g.get("lutris_slug", ""))
+            art, kind = core.find_artwork(sg, g.get("lutris_slug", ""), g.get("steam_appid"))
             c = widgets.GameCardWidget(g, art, kind or "cover", self.games_host)
             c.clicked.connect(self.select_game); self._cards[sg] = c
         self._grid_cols = 0; self._place_cards()
@@ -626,7 +650,9 @@ class MainWindow(QMainWindow):
         def_pads = list(range(pl)); cur_pads = [self._pad_order[i] if i < len(self._pad_order) else i for i in range(pl)]
         cfg_p = g.get("pads")
         pads_ovr = cur_pads if (cur_pads != def_pads or (isinstance(cfg_p, list) and cfg_p)) else None
-        cmd = core.build_launch_cmd(sg, pl, self.btn_vert.isChecked(), self.cb_force_split.isChecked(), self.cb_gamescope.isChecked(), netns_ovr, pads_ovr)
+        _tri = lambda cb: True if cb.currentText() == "On" else (False if cb.currentText() == "Off" else None)
+        _no_sp = (not self.cb_force_split.isChecked()) and bool(g.get("single_monitor_split", False)) and len(self.monitors) >= 2
+        cmd = core.build_launch_cmd(sg, pl, self.btn_vert.isChecked(), self.cb_force_split.isChecked(), self.cb_gamescope.isChecked(), netns_ovr, pads_ovr, iso_dbus_ovr=_tri(self.cb_iso_dbus_ovr), exp_wl_ovr=_tri(self.cb_exp_wl_ovr), iso_dev_ovr=_tri(self.cb_iso_dev_ovr), no_split=_no_sp, wm_ovr=self.cb_wm_ovr.currentText(), mon_ovr=self.cb_mon_ovr.currentData())
         self._launch_guard_until = time.monotonic() + 5.0
         self.btn_launch.setEnabled(False); self._append_gui_log("> " + " ".join(cmd))
         def done(rc):
@@ -639,15 +665,17 @@ class MainWindow(QMainWindow):
 
     def swap_live_screens(self): self._start_cli("Swap screens", [os.path.join(core.BIN_DIR, "split-tile"), "swap"])
     def stop_selected(self):
-        if self.selected_slug: self._start_cli("Stop: " + self.selected_slug, [os.path.join(core.BIN_DIR, "split-stop"), self.selected_slug], on_done=lambda _rc: self._refresh_status())
-    def stop_all(self): self._start_cli("Stop all", [os.path.join(core.BIN_DIR, "split-stop")], open_log=True, on_done=lambda _rc: self._refresh_status())
+        if self.selected_slug: self._start_cli("Stop: " + self.selected_slug, [os.path.join(core.BIN_DIR, "split-stop"), self.selected_slug], on_done=lambda _rc: self._refresh_status(), extra_env={"SPLIT_DEBUG": "1"} if self.cb_split_debug.isChecked() else None)
+    def stop_all(self): self._start_cli("Stop all", [os.path.join(core.BIN_DIR, "split-stop")], open_log=True, on_done=lambda _rc: self._refresh_status(), extra_env={"SPLIT_DEBUG": "1"} if self.cb_split_debug.isChecked() else None)
 
-    def _start_cli(self, label, cmd, open_log=False, on_done=None):
+    def _start_cli(self, label, cmd, open_log=False, on_done=None, extra_env=None):
         if open_log: self._set_log_open(True); self.log_combo.setCurrentIndex(0)
         self._set_status(label + " running...")
         proc = QProcess(self); proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         qenv = QProcessEnvironment()
         for k, val in core.clean_env().items(): qenv.insert(str(k), str(val))
+        if extra_env:
+            for k, val in extra_env.items(): qenv.insert(str(k), str(val))
         proc.setProcessEnvironment(qenv); self._procs.append(proc)
         import codecs
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -730,6 +758,8 @@ class MainWindow(QMainWindow):
         new_h = core.safe_int(self.ui_cfg.get("height"), old_h, 660, 4320)
         if (new_w, new_h) != (old_w, old_h) and not self.isMaximized():
             self.resize(new_w, new_h)
+        _app = QApplication.instance()
+        if isinstance(_app, QApplication): _app.setStyleSheet(theme.get_qss(str(self.ui_cfg.get("ui_theme", "midnight"))))
         self._set_log_open(bool(self.ui_cfg.get("log_open", False)))
         self._sync_gamepad_mon()
         self._set_status("Global settings saved (~/.config/split-gui/ui.json).")
@@ -949,7 +979,7 @@ def run_app():
     srv = QLocalServer()
     srv.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
     srv.listen(srv_name)
-    app.setStyleSheet(theme.DARK_QSS)
+    app.setStyleSheet(theme.get_qss(str(core.load_ui_cfg().get("ui_theme", "midnight"))))
     if QSystemTrayIcon.isSystemTrayAvailable(): app.setQuitOnLastWindowClosed(False)
     win = MainWindow(smoke_mode=False)
     def _on_ipc():

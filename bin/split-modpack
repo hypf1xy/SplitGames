@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Non-destructive overlay mod loader, plugin manager, and LAN env preset helper."""
+import json, os, re, shutil, stat, sys, tempfile, zipfile
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local/share/split-screen")
+TOOLS_DIR = os.path.join(BASE, "tools")
+SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def valid_slug(s: str) -> bool:
+    return bool(s and not s.startswith((".", "-")) and ".." not in s and SLUG_RE.match(s))
+
+
+def load_game(slug: str) -> tuple[str, dict]:
+    p = os.path.join(BASE, "games", f"{slug}.json")
+    if not os.path.isfile(p):
+        raise FileNotFoundError(p)
+    return p, json.load(open(p, encoding="utf-8"))
+
+
+def save_game(p: str, d: dict) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".mp_", dir=os.path.dirname(p))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2); f.write("\n")
+        os.replace(tmp, p)
+    except Exception:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+
+
+def add_override(cur: str, key: str, mode: str = "n,b") -> str:
+    low = key.lower(); out: list[str] = []
+    for item in cur.split(";"):
+        it = item.strip()
+        if not it: continue
+        if "=" in it:
+            kp, vp = it.split("=", 1)
+            kept = [x.strip() for x in kp.split(",") if x.strip() and x.strip().lower() != low]
+            if kept: out.append(",".join(kept) + "=" + vp.strip())
+        elif it.lower() != low:
+            out.append(it)
+    out.append(f"{key}={mode}")
+    return ";".join(out)
+
+
+def safe_unzip(zp: str, dst: str) -> None:
+    os.makedirs(dst, exist_ok=True); dr = os.path.realpath(dst)
+    with zipfile.ZipFile(zp, "r") as zf:
+        for info in zf.infolist():
+            nm = info.filename.replace("\\", "/")
+            if not nm or nm.startswith("/") or "\x00" in nm or ".." in [x for x in nm.split("/") if x]:
+                raise RuntimeError(f"Unsafe zip entry: {info.filename!r}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise RuntimeError(f"Symlink refused: {info.filename!r}")
+            if os.path.commonpath([os.path.realpath(os.path.join(dr, nm)), dr]) != dr:
+                raise RuntimeError(f"Path escapes target: {info.filename!r}")
+        zf.extractall(dr)
+
+
+def plugin_root(slug: str) -> str:
+    _, cfg = load_game(slug)
+    exe_dir = os.path.dirname(str(cfg.get("exe", "")).replace("\\", "/"))
+    ovl = os.path.join(BASE, "games", slug, "overlay")
+    return os.path.join(ovl if exe_dir in ("", ".") else os.path.join(ovl, exe_dir), "BepInEx", "plugins")
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: split-modpack --list <slug> | --enable-bepinex <slug> [--archive zip] | --install-plugin <slug> <zip|dll> | --toggle-plugin <slug> <name> <on|off> | --remove-plugin <slug> <name> | --set-eoslan-env <slug> <on|off>")
+        return
+    cmd = args[0]
+    if len(args) < 2 or not valid_slug(args[1]):
+        sys.stderr.write("ERROR: Invalid slug.\n"); sys.exit(1)
+    slug = args[1]; gp, cfg = load_game(slug)
+    ovl = os.path.join(BASE, "games", slug, "overlay")
+    exe_dir = os.path.dirname(str(cfg.get("exe", "")).replace("\\", "/"))
+    target_dir = ovl if exe_dir in ("", ".") else os.path.join(ovl, exe_dir)
+
+    if cmd == "--list":
+        pr = plugin_root(slug); items = []
+        if os.path.isdir(pr):
+            for r, _ds, fs in os.walk(pr):
+                for fn in sorted(fs):
+                    if fn.lower().endswith((".dll", ".dll.disabled")):
+                        items.append({"name": os.path.relpath(os.path.join(r, fn), pr), "enabled": fn.lower().endswith(".dll")})
+        print(json.dumps({"bepinex": os.path.isdir(os.path.join(target_dir, "BepInEx")), "plugins": items}, indent=2)); return
+    if cmd == "--enable-bepinex":
+        arch = "x86" if str(cfg.get("arch", "x64")).lower() == "x86" else "x64"
+        arc = args[args.index("--archive") + 1] if "--archive" in args and args.index("--archive") + 1 < len(args) else ""
+        if arc:
+            safe_unzip(os.path.expanduser(arc), target_dir)
+        else:
+            src_d = os.path.join(TOOLS_DIR, f"bepinex_{arch}")
+            if not os.path.isdir(src_d):
+                sys.stderr.write(f"ERROR: {src_d} missing. Install via split-deps or pass --archive.\n"); sys.exit(1)
+            shutil.copytree(src_d, target_dir, dirs_exist_ok=True, symlinks=True)
+        os.makedirs(plugin_root(slug), exist_ok=True)
+        if not cfg.get("native", False):
+            env = cfg.setdefault("env", {})
+            env["WINEDLLOVERRIDES"] = add_override(str(env.get("WINEDLLOVERRIDES", "")), "winhttp", "n,b")
+        save_game(gp, cfg)
+        print(f"[split-modpack] Enabled BepInEx overlay for {slug}."); return
+    if cmd == "--install-plugin" and len(args) >= 3:
+        src = os.path.expanduser(args[2])
+        if not os.path.isfile(src): sys.stderr.write(f"ERROR: Plugin not found: {src}\n"); sys.exit(1)
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(src))[0]).strip("._") or "plugin"
+        dst = os.path.join(plugin_root(slug), stem); os.makedirs(dst, exist_ok=True)
+        if src.lower().endswith(".zip"): safe_unzip(src, dst)
+        else: shutil.copy2(src, os.path.join(dst, os.path.basename(src)))
+        print(f"[split-modpack] Installed plugin -> {dst}"); return
+    if cmd == "--toggle-plugin" and len(args) >= 4:
+        pr = os.path.realpath(plugin_root(slug))
+        cand = os.path.realpath(os.path.join(pr, args[2]))
+        if os.path.commonpath([cand, pr]) != pr: sys.exit(1)
+        want_on = args[3].lower() == "on"
+        if want_on and cand.lower().endswith(".dll.disabled") and os.path.isfile(cand): os.replace(cand, cand[:-9])
+        elif not want_on and cand.lower().endswith(".dll") and os.path.isfile(cand): os.replace(cand, cand + ".disabled")
+        print(f"[split-modpack] Toggled {args[2]} -> {'on' if want_on else 'off'}"); return
+    if cmd == "--remove-plugin" and len(args) >= 3:
+        pr = os.path.realpath(plugin_root(slug)); raw_p = os.path.join(pr, args[2]); cand = os.path.realpath(raw_p)
+        if os.path.commonpath([cand, pr]) != pr or cand == pr or os.path.islink(raw_p):
+            sys.stderr.write("ERROR: Invalid plugin path.\n"); sys.exit(1)
+        if os.path.isdir(cand): shutil.rmtree(cand)
+        elif os.path.isfile(cand): os.remove(cand)
+        print(f"[split-modpack] Removed {args[2]}"); return
+    if cmd == "--set-eoslan-env" and len(args) >= 3:
+        env = cfg.setdefault("env", {})
+        if args[2].lower() == "on":
+            env["EOSLAN_BROADCAST"] = "1"; env["EOSLAN_PORT"] = "7777"; env["EOSLAN_LOG"] = "0"
+        else:
+            for k in ("EOSLAN_BROADCAST", "EOSLAN_PORT", "EOSLAN_LOG"): env.pop(k, None)
+        save_game(gp, cfg)
+        print(f"[split-modpack] EOSLAN env -> {args[2]}"); return
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

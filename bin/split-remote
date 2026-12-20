@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Remote-play capability probe, Sunshine/Apollo app installer, and token-auth X11 MJPEG preview."""
+import hmac, http.server, json, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser("~")
+BIN_DIR = os.path.join(HOME, ".local/bin")
+SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def valid_slug(s: str) -> bool:
+    return bool(s and not s.startswith((".", "-")) and ".." not in s and SLUG_RE.match(s))
+
+
+def check_env() -> dict:
+    gs = "/usr/bin/gamescope" if os.path.isfile("/usr/bin/gamescope") else (shutil.which("gamescope") or "")
+    gs_hl = False
+    if gs:
+        try:
+            r = subprocess.run([gs, "--help"], capture_output=True, text=True, timeout=2, check=False)
+            gs_hl = "--backend" in (r.stdout + r.stderr)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {
+        "session_type": os.environ.get("XDG_SESSION_TYPE", "unknown"),
+        "sunshine": bool(shutil.which("sunshine")), "apollo": bool(shutil.which("apollo")),
+        "pactl": bool(shutil.which("pactl")), "ffmpeg": bool(shutil.which("ffmpeg")),
+        "gst_launch": bool(shutil.which("gst-launch-1.0")), "uinput_rw": os.access("/dev/uinput", os.W_OK),
+        "gamescope_headless": gs_hl, "vulkaninfo": bool(shutil.which("vulkaninfo")),
+    }
+
+
+def make_app_entry(slug: str, slot: int, w: int = 1280, h: int = 720) -> dict:
+    run_b = os.path.join(BIN_DIR, "split-run"); aud_b = os.path.join(BIN_DIR, "split-audio")
+    sink = f"split_{re.sub(r'[^A-Za-z0-9_]', '_', slug)}_p{slot}"
+    return {
+        "name": f"SplitGames {slug} P{slot}",
+        "detached": [f"env PULSE_SINK={shlex.quote(sink)} PIPEWIRE_NODE={shlex.quote(sink)} {shlex.quote(run_b)} {shlex.quote(slug)} --wait"],
+        "prep-cmd": [{"do": f"{shlex.quote(aud_b)} --create {shlex.quote(slug)} {slot} null", "undo": f"{shlex.quote(aud_b)} --cleanup {shlex.quote(slug)}"}],
+        "output": "", "_hint_headless": f"gamescope --backend headless -W {w} -H {h} --", "_hint_audio_sink": sink,
+    }
+
+
+def install_sunshine_app(slug: str, slot: int, apps_path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(apps_path)), exist_ok=True)
+    data: dict = {"env": {}, "apps": []}
+    if os.path.isfile(apps_path):
+        shutil.copy2(apps_path, f"{apps_path}.bak.{int(time.time())}")
+        loaded = json.load(open(apps_path, encoding="utf-8"))
+        if isinstance(loaded, dict): data = loaded
+    apps = data.setdefault("apps", [])
+    if not isinstance(apps, list): raise RuntimeError("apps.json 'apps' must be a list.")
+    entry = {k: v for k, v in make_app_entry(slug, slot).items() if not k.startswith("_")}
+    idx = next((i for i, a in enumerate(apps) if isinstance(a, dict) and a.get("name") == entry["name"]), None)
+    if idx is None: apps.append(entry)
+    else: apps[idx] = entry
+    fd, tmp = tempfile.mkstemp(prefix=".apps_", dir=os.path.dirname(os.path.abspath(apps_path)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f: json.dump(data, f, indent=2); f.write("\n")
+        os.replace(tmp, apps_path)
+    except Exception:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+    print(f"[split-remote] Installed '{entry['name']}' into {apps_path}")
+
+
+class _PreviewServer(http.server.ThreadingHTTPServer):
+    token: str = ""
+    fps: int = 20
+
+
+class _PreviewHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:
+        return
+
+    def do_GET(self) -> None:
+        tok_want = str(getattr(self.server, "token", ""))
+        m = re.search(r"[?&]token=([^&]+)", self.path)
+        if not hmac.compare_digest(m.group(1) if m else "", tok_want):
+            self.send_response(403); self.end_headers(); return
+        if self.path.startswith("/stream"):
+            disp = os.environ.get("DISPLAY", ":0"); fps = int(getattr(self.server, "fps", 20))
+            proc = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-f", "x11grab", "-framerate", str(fps), "-i", disp, "-f", "mpjpeg", "-q:v", "6", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                self.send_response(200); self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg"); self.end_headers()
+                if proc.stdout is not None:
+                    while chunk := proc.stdout.read(32768): self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                proc.terminate()
+                try: proc.wait(timeout=2)
+                except subprocess.TimeoutExpired: proc.kill()
+            return
+        html = f"<!doctype html><html><body style='margin:0;background:#000'><img src='/stream?token={tok_want}' style='width:100vw;height:100vh;object-fit:contain'></body></html>".encode()
+        self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers(); self.wfile.write(html)
+
+
+def run_mjpeg(bind: str, port: int, fps: int, allow_lan: bool) -> None:
+    if not shutil.which("ffmpeg"): sys.stderr.write("ERROR: ffmpeg required.\n"); sys.exit(1)
+    if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+        sys.stderr.write("[split-remote] WARN: Wayland session detected; x11grab only captures X11/XWayland.\n")
+    if bind not in ("127.0.0.1", "::1", "localhost") and not allow_lan:
+        sys.stderr.write("ERROR: Refusing non-loopback bind without --allow-lan.\n"); sys.exit(1)
+    tok = secrets.token_urlsafe(24)
+    srv = _PreviewServer((bind, port), _PreviewHandler)
+    srv.token = tok
+    srv.fps = max(1, min(60, fps))
+    signal.signal(signal.SIGTERM, lambda _s, _f: srv.server_close())
+    print(f"[split-remote] Preview URL: http://{bind}:{port}/?token={tok}", flush=True)
+    try: srv.serve_forever()
+    except (KeyboardInterrupt, OSError): pass
+    finally: srv.server_close()
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: split-remote --check | --export-sunshine <slug> <slot> | --install-sunshine <slug> <slot> [--apps-json path] | --mjpeg-preview [--bind 127.0.0.1] [--port 8765] [--fps 20] [--allow-lan] | --cleanup <slug>")
+        return
+    cmd = args[0]
+    if cmd == "--check": print(json.dumps(check_env(), indent=2)); return
+    if cmd in ("--export-sunshine", "--install-sunshine") and len(args) >= 3 and valid_slug(args[1]) and args[2].isdigit():
+        slug, slot = args[1], max(1, min(4, int(args[2])))
+        if cmd == "--export-sunshine": print(json.dumps(make_app_entry(slug, slot), indent=2)); return
+        ap = os.path.expanduser(args[args.index("--apps-json") + 1]) if "--apps-json" in args and args.index("--apps-json") + 1 < len(args) else os.path.join(HOME, ".config/sunshine/apps.json")
+        install_sunshine_app(slug, slot, ap); return
+    if cmd == "--mjpeg-preview":
+        bind = args[args.index("--bind") + 1] if "--bind" in args and args.index("--bind") + 1 < len(args) else "127.0.0.1"
+        port = int(args[args.index("--port") + 1]) if "--port" in args and args.index("--port") + 1 < len(args) and args[args.index("--port") + 1].isdigit() else 8765
+        fps = int(args[args.index("--fps") + 1]) if "--fps" in args and args.index("--fps") + 1 < len(args) and args[args.index("--fps") + 1].isdigit() else 20
+        run_mjpeg(bind, port, fps, "--allow-lan" in args); return
+    if cmd == "--cleanup" and len(args) >= 2 and valid_slug(args[1]):
+        subprocess.run([os.path.join(BIN_DIR, "split-audio"), "--cleanup", args[1]], check=False); return
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

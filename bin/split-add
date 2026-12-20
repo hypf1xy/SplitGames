@@ -1055,8 +1055,11 @@ proxy_info = ""
 galaxy_hits = [] if (shared_app_dir or native) else find_all_dlls(gameroot, exe_abs, "galaxy64.dll" if want_64 else "galaxy.dll", "galaxy.dll" if want_64 else "galaxy64.dll")
 galaxy_dir, galaxy_dll = galaxy_hits[0] if galaxy_hits else (None, None)
 if galaxy_mode == "auto":
+    _g_gal_def = str(gcfg.get("default_galaxy_mode", "auto")).lower()
     if not galaxy_explicit and "galaxy_mode" in prev_cfg:
         galaxy_mode = prev_cfg["galaxy_mode"]
+    elif not galaxy_explicit and _g_gal_def == "none":
+        galaxy_mode = "none"
     else:
         galaxy_mode = "dll" if galaxy_dll else "none"
 galaxy_info = ""
@@ -1196,6 +1199,14 @@ if "hidraw" in prev_cfg:
     cfg["hidraw"] = prev_cfg["hidraw"]
 elif str(gcfg.get("default_hidraw", "auto")).lower() in ("true", "false"):
     cfg["hidraw"] = (str(gcfg.get("default_hidraw")).lower() == "true")
+for _dk, _gk in (("net_backend", "default_net_backend"), ("layout_mode", "default_layout_mode"), ("wm_backend", "default_wm_backend"), ("border_color", "default_border_color")):
+    _dv = str(gcfg.get(_gk, "") or "").strip()
+    if _dk not in prev_cfg and _dv and _dv != "auto": cfg[_dk] = _dv
+if "divider_px" not in prev_cfg and g_int(gcfg, "default_divider_px", 0, 0, 16) > 0: cfg["divider_px"] = g_int(gcfg, "default_divider_px", 0, 0, 16)
+for _bk, _gk in (("hide_panels", "default_hide_panels"), ("black_backdrop", "default_black_backdrop")):
+    if _bk not in prev_cfg and gcfg.get(_gk, False): cfg[_bk] = True
+if "cpu_affinity" not in prev_cfg and str(gcfg.get("default_cpu_affinity", "") or "") == "auto": cfg["cpu_affinity"] = "auto"
+if "exit_chord" not in prev_cfg and gcfg.get("default_exit_chord", True) is False: cfg["exit_chord"] = False
 os.makedirs(os.path.join(base, "games"), exist_ok=True)
 open(cfg_out, "w").write(json.dumps(cfg, indent=2) + chr(10))
 print(f"[split-add] {gname} -> {cfg_out} (native={native}, arch={arch}, AppID={appid}, Goldberg={gb_mode}, EOS={eos_mode}, SteamRT={cfg.get('steam_runtime', 'none')})")

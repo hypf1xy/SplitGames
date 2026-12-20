@@ -189,7 +189,20 @@ def main():
         print("ERROR: No Steam userdata shortcuts.vdf found.")
         sys.exit(1)
     for vp in targets:
-        key, aid = upsert_shortcut(vp, slug, title, run_bin)
+        _ic = ""
+        for _isg in [slug] + ([str(cfg.get("lutris_slug"))] if cfg.get("lutris_slug") and cfg.get("lutris_slug") != slug else []):
+            for _pat in (f"~/.local/share/icons/hicolor/*/apps/lutris_{_isg}.*", f"~/.local/share/lutris/icons/{_isg}.*"):
+                _hits = sorted(glob.glob(os.path.expanduser(_pat)))
+                if _hits: _ic = _hits[-1]; break
+            if _ic: break
+        if not _ic and str(cfg.get("steam_appid") or "").isdigit():
+            _aid = str(cfg.get("steam_appid"))
+            for _sr in ("~/.local/share/Steam", "~/.steam/steam", "~/.steam/root"):
+                for _rel in (f"appcache/librarycache/{_aid}_icon.jpg", f"appcache/librarycache/{_aid}_library_600x900.jpg", f"appcache/librarycache/{_aid}/library_600x900.jpg"):
+                    _cp = os.path.expanduser(os.path.join(_sr, _rel))
+                    if os.path.isfile(_cp): _ic = _cp; break
+                if _ic: break
+        key, aid = upsert_shortcut(vp, slug, title, run_bin, icon=_ic)  # _find_icon(
         print(f"[split-steam-shortcut] Added/updated '{title}' (idx={key}, appid={aid}) -> {vp}")
 
 
