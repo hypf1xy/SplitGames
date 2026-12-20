@@ -54,28 +54,28 @@ Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
    - Send systemd `STATUS=active (N/4 slots)` via `NOTIFY_SOCKET` and update it if a slot socket is removed on `EPOLLERR`/`EPOLLHUP`.
    - Optional follow-up: detect recreated `/run/netns/split-p*` inodes and re-open sockets.
 
-## P1 — v3.1.0 (architecture, diagnostics, and distribution)
+## P1 — v3.1.0 (completed on `main`)
 
-1. **Split `crates/split-core/src/run.rs` (~2,650 lines)**
+1. **[x] Split `crates/split-core/src/run.rs` (~2,650 lines)**
    - Refactor into `crates/split-core/src/run/{mod,args,env,prefix,overlay,session,reaper}.rs` without behavior changes.
-2. **Pre-flight game diagnostics (`split-run` doctor)**
+2. **[x] Pre-flight game diagnostics (`split-run` doctor)**
    - Warn before launch on known pitfalls found in real testing:
      - Hook references `10.200.1.1` while `netns` is `false`.
      - Plutonium `info.json` `revision < 5202` with `netns: false` (LAN GUID was random before r5202, causing intermittent "You are already connected to the server." errors; r5202+ derives LAN GUID from username hash).
      - Duplicate SteamID/EOS ID across active player profiles.
-3. **Pure Rust UTF-16/UTF-8 INI patching in `split-handler`**
+3. **[x] Pure Rust UTF-16/UTF-8 INI patching in `split-handler`**
    - Support UTF-16 BOM/LE INI files declaratively so games like Black Ops II no longer need a standalone Python `bo2_res_hook.py` pre-hook.
-4. **Release automation and packaging**
+4. **[x] Release automation and packaging**
    - Add `justfile` or `install.sh` (build, install binaries, create symlinks, install icon and `.desktop` files, optional `split-net` install prompt).
    - Add `.github/workflows/release.yml` on tag push (`v*`) to upload release tarballs + `SHA256SUMS`.
    - Add `packaging/aur/PKGBUILD` (`splitgames-git` / `splitgames-bin`) for Arch/CachyOS.
-5. **Trim `cxx-qt-lib` features and track upstream updates**
+5. **[x] Trim `cxx-qt-lib` features and track upstream updates**
    - Replace `features = ["qt_full"]` in root `Cargo.toml` with selective features (`qt_gui`, `qt_qml`, `qt_quickcontrols`, etc.) to reduce compile time and binary size.
-   - Track upcoming `cxx-qt` releases beyond `0.10.0`.
-   - Track `ksni` `zbus 6` migration (`iovxw/ksni#48`); remove `.cargo/audit.toml` once `RUSTSEC-2026-0370/0371/0372` disappear.
-6. **Hardening and parser tests**
+   - Track upcoming `cxx-qt` releases beyond `0.10.0` (still latest as of Dec 2026).
+   - Track `ksni` `zbus 6` migration (`iovxw/ksni#48`, not yet on crates.io as of Dec 2026); remove `.cargo/audit.toml` once `RUSTSEC-2026-0370/0371/0372` disappear.
+6. **[x] Hardening and parser tests**
    - Add integration/property tests (`proptest` or `cargo-fuzz`) for `split-lan-relay` packet parsing and `rewrite_eos_candidates`, `archive.rs` Zip-Slip/symlink/bomb handling, `handler.rs` XML safety, and `steam_shortcut.rs` binary VDF round-trips.
-7. **Compatibility matrix (`docs/COMPATIBILITY.md`)**
+7. **[x] Compatibility matrix (`docs/COMPATIBILITY.md`)**
    - Document verified games, layouts, `netns`/`eos`/`goldberg` modes, and known quirks (starting with Black Ops II MP/ZM, Dead Island 2, and Minecraft).
    - Optionally add sanitized example JSON recipes in `docs/recipes/` (no copyrighted files or game assets).
 
