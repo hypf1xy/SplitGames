@@ -859,3 +859,56 @@ mod tests {
         assert!(apply_ini_patch(&fp, "S", "k", "v").is_err());
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn text_encoding_round_trips_arbitrary_unicode(text in "\\PC{0,120}") {
+            for enc in [
+                TextEncoding::Utf8,
+                TextEncoding::Utf8Bom,
+                TextEncoding::Utf16LeBom,
+                TextEncoding::Utf16BeBom,
+                TextEncoding::Utf16Le,
+                TextEncoding::Utf16Be,
+            ] {
+                let encoded = encode_text(&text, enc);
+                let hint = match enc {
+                    TextEncoding::Utf16Le | TextEncoding::Utf16Be => Some(enc),
+                    _ => None,
+                };
+                let (decoded, got_enc) = decode_text_bytes(&encoded, hint).expect("decode");
+                prop_assert_eq!(decoded, text.as_str());
+                if !text.is_empty() || matches!(enc, TextEncoding::Utf8 | TextEncoding::Utf8Bom | TextEncoding::Utf16LeBom | TextEncoding::Utf16BeBom) {
+                    prop_assert_eq!(got_enc, enc);
+                }
+            }
+        }
+
+        #[test]
+        fn decode_xml_bytes_never_panics(raw in prop::collection::vec(any::<u8>(), 0..256)) {
+            let _ = decode_xml_bytes(&raw);
+        }
+
+        #[test]
+        fn xml_patch_always_rejects_doctype_and_entity(
+            name in "[a-zA-Z]{1,8}",
+            body in "[a-zA-Z0-9 ]{0,16}",
+        ) {
+            let td = tempfile::tempdir().unwrap();
+            let f_dt = td.path().join("dt.xml");
+            std::fs::write(&f_dt, format!("<!DOCTYPE {name} [<!ENTITY x \"1\">]><r>{body}</r>")).unwrap();
+            prop_assert!(apply_xml_patch(&f_dt, "r", "v", None).is_err());
+
+            let f_en = td.path().join("en.xml");
+            std::fs::write(&f_en, format!("<r><!ENTITY {name} \"{body}\"></r>")).unwrap();
+            prop_assert!(apply_xml_patch(&f_en, "r", "v", None).is_err());
+        }
+    }
+}

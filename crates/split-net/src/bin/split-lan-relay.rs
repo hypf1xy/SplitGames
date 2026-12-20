@@ -1305,3 +1305,71 @@ mod tests {
         assert_eq!(format_status(0), "STATUS=active (0/4 slots)");
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn classify_and_parse_never_panics_or_self_routes(
+            frame in prop::collection::vec(any::<u8>(), 0..256),
+            rx_slot in 1u8..=4,
+        ) {
+            if let Some(pkt) = classify_and_parse(&frame, rx_slot) {
+                prop_assert!(pkt.payload.len() <= frame.len());
+                prop_assert_ne!(pkt.kind, PacketKind::EosPeer(rx_slot));
+            }
+        }
+
+        #[test]
+        fn rewrite_eos_candidates_preserves_untouched_and_grows_on_change(
+            payload in prop::collection::vec(any::<u8>(), 0..256),
+            src_slot in 1u8..=4,
+        ) {
+            let mut out = vec![0xAAu8];
+            let changed = rewrite_eos_candidates(&payload, src_slot, &mut out);
+            if !changed {
+                prop_assert_eq!(out, vec![0xAAu8]);
+            } else {
+                prop_assert!(out.len() > payload.len());
+            }
+        }
+
+        #[test]
+        fn eos_broadcast_packet_round_trips_through_builder_and_parser(
+            id in any::<u16>(),
+            sport in 1024u16..=65535,
+            dport in 1024u16..47584,
+            payload in prop::collection::vec(any::<u8>(), 0..1400),
+        ) {
+            prop_assume!(!NOISE_PORTS.contains(&dport));
+            let mut pkt = Vec::new();
+            prop_assert!(build_ipv4_udp_packet(
+                id,
+                LOOPBACK_IP,
+                EOS_BROADCAST_IP,
+                sport,
+                dport,
+                &payload,
+                &mut pkt,
+            ));
+            prop_assert_eq!(ipv4_header_checksum(&pkt[..IPV4_HDR_LEN]), 0);
+            prop_assert_ne!(u16::from_be_bytes([pkt[26], pkt[27]]), 0);
+
+            let mut frame = Vec::with_capacity(ETH_HDR_LEN + pkt.len());
+            frame.extend_from_slice(&[0u8; 12]);
+            frame.extend_from_slice(&0x0800u16.to_be_bytes());
+            frame.extend_from_slice(&pkt);
+
+            let parsed = classify_and_parse(&frame, 1).expect("valid EOS broadcast frame");
+            prop_assert_eq!(parsed.kind, PacketKind::EosBroadcast);
+            prop_assert_eq!(parsed.src_port, sport);
+            prop_assert_eq!(parsed.dst_port, dport);
+            prop_assert_eq!(parsed.payload, payload.as_slice());
+        }
+    }
+}

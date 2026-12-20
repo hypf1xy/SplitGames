@@ -458,3 +458,43 @@ mod tests {
         assert!(load_binary_vdf(&bad).is_err());
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn vdf_val_strategy() -> impl Strategy<Value = VdfVal> {
+        let leaf = prop_oneof![
+            "[^\0]{0,24}".prop_map(VdfVal::Str),
+            any::<u32>().prop_map(VdfVal::Int),
+        ];
+        leaf.prop_recursive(2, 16, 4, |inner| {
+            prop::collection::vec(("[^\0]{0,16}", inner), 0..4).prop_map(VdfVal::Map)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn binary_vdf_round_trips_nested_maps(
+            entries in prop::collection::vec(("[^\0]{0,16}", vdf_val_strategy()), 0..6),
+        ) {
+            let mut buf = Vec::new();
+            encode_map(&entries, &mut buf).expect("encode valid VDF map");
+            let mut pos = 0usize;
+            let decoded = read_map(&buf, &mut pos).expect("decode valid VDF map");
+            prop_assert_eq!(pos, buf.len());
+            prop_assert_eq!(decoded, entries);
+        }
+
+        #[test]
+        fn read_map_never_panics_on_arbitrary_bytes(
+            data in prop::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let mut pos = 0usize;
+            let _ = read_map(&data, &mut pos);
+        }
+    }
+}

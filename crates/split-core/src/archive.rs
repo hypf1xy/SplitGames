@@ -528,3 +528,80 @@ mod tests {
         assert!(safe_join(dir.path(), "sub/file.ini").is_ok());
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::io::Cursor;
+    use std::path::Component;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn validate_rel_path_blocks_traversal_and_absolute(
+            raw in "[a-zA-Z0-9._/\\\\:-]{0,64}",
+        ) {
+            if let Ok(rel) = validate_rel_path(&raw) {
+                for comp in rel.components() {
+                    prop_assert!(!matches!(
+                        comp,
+                        Component::Prefix(_) | Component::RootDir | Component::ParentDir
+                    ));
+                }
+            }
+        }
+
+        #[test]
+        fn safe_join_never_escapes_root(
+            raw in "(\\.\\./|/|\\\\|[a-zA-Z]:\\\\)?[a-zA-Z0-9._/\\\\-]{0,48}",
+        ) {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path().canonicalize().unwrap_or_else(|_| td.path().to_path_buf());
+            if let Ok(joined) = safe_join(&root, &raw) {
+                prop_assert!(joined.starts_with(&root));
+            }
+        }
+
+        #[test]
+        fn safe_join_rejects_nul_bytes(
+            prefix in "[a-zA-Z0-9_]{0,12}",
+            suffix in "[a-zA-Z0-9_]{0,12}",
+        ) {
+            let td = tempfile::tempdir().unwrap();
+            let bad = format!("{prefix}\0{suffix}");
+            prop_assert!(safe_join(td.path(), &bad).is_err());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn safe_extract_zip_never_panics_on_arbitrary_bytes(
+            data in prop::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let td = tempfile::tempdir().unwrap();
+            let zpath = td.path().join("fuzz.zip");
+            let dst = td.path().join("out");
+            std::fs::create_dir_all(&dst).unwrap();
+            std::fs::write(&zpath, &data).unwrap();
+            let _ = safe_extract_zip(&zpath, &dst);
+        }
+    }
+
+    #[test]
+    fn copy_capped_rejects_overflow_above_extract_and_single_caps() {
+        let td = tempfile::tempdir().unwrap();
+        let fp = td.path().join("cap.bin");
+        let mut f = File::create(&fp).unwrap();
+        let mut total = MAX_EXTRACT_BYTES;
+        assert!(copy_capped(&mut Cursor::new(b"ab"), &mut f, &mut total).is_err());
+
+        let fp2 = td.path().join("cap2.bin");
+        let mut f2 = File::create(&fp2).unwrap();
+        let mut total2 = MAX_SINGLE_FILE_BYTES;
+        assert!(copy_capped(&mut Cursor::new(b"a"), &mut f2, &mut total2).is_ok());
+    }
+}

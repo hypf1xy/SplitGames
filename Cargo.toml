@@ -44,4 +44,5 @@ cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }
 ksni = { version = "0.3.9", default-features = false, features = ["blocking", "async-io"] }
 evdev = "0.13.2"
 
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 split-core = { path = "crates/split-core" }
