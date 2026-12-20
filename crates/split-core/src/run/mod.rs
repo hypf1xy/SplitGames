@@ -28,6 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod args;
+mod doctor;
 mod env;
 mod overlay;
 mod prefix;
@@ -487,6 +488,16 @@ pub fn cli_main(args: &[String]) -> i32 {
         pads.len()
     );
     warn_low_ram(players, native);
+    doctor::run_preflight_warnings(&doctor::DoctorCtx {
+        cfg: &cfg,
+        base: &base,
+        game_dir: &game_dir_cfg,
+        slug,
+        players,
+        prof_names: &prof_names,
+        native,
+        use_netns,
+    });
 
     let umu_bin = {
         let lutris_umu = home_dir().join(".local/share/lutris/runtime/umu/umu-run");
