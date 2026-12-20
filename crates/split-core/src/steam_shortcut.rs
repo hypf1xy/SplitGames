@@ -483,6 +483,7 @@ mod proptests {
         ) {
             let mut buf = Vec::new();
             encode_map(&entries, &mut buf).expect("encode valid VDF map");
+            buf.push(TYPE_END);
             let mut pos = 0usize;
             let decoded = read_map(&buf, &mut pos).expect("decode valid VDF map");
             prop_assert_eq!(pos, buf.len());
