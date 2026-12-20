@@ -133,6 +133,16 @@ def esc_ovl(p):
         p = p.replace(chr(92), chr(92) * 2).replace(":", chr(92) + ":").replace(",", chr(92) + ",")
     return p
 
+def safe_ovl_arg(p, link_dir, tag):
+    if not any(ch in p for ch in (":", ",", chr(92))):
+        return p
+    os.makedirs(link_dir, mode=0o700, exist_ok=True)
+    lp = os.path.join(link_dir, tag)
+    if os.path.islink(lp) or os.path.exists(lp):
+        os.unlink(lp)
+    os.symlink(os.path.abspath(p), lp)
+    return lp
+
 def to_win_path(p):
     return "Z:" + os.path.abspath(p).replace("/", chr(92))
 
@@ -781,8 +791,11 @@ try:
                 raise RuntimeError(f"{mnt} is already mounted! Run split-stop first.")
             os.makedirs(mnt, exist_ok=True); os.makedirs(wrk, exist_ok=True)
             lowers = [d for d in (p_ovl, shared_overlay, gameroot) if os.path.isdir(d)]
-            lower_str = ":".join(esc_ovl(d) for d in lowers)
-            subprocess.run(["fuse-overlayfs", "-o", f"lowerdir={lower_str}", "-o", f"upperdir={esc_ovl(upperdir)}", "-o", f"workdir={esc_ovl(wrk)}", mnt], check=True)
+            ovl_ldir = os.path.join(sdir, "ovl-links", f"{slug}-{i}")
+            lower_str = ":".join(safe_ovl_arg(d, ovl_ldir, f"L{k}") for k, d in enumerate(lowers))
+            up_arg = safe_ovl_arg(upperdir, ovl_ldir, "U")
+            wk_arg = safe_ovl_arg(wrk, ovl_ldir, "W")
+            subprocess.run(["fuse-overlayfs", "-o", f"lowerdir={lower_str}", "-o", f"upperdir={up_arg}", "-o", f"workdir={wk_arg}", mnt], check=True)
             exe_mnt = os.path.join(mnt, rel_exe)
             cwd_mnt = os.path.dirname(exe_mnt)
 

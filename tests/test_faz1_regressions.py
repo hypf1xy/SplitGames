@@ -128,8 +128,9 @@ def test_gamepad_no_reopen_loop_on_failed_path(monkeypatch):
     assert len(calls) == 2
 
 
-def test_esc_ovl_with_backslash_and_multi_lowerdir(tmp_path):
-    esc = _load_script_ast_fn("split-run", "esc_ovl")
+def test_safe_ovl_arg_with_special_chars_and_multi_lowerdir(tmp_path):
+    safe_ovl_arg = _load_script_ast_fn("split-run", "safe_ovl_arg")
+    ldir = tmp_path / "links"
     lo1 = tmp_path / "lo:a,1"
     lo2 = tmp_path / "lo\\b"
     up = tmp_path / "up:1"
@@ -139,12 +140,18 @@ def test_esc_ovl_with_backslash_and_multi_lowerdir(tmp_path):
         d.mkdir()
     (lo1 / "f1.txt").write_text("1", encoding="utf-8")
     (lo2 / "f2.txt").write_text("2", encoding="utf-8")
-    cmd = ["fuse-overlayfs", "-o", f"lowerdir={esc(str(lo1))}:{esc(str(lo2))}", "-o", f"upperdir={esc(str(up))}", "-o", f"workdir={esc(str(wk))}", str(mn)]
+    l1 = safe_ovl_arg(str(lo1), str(ldir), "L0")
+    l2 = safe_ovl_arg(str(lo2), str(ldir), "L1")
+    ua = safe_ovl_arg(str(up), str(ldir), "U")
+    wa = safe_ovl_arg(str(wk), str(ldir), "W")
+    cmd = ["fuse-overlayfs", "-o", f"lowerdir={l1}:{l2}", "-o", f"upperdir={ua}", "-o", f"workdir={wa}", str(mn)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode == 0:
         try:
             assert (mn / "f1.txt").is_file() and (mn / "f2.txt").is_file()
         finally:
             subprocess.run(["fusermount3", "-u", str(mn)], check=False)
+    elif any(m in r.stderr.lower() for m in ("device not found", "permission denied", "operation not permitted")):
+        pytest.skip(f"FUSE unavailable on runner: {r.stderr.strip()}")
     else:
-        pytest.fail(f"fuse-overlayfs multi/backslash failed: {r.stderr}")
+        pytest.fail(f"fuse-overlayfs with safe_ovl_arg failed: {r.stderr}")
