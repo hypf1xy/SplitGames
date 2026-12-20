@@ -2,16 +2,19 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Layouts
+import QtQuick.Window
 import org.kde.kirigami as Kirigami
 import io.splitgames.ui
 
 Kirigami.ApplicationWindow {
     id: root
     title: "SplitGames"
-    width: appBackend.winWidth
-    height: appBackend.winHeight
+    readonly property bool gamepadMode: Qt.application.arguments.indexOf("--gamepad") >= 0
+    width: root.gamepadMode ? 1280 : appBackend.winWidth
+    height: root.gamepadMode ? 800 : appBackend.winHeight
     minimumWidth: 1020
     minimumHeight: 660
+    visibility: root.gamepadMode ? Window.FullScreen : Window.Windowed
     visible: true
 
     property int pageIndex: 0
@@ -30,7 +33,7 @@ Kirigami.ApplicationWindow {
     readonly property var pal: palettes[appBackend.uiTheme] || palettes.midnight
     color: pal.bg
 
-    function syncGamepad() { appBackend.syncGamepad(padsPage.padTestChecked, appBackend.padNav, root.pageIndex, root.active, root.visible) }
+    function syncGamepad() { appBackend.syncGamepad(padsPage.padTestChecked, root.gamepadMode || appBackend.padNav, root.pageIndex, root.active, root.visible) }
     function openGuiLog() { logDrawer.opened = true; logDrawer.selectIndex(0) }
     function openGameLogs() { logDrawer.opened = true; if (logDrawer.sources.length > 1) logDrawer.selectIndex(1) }
     function openEditorForSelected() { if (String(appBackend.selectedSlug).length > 0) switchPage(1) }

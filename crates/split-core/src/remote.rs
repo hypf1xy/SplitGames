@@ -228,27 +228,10 @@ fn handle_preview_client(mut stream: TcpStream, token: &str, fps: u32) {
         return;
     }
     if path.starts_with("/stream") {
-        let disp = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
-        let Ok(mut child) = Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "error",
-                "-f",
-                "x11grab",
-                "-framerate",
-                &fps.to_string(),
-                "-i",
-                &disp,
-                "-f",
-                "mpjpeg",
-                "-q:v",
-                "6",
-                "-",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+        let src_mode = std::env::var("SPLIT_REMOTE_SOURCE").unwrap_or_else(|_| "auto".to_string());
+        let pw_target = std::env::var("SPLIT_REMOTE_TARGET").unwrap_or_else(|_| "gamescope".to_string());
+        let child_res = spawn_preview_capture(&src_mode, &pw_target, fps);
+        let Ok(mut child) = child_res else {
             let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         };
@@ -284,15 +267,26 @@ fn handle_preview_client(mut stream: TcpStream, token: &str, fps: u32) {
 }
 
 fn run_mjpeg(bind: &str, port: u16, fps: u32, allow_lan: bool) -> i32 {
-    if which("ffmpeg").is_none() {
-        eprintln!("ERROR: ffmpeg required.");
+    let src_mode = std::env::var("SPLIT_REMOTE_SOURCE").unwrap_or_else(|_| "auto".to_string());
+    let pw_target = std::env::var("SPLIT_REMOTE_TARGET").unwrap_or_else(|_| "gamescope".to_string());
+    let pw_ok = has_pipewire_capture();
+    if src_mode.eq_ignore_ascii_case("pipewire") && !pw_ok {
+        eprintln!("ERROR: gst-launch-1.0 with pipewiresrc + multipartmux required for PipeWire capture.");
+        return 1;
+    }
+    if !pw_ok && which("ffmpeg").is_none() {
+        eprintln!("ERROR: ffmpeg (x11grab) or gst-launch-1.0+pipewiresrc required.");
         return 1;
     }
     if std::env::var("XDG_SESSION_TYPE")
         .unwrap_or_default()
         .eq_ignore_ascii_case("wayland")
     {
-        eprintln!("[split-remote] WARN: Wayland session detected; x11grab only captures X11/XWayland.");
+        if pw_ok && pipewire_target_present(&pw_target) {
+            println!("[split-remote] Using native PipeWire capture (target-object={pw_target}, vaapi={}).", has_vaapi_encoder());
+        } else {
+            eprintln!("[split-remote] WARN: Wayland session detected; falling back to x11grab unless PipeWire target '{pw_target}' is active.");
+        }
     }
     if !is_loopback_bind(bind) && !allow_lan {
         eprintln!("ERROR: Refusing non-loopback bind without --allow-lan.");
@@ -358,6 +352,8 @@ pub fn stream_cli_main(args: &[String]) -> i32 {
                 "apollo": which("apollo").is_some(),
                 "pactl": which("pactl").is_some(),
                 "ffmpeg": which("ffmpeg").is_some(),
+                "pipewire_capture": has_pipewire_capture(),
+                "vaapi_enc": has_vaapi_encoder(),
                 "gamescope_headless": check_gamescope_headless(),
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
@@ -425,6 +421,8 @@ pub fn remote_cli_main(args: &[String]) -> i32 {
                 "ffmpeg": which("ffmpeg").is_some(),
                 "gst_launch": which("gst-launch-1.0").is_some(),
                 "uinput_rw": uinput_rw,
+                "pipewire_capture": has_pipewire_capture(),
+                "vaapi_enc": has_vaapi_encoder(),
                 "gamescope_headless": check_gamescope_headless(),
                 "vulkaninfo": which("vulkaninfo").is_some(),
             });
@@ -523,5 +521,185 @@ mod tests {
         install_sunshine_app("dead-island-2", 1, &ap).expect("install 2");
         let d: Value = serde_json::from_slice(&fs::read(&ap).unwrap()).unwrap();
         assert_eq!(d["apps"].as_array().unwrap().len(), 1);
+    }
+}
+
+fn valid_pw_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 128
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+fn gst_has_element(elem: &str) -> bool {
+    if which("gst-inspect-1.0").is_none() {
+        return false;
+    }
+    Command::new("gst-inspect-1.0")
+        .arg(elem)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn has_pipewire_capture() -> bool {
+    which("gst-launch-1.0").is_some()
+        && gst_has_element("pipewiresrc")
+        && gst_has_element("multipartmux")
+        && gst_has_element("jpegenc")
+}
+
+fn has_vaapi_encoder() -> bool {
+    Path::new("/dev/dri/renderD128").exists() && gst_has_element("vah264enc")
+}
+
+fn pipewire_target_present(target: &str) -> bool {
+    if !valid_pw_target(target) || which("pw-cli").is_none() {
+        return false;
+    }
+    Command::new("pw-cli")
+        .args(["ls", "Node"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(target))
+}
+
+fn build_pipewire_mjpeg_args(target: &str, fps: u32) -> Result<Vec<String>, String> {
+    if !valid_pw_target(target) {
+        return Err(format!("Invalid PipeWire target-object: {target:?}"));
+    }
+    let fps_c = fps.clamp(1, 60);
+    Ok(vec![
+        "-q".into(),
+        "pipewiresrc".into(),
+        "do-timestamp=true".into(),
+        format!("target-object={target}"),
+        "!".into(),
+        "queue".into(),
+        "leaky=downstream".into(),
+        "max-size-buffers=2".into(),
+        "!".into(),
+        "videoconvert".into(),
+        "!".into(),
+        "videorate".into(),
+        "!".into(),
+        format!("video/x-raw,framerate={fps_c}/1"),
+        "!".into(),
+        "jpegenc".into(),
+        "quality=75".into(),
+        "!".into(),
+        "multipartmux".into(),
+        "boundary=ffmpeg".into(),
+        "!".into(),
+        "fdsink".into(),
+        "fd=1".into(),
+    ])
+}
+
+#[allow(dead_code)]
+fn build_pipewire_record_args(
+    target: &str,
+    out_path: &Path,
+    use_vaapi: bool,
+) -> Result<Vec<String>, String> {
+    if !valid_pw_target(target) {
+        return Err(format!("Invalid PipeWire target-object: {target:?}"));
+    }
+    let enc = if use_vaapi { "vah264enc" } else { "x264enc" };
+    let mut args = vec![
+        "-e".into(),
+        "pipewiresrc".into(),
+        "do-timestamp=true".into(),
+        format!("target-object={target}"),
+        "!".into(),
+        "queue".into(),
+        "!".into(),
+        "videoconvert".into(),
+        "!".into(),
+        enc.into(),
+    ];
+    if !use_vaapi {
+        args.extend(["tune=zerolatency".into(), "speed-preset=veryfast".into()]);
+    }
+    args.extend([
+        "!".into(),
+        "h264parse".into(),
+        "!".into(),
+        "matroskamux".into(),
+        "!".into(),
+        "filesink".into(),
+        format!("location={}", out_path.display()),
+    ]);
+    Ok(args)
+}
+
+fn spawn_preview_capture(
+    src_mode: &str,
+    pw_target: &str,
+    fps: u32,
+) -> std::io::Result<std::process::Child> {
+    let use_pw = match src_mode.to_ascii_lowercase().as_str() {
+        "pipewire" => true,
+        "x11" => false,
+        _ => has_pipewire_capture() && pipewire_target_present(pw_target),
+    };
+    if use_pw
+        && let Ok(args) = build_pipewire_mjpeg_args(pw_target, fps)
+    {
+        return Command::new("gst-launch-1.0")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    let disp = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+    Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "x11grab",
+            "-framerate",
+            &fps.to_string(),
+            "-i",
+            &disp,
+            "-f",
+            "mpjpeg",
+            "-q:v",
+            "6",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+#[cfg(test)]
+mod pipewire_tests {
+    use super::*;
+
+    #[test]
+    fn pipewire_target_validation_blocks_pipeline_injection() {
+        assert!(valid_pw_target("gamescope"));
+        assert!(valid_pw_target("gamescope-0.1:out"));
+        assert!(!valid_pw_target(""));
+        assert!(!valid_pw_target("gamescope ! filesink location=/tmp/x"));
+        assert!(!valid_pw_target("a;rm -rf /"));
+    }
+
+    #[test]
+    fn builds_pipewire_mjpeg_and_vaapi_record_pipelines() {
+        let mj = build_pipewire_mjpeg_args("gamescope", 30).unwrap();
+        assert!(mj.contains(&"pipewiresrc".to_string()));
+        assert!(mj.contains(&"target-object=gamescope".to_string()));
+        assert!(mj.contains(&"boundary=ffmpeg".to_string()));
+
+        let va = build_pipewire_record_args("gamescope", Path::new("/tmp/out.mkv"), true).unwrap();
+        assert!(va.contains(&"vah264enc".to_string()));
+        let sw = build_pipewire_record_args("gamescope", Path::new("/tmp/out.mkv"), false).unwrap();
+        assert!(sw.contains(&"x264enc".to_string()));
     }
 }

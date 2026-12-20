@@ -19,6 +19,7 @@ evdev.workspace = true
 zip.workspace = true
 tar.workspace = true
 flate2.workspace = true
+zstd.workspace = true
 quick-xml.workspace = true
 reqwest.workspace = true
 subtle.workspace = true

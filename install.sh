@@ -55,6 +55,8 @@ MULTICALL_LINKS=(
   split-deps
   split-stream
   split-remote
+  split-backup
+  split-pad
 )
 
 if [ "$FORCE_BUILD" -eq 1 ] || [ ! -d "$ROOT_DIR/bin" ]; then

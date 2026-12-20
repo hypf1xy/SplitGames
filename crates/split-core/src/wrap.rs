@@ -769,6 +769,33 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
                 bwrap_args.extend(["--dev-bind".into(), d.clone(), d]);
             }
         }
+    } else if inst_bool(inst, "input_whitelist", false)
+        || env.get("SPLIT_INPUT_WHITELIST").map(String::as_str) == Some("1")
+    {
+        let wl_nodes: Vec<PathBuf> = keep_devs
+            .iter()
+            .filter(|d| {
+                d.starts_with("/dev/input/event") || d.starts_with("/dev/input/js")
+            })
+            .filter(|d| Path::new(d).exists())
+            .map(PathBuf::from)
+            .collect();
+        match crate::virtual_pad::build_input_whitelist_args(&wl_nodes) {
+            Ok(wl_args) => bwrap_args.extend(wl_args),
+            Err(e) => eprintln!("  [split-wrap] WARN: input_whitelist skipped: {e}"),
+        }
+        // Still mask non-/dev/input devices (such as other players' /dev/hidraw*)
+        let mut masked: Vec<String> = mask_devs
+            .into_iter()
+            .filter(|d| !d.starts_with("/dev/input/"))
+            .filter(|d| !keep_devs.contains(d) && !keep_hidraws.contains(d))
+            .collect();
+        masked.sort();
+        for d in masked {
+            if Path::new(&d).exists() {
+                bwrap_args.extend(["--bind".into(), "/dev/null".into(), d]);
+            }
+        }
     } else {
         let mut masked: Vec<String> = mask_devs
             .into_iter()

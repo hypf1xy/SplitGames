@@ -78,7 +78,7 @@ package() {
     split-run split-wrap split-tile split-stop split-audio split-chord \
     split-add split-register split-remove split-upgrade split-handler \
     split-handler.py split-steam-shortcut split-emu-cfg split-modpack \
-    split-recipe split-deps split-stream split-remote; do
+    split-recipe split-deps split-stream split-remote split-backup split-pad; do
     ln -s splitgames "$pkgdir/usr/bin/$link"
   done
 

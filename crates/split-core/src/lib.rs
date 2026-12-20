@@ -45,3 +45,5 @@ pub use validate::{
     ValidationError, valid_evdev_path, valid_hex_color, valid_slug, valid_steamid64,
     validate_profiles,
 };
+pub mod backup;
+pub mod virtual_pad;

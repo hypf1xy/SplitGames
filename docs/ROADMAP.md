@@ -81,18 +81,18 @@ Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
 
 ## P2 — v3.2.0 (major UX upgrades)
 
-1. **Virtual Xbox 360 (`uinput`) + `/dev/input` whitelist isolation**
+1. **[x] Virtual Xbox 360 (`uinput`) + `/dev/input` whitelist isolation** (`split-pad` + opt-in `input_whitelist` in `split-wrap`)
    - Replace `/dev/null` bind-masking with clean per-slot `/dev/input` whitelisting.
    - Add optional per-player virtual Xbox 360 controller via `/dev/uinput` so DualSense/Switch/unusual pads behave uniformly as XInput and survive wireless sleep/reconnect without losing slots.
 2. **Replace JSON string props in `crates/split-gui/src/bridge.rs` (~1,000+ lines)**
    - Move `gamesJson`, `padsJson`, `profilesJson`, etc. to `QAbstractListModel` / typed `QObject`s so QML stops calling `JSON.parse()` on updates and gets real `qmllint` type checking.
-3. **PipeWire capture + VA-API for `split-remote`**
+3. **[x] PipeWire capture + VA-API for `split-remote`** (`gst-launch-1.0 pipewiresrc` + `vah264enc`, automatic `x11grab` fallback)
    - Replace `ffmpeg x11grab` MJPEG preview with `gamescope`'s native PipeWire video node and hardware encoding where available.
 4. **Sequential launching and UX polish**
-   - Wait for slot 1 window readiness before spawning slot 2 (reduces shader/GPU launch contention).
-   - Add `split-backup` (single `tar.zst` export/import of game configs, `pad_order.json`, and profiles).
+   - [x] Wait for slot 1 window readiness (`gspid`, up to 10s default for 2+ gamescope players; override with `wait_for_window_sec` or `sequential_launch: false`).
+   - [x] Add `split-backup` (`tar.zst` export/list/import via `zstd 0.14.5` with `window_log_max(27)` and symlink/size caps).
    - Optional i18n (English + Turkish via Qt Linguist `.ts`).
-   - SteamOS/Bazzite exploration: fullscreen gamepad UI mode and optional `systemd-sysext` package for `split-net`.
+   - [x] Fullscreen gamepad UI mode (`split-gui-rs --gamepad`, 1280x800 + auto `padNav`); optional `systemd-sysext` remains backlog.
    - Test and document Hyprland and `niri` backends with screenshots.
 
 ## Next chat starter prompt

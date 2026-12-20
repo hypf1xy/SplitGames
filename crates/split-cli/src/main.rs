@@ -1,7 +1,7 @@
 //! Multicall CLI binary (`splitgames`): dispatches by argv[0] basename or subcommand.
 
 use split_core::{
-    add, audio, chord, deps, emu_cfg, handler, modpack, recipe, register, remote, remove, run,
+    add, audio, backup, chord, deps, emu_cfg, handler, modpack, recipe, register, remote, remove, run, virtual_pad,
     steam_shortcut, stop, tile, upgrade, wrap,
 };
 use std::process::ExitCode;
@@ -10,7 +10,7 @@ fn print_usage() {
     println!(
         "SplitGames CLI (multicall binary) v{}\n\
          Usage:\n\
-           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|stream|remote> [args...]\n\
+           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|stream|remote|backup|pad> [args...]\n\
          Or invoke via symlink named split-<tool>.",
         env!("CARGO_PKG_VERSION")
     );
@@ -41,6 +41,8 @@ fn main() -> ExitCode {
         "split-deps" => deps::cli_main(&rest),
         "split-stream" => remote::stream_cli_main(&rest),
         "split-remote" => remote::remote_cli_main(&rest),
+        "split-backup" => backup::cli_main(&rest),
+        "split-pad" => virtual_pad::cli_main(&rest),
         _ => match rest.first().map(String::as_str) {
             Some("run" | "split-run") => run::cli_main(&rest[1..]),
             Some("wrap" | "split-wrap") => wrap::cli_main(&rest[1..]),
@@ -60,6 +62,8 @@ fn main() -> ExitCode {
             Some("deps" | "split-deps") => deps::cli_main(&rest[1..]),
             Some("stream" | "split-stream") => remote::stream_cli_main(&rest[1..]),
             Some("remote" | "split-remote") => remote::remote_cli_main(&rest[1..]),
+            Some("backup" | "split-backup") => backup::cli_main(&rest[1..]),
+            Some("pad" | "split-pad") => virtual_pad::cli_main(&rest[1..]),
             Some("-h" | "--help" | "help") => {
                 print_usage();
                 0

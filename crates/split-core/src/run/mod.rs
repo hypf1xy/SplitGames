@@ -1195,6 +1195,10 @@ pub fn cli_main(args: &[String]) -> i32 {
                 "isolate_dev".into(),
                 Value::from(iso_dev_ovr.unwrap_or_else(|| cfg_bool(&cfg, "isolate_dev", false))),
             );
+            inst_map.insert(
+                "input_whitelist".into(),
+                Value::from(cfg_bool(&cfg, "input_whitelist", false)),
+            );
             inst_map.insert("fps_limit".into(), Value::from(cfg_i64(&cfg, "fps_limit", 60)));
             inst_map.insert("vkbasalt".into(), Value::from(cfg_bool(&cfg, "vkbasalt", true)));
             inst_map.insert("mangohud_af".into(), Value::from(cfg_i64(&cfg, "mangohud_af", 16)));
@@ -1304,7 +1308,17 @@ pub fn cli_main(args: &[String]) -> i32 {
         .and_then(|v| v.as_f64())
         .unwrap_or(1.0)
         .max(0.0);
-    let wfw = cfg_i64(&cfg, "wait_for_window_sec", 0).clamp(0, 60) as u64;
+    let seq_default = if cfg_bool(&cfg, "sequential_launch", true) && players > 1 && use_gs {
+        10
+    } else {
+        0
+    };
+    let wfw = if cfg.contains_key("wait_for_window_sec") {
+        cfg_i64(&cfg, "wait_for_window_sec", 0)
+    } else {
+        seq_default
+    }
+    .clamp(0, 60) as u64;
 
     let mut launched: Vec<(usize, Child)> = Vec::new();
     for (idx, spec) in cmds_to_launch.iter().enumerate() {
