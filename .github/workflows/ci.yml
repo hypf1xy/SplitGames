@@ -8,9 +8,12 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: 0
+
 jobs:
   check-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - name: Install system dependencies
@@ -26,8 +29,75 @@ jobs:
       - name: Test split-net
         run: cargo test -p split-net
 
+  shellcheck:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: ShellCheck system scripts
+        run: |
+          command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck)
+          shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag
+
+  gui:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Qt 6 and Kirigami dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libgl-dev libxkbcommon-dev libwayland-dev \
+            qmake6 qt6-base-dev qt6-base-dev-tools qt6-declarative-dev \
+            qt6-declarative-dev-tools qt6-svg-dev \
+            libkirigami-dev qml6-module-org-kde-kirigami qml6-module-org-kde-desktop \
+            qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            qml6-module-qtquick-window qml6-module-qtquick-dialogs \
+            qml6-module-qtquick-templates qml6-module-qtqml-workerscript
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build split-gui
+        run: cargo build -p split-gui
+      - name: Run qmllint
+        run: |
+          QMLLINT="$(command -v qmllint || command -v qmllint6 || true)"
+          [ -z "$QMLLINT" ] && [ -x /usr/lib/qt6/bin/qmllint ] && QMLLINT=/usr/lib/qt6/bin/qmllint
+          test -n "$QMLLINT"
+          mapfile -t QML_FILES < <(find crates/split-gui -name '*.qml' -type f | sort)
+          test "${#QML_FILES[@]}" -gt 0
+          TMP_QML_INC="$(mktemp -d)"
+          QML_OUT="$(mktemp)"
+          trap 'rm -rf "$TMP_QML_INC" "$QML_OUT"' EXIT
+          QML_INC=()
+          QML_MOD_DIR="$(find target -path '*/split-gui/*/out/qt-build-utils/qml_modules' -type d -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+          if [ -n "$QML_MOD_DIR" ]; then
+            cp -a "$QML_MOD_DIR/." "$TMP_QML_INC/"
+            while IFS= read -r qmldir_file; do
+              if grep -q 'qml/' "$qmldir_file"; then
+                qdir="$(dirname "$qmldir_file")"
+                [ -e "$qdir/qml" ] || ln -s "$PWD/crates/split-gui/qml" "$qdir/qml"
+              fi
+            done < <(find "$TMP_QML_INC" -name qmldir -type f)
+            QML_INC=(-I "$TMP_QML_INC")
+          fi
+          QML_RC=0
+          "$QMLLINT" "${QML_INC[@]}" "${QML_FILES[@]}" >"$QML_OUT" 2>&1 || QML_RC=$?
+          QML_FILTERED="$(grep -Ev 'is listed as component in .*qmldir but does not exist' "$QML_OUT" | sed '/^[[:space:]]*$/d' || true)"
+          if [ -n "$QML_FILTERED" ]; then
+            printf '%s\n' "$QML_FILTERED" >&2
+            exit 1
+          fi
+          if [ "$QML_RC" -ne 0 ] && ! grep -q 'is listed as component in .*qmldir but does not exist' "$QML_OUT"; then
+            cat "$QML_OUT" >&2
+            exit "$QML_RC"
+          fi
+      - name: Smoke test split-gui (offscreen)
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+          QT_QPA_PLATFORM=offscreen ./target/debug/split-gui --smoke
+
   audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
