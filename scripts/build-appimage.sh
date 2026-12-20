@@ -229,8 +229,15 @@ if [ "$DESKTOP_COUNT" -ne 1 ]; then
   exit 1
 fi
 desktop-file-validate "$APPDIR"/*.desktop
-test -e "$APPDIR/.DirIcon"
-test -x "$APPDIR/AppRun"
+if [ ! -e "$APPDIR/.DirIcon" ]; then
+  if [ -e "$APPDIR/split-gui.png" ]; then
+    ln -sfn split-gui.png "$APPDIR/.DirIcon"
+  else
+    cp -a "$ROOT_DIR/assets/icons/split-gui-256.png" "$APPDIR/.DirIcon"
+  fi
+fi
+[ -e "$APPDIR/.DirIcon" ] || { echo "ERROR: .DirIcon missing in $APPDIR" >&2; exit 1; }
+[ -x "$APPDIR/AppRun" ] || { echo "ERROR: AppRun not executable in $APPDIR" >&2; exit 1; }
 chmod -R a+rX "$APPDIR"
 
 APPIMAGE_NAME="SplitGames-${VERSION}-x86_64.AppImage"
