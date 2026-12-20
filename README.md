@@ -66,9 +66,9 @@ flowchart LR
 
 | Crate | Binary | Notes |
 | :--- | :--- | :--- |
-| `crates/split-core` | library | Pure Rust core with no Qt dependency (config, layouts, handlers, archives, Lutris/Steam shortcuts, overlay, audio) |
+| `crates/split-core` | library | Pure Rust core with no Qt dependency (config, layouts, handlers, archives, Lutris/Steam shortcuts, overlay, audio, backups, virtual pads) |
 | `crates/split-cli` | `splitgames` | Multicall binary invoked via symlinks such as `split-run`, `split-wrap`, `split-tile`, and `split-add` |
-| `crates/split-gui` | `split-gui-rs` | CXX-Qt 0.10 + QML/Kirigami launcher with `ksni` tray icon and Wayland `desktopFileName=split-gui` |
+| `crates/split-gui` | `split-gui-rs` | CXX-Qt 0.10 + QML/Kirigami launcher using `QAbstractListModel` subclasses, `ksni` tray icon, and Wayland `desktopFileName=split-gui` |
 | `crates/split-backdrop` | `split-backdrop` | Wayland layer-shell backdrop helper (`smithay-client-toolkit 0.21`) |
 | `crates/split-tui` | `split-tui` | Terminal UI for SSH and headless use (`ratatui 0.30` + `crossterm`) |
 | `crates/split-net` | `split-netexec`, `split-lan-relay` | Root network namespace launcher and cBPF raw UDP bridge |
@@ -85,7 +85,7 @@ Tested on CachyOS (Arch-based) with KDE Plasma 6.8.4 Wayland and Qt 6.12.1.
 sudo pacman -S gamescope bubblewrap fuse-overlayfs umu-launcher lutris iproute2 iptables   rust qt6-base qt6-declarative kirigami pkgconf libxkbcommon wayland
 ```
 
-`qt6-base`, `qt6-declarative`, and `kirigami` are only required to build `split-gui`.
+You can install `rust` instead of `rustup`. With `rustup`, run `rustup default stable` (add `clippy` if you run `split-update`). `qt6-base`, `qt6-declarative`, `qt6-svg`, `kirigami`, and `qqc2-desktop-style` are only required to build `split-gui`. For optional PipeWire capture and VA-API checks in `split-remote`, install `gst-plugins-good`, `gst-plugin-pipewire`, and `gst-plugin-va` (or `ffmpeg` for `x11grab` fallback).
 
 ### 2. Build and install
 
@@ -340,3 +340,99 @@ install -Dm644 desktop/split-gui.desktop ~/.local/share/applications/split-gui.d
 gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
 kbuildsycoca6 --noincremental 2>/dev/null || true
 ```
+
+## Prebuilt releases
+
+Releases for `v3.2.1` and newer publish `SplitGames-<tag>-x86_64.AppImage`, `splitgames-<tag>-linux-x86_64.tar.gz`, and `SHA256SUMS` on the [Releases](https://github.com/hypf1xy/SplitGames/releases) page. Verify downloads before running them:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+The AppImage is built on Ubuntu 26.04 (glibc 2.43) with Qt 6.10.2, Kirigami, and a static runtime, so it does not require `libfuse2`. It runs on CachyOS, Arch, Fedora, Ubuntu 26.04+, Debian Testing, and current SteamOS. Build from source on older distributions with glibc below 2.43.
+
+```bash
+chmod +x SplitGames-v3.2.1-x86_64.AppImage
+./SplitGames-v3.2.1-x86_64.AppImage           # Desktop GUI
+./SplitGames-v3.2.1-x86_64.AppImage --gamepad # 1280x800 fullscreen mode
+./SplitGames-v3.2.1-x86_64.AppImage --tui     # Terminal UI
+./SplitGames-v3.2.1-x86_64.AppImage --cli split-run <slug>
+./SplitGames-v3.2.1-x86_64.AppImage --extract-net ./splitgames-net
+```
+
+Root helpers cannot run from a user-mounted AppImage. `--extract-net` copies `split-netexec`, `split-lan-relay`, and `system/` to a local directory so you can install them with `sudo install -o root -g root -m 0755`.
+
+### Install with install.sh or PKGBUILD
+
+`install.sh` builds the release binaries (or uses `bin/` from an extracted tarball), installs user binaries to `~/.local/bin`, creates all 21 multicall symlinks, and installs icons and `.desktop` files. Pass `--with-net` to install `/usr/local/sbin/split-netexec` and `/usr/local/sbin/split-lan-relay` with `sudo`.
+
+```bash
+./install.sh
+./install.sh --with-net
+```
+
+On Arch and CachyOS, you can build a package from `packaging/aur/PKGBUILD`. It places root helpers and setup scripts under `/usr/lib/splitgames/` and leaves `/usr/local` untouched.
+
+```bash
+cd packaging/aur
+makepkg -si
+```
+
+## Additional tools and runtime options
+
+### Pre-flight checks (split-run)
+
+Before creating prefixes or launching a game, `split-run` prints `[WARN] [doctor]` messages (without blocking the launch) if it finds:
+
+- A game config, handler JSON, or hook script referencing `10.200.1.1` while `netns` is `false`.
+- A Plutonium `info.json` with `revision < 5202` while `netns` is `false`. Builds before r5202 generated random LAN GUIDs, which can trigger `"You are already connected to the server."`.
+- Duplicate SteamID, EOS `EpicId`, or EOS `ProductUserId` values across active player profiles.
+
+For two or more gamescope players, `split-run` waits up to 10 seconds for each slot's `gspid` file before starting the next player to cut startup GPU contention. Override this with `wait_for_window_sec` (0 to 60), or disable it with `"sequential_launch": false`.
+
+### UTF-16 and UTF-8 patching (split-handler)
+
+`split-handler` reads and writes UTF-8, UTF-8 BOM, UTF-16LE/BE BOM, and BOM-less UTF-16LE/BE INI and text files in pure Rust while preserving the original encoding and line endings (`\r\n` or `\n`). Set `"encoding"` in a handler patch (for example `"utf-16le-bom"`) so games such as Black Ops II do not need a Python pre-hook for resolution edits.
+
+### Backups (split-backup)
+
+Export, list, or restore game configs, `pad_order.json`, handler JSONs, profile `configs.user.ini` files, and `ui.json` as a single `.tar.zst` archive written with mode `0600`. Imports reject symlinks and traversal paths, cap the zstd window at 128 MiB, limit individual files to 16 MiB, and limit total extracted size to 128 MiB.
+
+```bash
+split-backup export splitgames-backup.tar.zst
+split-backup list splitgames-backup.tar.zst
+split-backup import splitgames-backup.tar.zst --dry-run
+split-backup import splitgames-backup.tar.zst --force
+```
+
+### Virtual Xbox 360 and input whitelist (split-pad)
+
+`split-pad` creates a virtual Xbox 360 controller through `/dev/uinput` and reconnects physical pads after wireless sleep or disconnects without dropping the slot.
+
+```bash
+split-pad --list
+split-pad --whitelist-preview /dev/input/event7 /dev/input/js0
+split-pad --virtual-x360 --match "DualSense"
+```
+
+Set `"input_whitelist": true` in a game config (or `SPLIT_INPUT_WHITELIST=1`) to have `split-wrap` mount `--tmpfs /dev/input` and `--dev-bind` only that slot's `event*` and `js*` nodes instead of masking other pads with `/dev/null`. Other players' `/dev/hidraw*` nodes stay masked.
+
+### PipeWire capture (split-remote)
+
+On Wayland, `split-remote --mjpeg-preview` uses `gst-launch-1.0 pipewiresrc` with `jpegenc` when `pipewiresrc`, `multipartmux`, and `jpegenc` are installed and a matching PipeWire node is active (default `target-object=gamescope`). Otherwise it falls back to `ffmpeg x11grab`. Set `SPLIT_REMOTE_SOURCE=pipewire|x11` and `SPLIT_REMOTE_TARGET=<node>` to override. `split-remote --check` reports `pipewire_capture` and `vaapi_enc` (`vah264enc` with `/dev/dri/renderD128`).
+
+### Gamepad mode
+
+Start the desktop launcher in a 1280x800 fullscreen window with controller navigation enabled:
+
+```bash
+split-gui-rs --gamepad
+```
+
+### Relay status
+
+`split-lan-relay` reports active slot count to systemd via `STATUS=active (N/4 slots)` and logs a warning if `SO_LOCK_FILTER` fails.
+
+## Compatibility and contributing
+
+See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for tested games, networking modes, and known quirks. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and use the forms in `.github/ISSUE_TEMPLATE/` for bug and game compatibility reports. Do not attach copyrighted game files, save profiles, personal paths, or usernames.
