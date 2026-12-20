@@ -1,5 +1,5 @@
 import os, sys, time
-from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, Qt, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
@@ -9,6 +9,24 @@ from PySide6.QtWidgets import (
     QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 )
 import core, theme, widgets, editor, manager, gamepad, settings
+
+class _WorkerSignals(QObject):
+    done = Signal(object)
+
+
+class _FuncWorker(QRunnable):
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+        self.signals = _WorkerSignals()
+
+    def run(self):
+        try:
+            res = self._fn()
+        except Exception as exc:
+            res = {"_error": str(exc)}
+        self.signals.done.emit(res)
+
 
 class MainWindow(QMainWindow):
     def __init__(self, smoke_mode=False):
@@ -35,6 +53,10 @@ class MainWindow(QMainWindow):
         self._syncing_toggles = False
         self._assign_mode = False
         self._assign_picked = []
+        self._status_busy = False
+        self._relay_busy = False
+        self._active_workers = set()
+        self._pool = QThreadPool.globalInstance()
         self.tray = None
         self.setWindowTitle("SplitGames")
         self.setWindowIcon(widgets.make_app_icon())
@@ -273,7 +295,7 @@ class MainWindow(QMainWindow):
         page = QWidget(); v = QVBoxLayout(page); v.setContentsMargins(18, 16, 18, 16); v.setSpacing(14)
         t = QLabel("System, Network & Maintenance"); t.setObjectName("TitleLbl"); v.addWidget(t)
         self.sys_grid = QGridLayout(); self.sys_grid.setSpacing(10); self.sys_cards = {}
-        keys = [( "net", "split-net.service"), ("relay", "split-lan-relay.service"), ("snooping", "br-split multicast_snooping"), ("ram", "Available RAM"), ("gb", "Goldberg / nucleus"), ("lin", "Goldberg releaselinux"), ("umu", "umu-run"), ("gs", "gamescope (/usr/bin)"), ("fuse", "fuse-overlayfs"), ("bwrap", "bubblewrap (bwrap)"), ("pactl", "Audio Routing (pactl)"), ("uinput", "Virtual Pad (/dev/uinput)"), ("pasta", "Rootless Net (pasta)"), ("mounts", "Active Split Mounts"), ("mons", "Monitor Resolution")]
+        keys = [( "net", "split-net.service"), ("relay", "split-lan-relay.service"), ("snooping", "br-split multicast_snooping"), ("ram", "Available RAM"), ("gb", "Goldberg / nucleus"), ("lin", "Goldberg releaselinux"), ("umu", "umu-run"), ("gs", "gamescope (/usr/bin)"), ("fuse", "fuse-overlayfs"), ("bwrap", "bubblewrap (bwrap)"), ("pactl", "Audio Routing (pactl)"), ("uinput", "Virtual Pad (/dev/uinput)"), ("pasta", "Rootless Net (pasta)"), ("gs_evdev", "Multi-KBM (gs-evdev)"), ("userns_ok", "UserNS / AppArmor"), ("sunshine", "Sunshine / Apollo"), ("mounts", "Active Split Mounts"), ("mons", "Monitor Resolution")]
         for i, (k, lbl) in enumerate(keys):
             fr = QFrame(); fr.setObjectName("StatCard"); fr.setFixedHeight(70)
             fl = QVBoxLayout(fr); fl.setContentsMargins(12, 9, 12, 9); fl.setSpacing(3)
@@ -499,33 +521,70 @@ class MainWindow(QMainWindow):
     def _set_pill(self, lbl, txt, obj_name):
         lbl.setText(txt); lbl.setObjectName(obj_name); lbl.style().unpolish(lbl); lbl.style().polish(lbl)
 
-    def _refresh_status(self):
+    def _collect_status_snap(self, prev_fp):
         fp = core.get_input_fingerprint()
-        if fp != self._input_fp:
-            self._input_fp = fp; self.pads = core.get_pads(); self._refresh_pads_table(); self._update_preview()
-        self.sessions = core.get_active_sessions(); svcs = core.get_service_states()
+        pads = core.get_pads() if fp != prev_fp else None
+        return {
+            "fp": fp,
+            "pads": pads,
+            "sessions": core.get_active_sessions(),
+            "svcs": core.get_service_states(),
+            "mem": core.get_mem_info(),
+            "comp": core.get_component_status(),
+        }
+
+    def _apply_status_snap(self, snap):
+        if self._quitting or not isinstance(snap, dict) or "_error" in snap:
+            return
+        if snap.get("pads") is not None:
+            self._input_fp = snap["fp"]
+            self.pads = snap["pads"]
+            self._refresh_pads_table()
+            self._update_preview()
+        self.sessions = snap["sessions"]
+        svcs = snap["svcs"]
         s_net = svcs.get("split-net.service", "?")
         s_rel = svcs.get("split-lan-relay.service", "?")
         self._set_pill(self.pill_net, "split-net: " + s_net, "PillOk" if s_net == "active" else "PillBad")
         self._set_pill(self.pill_relay, "relay: " + s_rel, "PillOk" if s_rel == "active" else "PillBad")
         self._set_pill(self.pill_pads, "Pads: " + str(len(self.pads)), "PillOk" if self.pads else "PillWarn")
-        avail, tot = core.get_mem_info()
+        avail, tot = snap["mem"]
         ram_obj = "PillOk" if avail >= 6.0 else ("PillWarn" if avail >= 3.5 else "PillBad")
         self._set_pill(self.pill_ram, f"RAM: {avail:.1f}/{tot:.0f} GB", ram_obj)
         for sg, c in self._cards.items():
             info = self.sessions.get(sg); rn = bool(info and (info["pids"] > 0 or info["mounts"] > 0))
             c.set_running(rn, (str(info["pids"]) + " proc") if rn else "")
         self._update_selected_state(); self.editor_page.set_sessions(self.sessions)
-        comp = core.get_component_status(); tot_m = sum(x["mounts"] for x in self.sessions.values())
+        comp = snap["comp"]; tot_m = sum(x["mounts"] for x in self.sessions.values())
         self._set_stat(self.sys_cards["net"], s_net, s_net == "active")
         self._set_stat(self.sys_cards["relay"], s_rel, s_rel == "active")
         self._set_stat(self.sys_cards["snooping"], str(comp["br_snooping"]), str(comp["br_snooping"]) == "0", warn=True)
         self._set_stat(self.sys_cards["ram"], f"{avail:.1f} / {tot:.1f} GiB", avail >= 6.0, warn=(avail >= 3.5))
-        for ck, mk in (("gb", "Goldberg/nucleus"), ("lin", "releaselinux"), ("umu", "umu-run"), ("gs", "gamescope"), ("fuse", "fuse-overlayfs"), ("bwrap", "bwrap"), ("pactl", "pactl"), ("uinput", "uinput"), ("pasta", "pasta")):
-            self._set_stat(self.sys_cards[ck], "OK" if comp[mk] else "Missing", bool(comp[mk]))
+        for ck, mk in (("gb", "Goldberg/nucleus"), ("lin", "releaselinux"), ("umu", "umu-run"), ("gs", "gamescope"), ("fuse", "fuse-overlayfs"), ("bwrap", "bwrap"), ("pactl", "pactl"), ("uinput", "uinput"), ("pasta", "pasta"), ("gs_evdev", "gs_evdev"), ("userns_ok", "userns_ok"), ("sunshine", "sunshine")):
+            is_opt = ck in ("pasta", "gs_evdev", "sunshine")
+            self._set_stat(self.sys_cards[ck], "OK" if comp.get(mk) else ("Optional" if is_opt else "Missing"), bool(comp.get(mk)), warn=is_opt)
         self.sys_cards["mounts"].setText(str(tot_m))
         self.sys_cards["mons"].setText(" + ".join(str(m[2]) + "x" + str(m[3]) for m in self.monitors))
         if hasattr(self, "gp_mon"): self._sync_gamepad_mon()
+
+    def _refresh_status(self):
+        if self._quitting:
+            return
+        if self.smoke_mode:
+            self._apply_status_snap(self._collect_status_snap(self._input_fp))
+            return
+        if self._status_busy:
+            return
+        self._status_busy = True
+        prev_fp = self._input_fp
+        w = _FuncWorker(lambda: self._collect_status_snap(prev_fp))
+        self._active_workers.add(w)
+        def _done(snap):
+            self._active_workers.discard(w)
+            self._status_busy = False
+            self._apply_status_snap(snap)
+        w.signals.done.connect(_done)
+        self._pool.start(w)
 
     def _refresh_pads_table(self):
         self.pads_table.setRowCount(len(self.pads))
@@ -736,7 +795,10 @@ class MainWindow(QMainWindow):
         if self._procs and not self.smoke_mode:
             ans = QMessageBox.question(self, "Tasks Running", str(len(self._procs)) + " background task(s) are still running. Quit anyway?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
             if ans != QMessageBox.StandardButton.Yes: event.ignore(); return
-        self._status_timer.stop(); self._log_timer.stop(); self.gp_mon.stop(); event.accept()
+        self._quitting = True
+        self._status_timer.stop(); self._log_timer.stop(); self.gp_mon.stop()
+        self._pool.waitForDone(2000)
+        event.accept()
         if not self.smoke_mode: QApplication.quit()
 
 
@@ -819,7 +881,7 @@ class MainWindow(QMainWindow):
             self._set_pill(self.pad_test_lbl, ev_path + " · " + label, "PillOk")
 
     def _on_pad_nav(self, act):
-        if self.sessions or time.monotonic() < self._launch_guard_until or self.stack.currentIndex() != 0 or not self.games or not self.isActiveWindow(): return
+        if self.sessions or time.monotonic() < self._launch_guard_until or self.stack.currentIndex() != 0 or not self.games or not self.isActiveWindow() or self.search_edit.hasFocus(): return
         q_nav = self.search_edit.text().strip().lower() if hasattr(self, "search_edit") else ""
         slugs = [g["_slug"] for g in self.games if (not q_nav) or (q_nav in str(g.get("name", g["_slug"])).lower()) or (q_nav in g["_slug"].lower())]
         if not slugs: return
@@ -842,7 +904,23 @@ class MainWindow(QMainWindow):
             self.launch_selected()
 
     def _refresh_relay_stats(self):
-        if hasattr(self, "relay_stats_lbl"): self.relay_stats_lbl.setText(core.get_relay_stats())
+        if not hasattr(self, "relay_stats_lbl") or self._quitting:
+            return
+        if self.smoke_mode:
+            self.relay_stats_lbl.setText(core.get_relay_stats())
+            return
+        if self._relay_busy:
+            return
+        self._relay_busy = True
+        w = _FuncWorker(core.get_relay_stats)
+        self._active_workers.add(w)
+        def _done(res):
+            self._active_workers.discard(w)
+            self._relay_busy = False
+            if not self._quitting and isinstance(res, str):
+                self.relay_stats_lbl.setText(res)
+        w.signals.done.connect(_done)
+        self._pool.start(w)
 
     def _copy_relay_cmd(self):
         txt = "sudo systemctl kill -s SIGUSR1 split-lan-relay.service && sleep 0.3 && journalctl -u split-lan-relay.service -n 5 --no-pager"

@@ -53,7 +53,8 @@ def kwin_cmd(path, iface_method, *args):
         return subprocess.run([qdbus, "org.kde.KWin", path, iface_method, *args], capture_output=True, text=True)
     if shutil.which("gdbus"):
         iface, method = iface_method.rsplit(".", 1)
-        return subprocess.run(["gdbus", "call", "--session", "--dest", "org.kde.KWin", "--object-path", path, "--method", f"{iface}.{method}", *args], capture_output=True, text=True)
+        gv_args = ["'" + str(a).replace("\\", "\\\\").replace("'", "\\'") + "'" for a in args]
+        return subprocess.run(["gdbus", "call", "--session", "--dest", "org.kde.KWin", "--object-path", path, "--method", f"{iface}.{method}", *gv_args], capture_output=True, text=True)
     return None
 
 def kwin_is_loaded(name):

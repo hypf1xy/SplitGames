@@ -139,9 +139,12 @@ def upgrade_appimage_game(slug, src_ai):
     ts = int(time.time()); stage = os.path.join(parent_dir, f".ai_stage_{ts}"); bak = f"{target_dir}.bak.{ts}"
     shutil.rmtree(stage, ignore_errors=True); os.makedirs(stage, exist_ok=True)
     try:
-        if not os.access(src_ai, os.X_OK):
-            os.chmod(src_ai, os.stat(src_ai).st_mode | 0o100)
-        ex = subprocess.run([os.path.abspath(src_ai), "--appimage-extract"], cwd=stage, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        ai_exec = os.path.abspath(src_ai)
+        if not os.access(ai_exec, os.X_OK):
+            ai_exec = os.path.join(stage, "input.AppImage")
+            shutil.copy2(src_ai, ai_exec)
+            os.chmod(ai_exec, os.stat(ai_exec).st_mode | 0o700)
+        ex = subprocess.run([ai_exec, "--appimage-extract"], cwd=stage, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         sq = os.path.join(stage, "squashfs-root")
         if ex.returncode != 0 or not os.path.isfile(os.path.join(sq, "AppRun")):
             print("ERROR: Failed to extract AppImage:", ex.stderr.strip()); sys.exit(1)
@@ -178,12 +181,45 @@ def upgrade_goldberg_source(src):
     try:
         if os.path.isdir(src): root = src
         else:
+            def _chk_archive_names(names):
+                for _nm in names:
+                    _s = _nm.replace("\\", "/").strip()
+                    if not _s:
+                        continue
+                    if _s.startswith("/") or re.match(r"^[A-Za-z]:", _s) or ".." in [x for x in _s.split("/") if x]:
+                        raise RuntimeError(f"Unsafe path in archive rejected: {_nm!r}")
             is_tar = src.lower().endswith((".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tar"))
-            if is_tar and shutil.which("bsdtar"): subprocess.run(["bsdtar", "-xf", src, "-C", stage], check=True)
-            elif is_tar and shutil.which("tar"): subprocess.run(["tar", "-xf", src, "-C", stage], check=True)
-            elif shutil.which("7z") and not is_tar: subprocess.run(["7z", "x", "-y", f"-o{stage}", src], check=True)
-            elif shutil.which("bsdtar"): subprocess.run(["bsdtar", "-xf", src, "-C", stage], check=True)
-            else: shutil.unpack_archive(src, stage)
+            if src.lower().endswith(".zip"):
+                import zipfile
+                with zipfile.ZipFile(src, "r") as _zf:
+                    _chk_archive_names([i.filename for i in _zf.infolist()])
+                    _zf.extractall(stage)
+            elif is_tar and shutil.which("bsdtar"):
+                _ls = subprocess.run(["bsdtar", "-tf", src], capture_output=True, text=True, check=True)
+                _chk_archive_names(_ls.stdout.splitlines())
+                subprocess.run(["bsdtar", "-xf", src, "-C", stage], check=True)
+            elif is_tar and shutil.which("tar"):
+                _ls = subprocess.run(["tar", "-tf", src], capture_output=True, text=True, check=True)
+                _chk_archive_names(_ls.stdout.splitlines())
+                subprocess.run(["tar", "-xf", src, "-C", stage], check=True)
+            elif shutil.which("7z") and not is_tar:
+                _ls = subprocess.run(["7z", "l", "-slt", src], capture_output=True, text=True, check=True)
+                _chk_archive_names([ln[7:] for ln in _ls.stdout.splitlines() if ln.startswith("Path = ")][1:])
+                subprocess.run(["7z", "x", "-y", f"-o{stage}", src], check=True)
+            elif shutil.which("bsdtar"):
+                _ls = subprocess.run(["bsdtar", "-tf", src], capture_output=True, text=True, check=True)
+                _chk_archive_names(_ls.stdout.splitlines())
+                subprocess.run(["bsdtar", "-xf", src, "-C", stage], check=True)
+            else:
+                raise RuntimeError(f"No safe archive extractor available for: {src}")
+            _stage_r = os.path.realpath(stage)
+            for _sr, _sds, _sfs in os.walk(stage):
+                for _ent in _sds + _sfs:
+                    _ep = os.path.join(_sr, _ent)
+                    if os.path.islink(_ep):
+                        _tgt_r = os.path.realpath(_ep)
+                        if os.path.commonpath([_tgt_r, _stage_r]) != _stage_r:
+                            raise RuntimeError(f"Escaping symlink in archive rejected: {_ep}")
             root = stage
         markers = ("experimental", "regular", "steamclient_experimental", "releaselinux", "nucleus")
         for _ in range(4):
@@ -439,6 +475,21 @@ def upgrade_game(slug):
                         os.makedirs(os.path.dirname(dst), exist_ok=True)
                         with open(dst, "w", encoding="utf-8") as wf: wf.write(json.dumps(nc, indent=2) + NL)
                     changes.append(f"+overlay_p{sl}({pname})")
+
+    if cfg.get("galaxy_mode") == "dll":
+        _gprofs = cfg.get("profiles", ["Player1", "Player2", "Player3", "Player4"])
+        for _gsl in (1, 2, 3, 4):
+            _gpname = _gprofs[_gsl - 1] if _gsl - 1 < len(_gprofs) else f"Player{_gsl}"
+            for _gnf in glob.glob(os.path.join(gdir, f"overlay_p{_gsl}", "**", "NemirtingasGalaxyEmu.json"), recursive=True):
+                try:
+                    _gd = json.load(open(_gnf, encoding="utf-8"))
+                    if isinstance(_gd, dict) and _gd.get("username") != _gpname:
+                        _gd["username"] = _gpname
+                        with open(_gnf, "w", encoding="utf-8") as _gw:
+                            _gw.write(json.dumps(_gd, indent=2) + NL)
+                        changes.append("Galaxy-name-sync")
+                except (OSError, json.JSONDecodeError):
+                    pass
 
     for pfx in ([] if is_native else sorted(glob.glob(os.path.join(base, "prefixes", slug, "p*")))):
         if not os.path.isdir(pfx): continue

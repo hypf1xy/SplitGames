@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Minimal solid-black backdrop window that auto-exits when the split-run session ends."""
+import os, re, sys
+
+SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def valid_slug(s):
+    return bool(s and not s.startswith((".", "-")) and ".." not in s and SLUG_RE.match(s))
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: split-backdrop <slug> <sid>")
+        sys.exit(0)
+    if len(args) < 2 or not valid_slug(args[0]):
+        sys.exit(1)
+    slug, sid = args[0], args[1]
+    rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sess_fp = os.path.join(rt, "split-run", f"{slug}.session")
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    app = QApplication(sys.argv[:1])
+    w = QWidget()
+    w.setWindowTitle("SplitGames Backdrop")
+    w.setStyleSheet("background-color: #000000;")
+    w.setWindowFlags(
+        Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.WindowStaysOnBottomHint
+        | Qt.WindowType.Tool
+        | Qt.WindowType.WindowDoesNotAcceptFocus
+    )
+    w.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    scr = app.primaryScreen()
+    if scr is not None:
+        w.setGeometry(scr.geometry())
+    w.show()
+
+    def _check():
+        try:
+            if open(sess_fp, encoding="utf-8").read().strip() != sid:
+                app.quit()
+        except OSError:
+            app.quit()
+
+    tm = QTimer()
+    tm.setInterval(1000)
+    tm.timeout.connect(_check)
+    tm.start()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

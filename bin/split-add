@@ -673,7 +673,7 @@ if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
     sys.exit(1)
 
 target = sys.argv[1]; opts = sys.argv[2:]; slug = None; players = None; appid = None; runner_opt = None; proton_opt = None; srt_opt = None
-gb_mode = "dll"; gb_explicit = False; gb_variant = None; eos_mode = "auto"; eos_explicit = False; eos_appid_opt = None
+gb_mode = "dll"; gb_explicit = False; gb_variant = None; eos_mode = "auto"; eos_explicit = False; eos_appid_opt = None; galaxy_mode = "auto"; galaxy_explicit = False; galaxy_appid_opt = None
 lowres = None; vert = None; reset_ids = False; reg_opt = None; no_overlay_opt = False; force_overlay_opt = False; netns_opt = None; iso_dbus_opt = None; exp_wl_opt = None; i = 0
 while i < len(opts):
     a = opts[i]
@@ -707,6 +707,10 @@ while i < len(opts):
     elif a.startswith("--eos="): eos_mode = a.split("=", 1)[1]; eos_explicit = True; i += 1
     elif a == "--eos-appid" and i + 1 < len(opts): eos_appid_opt = opts[i + 1]; i += 2
     elif a.startswith("--eos-appid="): eos_appid_opt = a.split("=", 1)[1]; i += 1
+    elif a == "--galaxy" and i + 1 < len(opts): galaxy_mode = opts[i + 1].lower(); galaxy_explicit = True; i += 2
+    elif a.startswith("--galaxy="): galaxy_mode = a.split("=", 1)[1].lower(); galaxy_explicit = True; i += 1
+    elif a == "--galaxy-appid" and i + 1 < len(opts): galaxy_appid_opt = opts[i + 1]; i += 2
+    elif a.startswith("--galaxy-appid="): galaxy_appid_opt = a.split("=", 1)[1]; i += 1
     elif a == "--600p": lowres = True; i += 1
     elif a == "--horizontal": vert = False; i += 1
     elif a == "--vertical": vert = True; i += 1
@@ -1048,7 +1052,78 @@ else:
             else: env_d.pop("WINEDLLOVERRIDES", None)
 
 proxy_info = ""
-_iso_emu_active = (gb_mode == "steamclient") or ((gb_mode == "dll" or eos_mode == "dll") and not no_overlay)
+galaxy_hits = [] if (shared_app_dir or native) else find_all_dlls(gameroot, exe_abs, "galaxy64.dll" if want_64 else "galaxy.dll", "galaxy.dll" if want_64 else "galaxy64.dll")
+galaxy_dir, galaxy_dll = galaxy_hits[0] if galaxy_hits else (None, None)
+if galaxy_mode == "auto":
+    if not galaxy_explicit and "galaxy_mode" in prev_cfg:
+        galaxy_mode = prev_cfg["galaxy_mode"]
+    else:
+        galaxy_mode = "dll" if galaxy_dll else "none"
+galaxy_info = ""
+if galaxy_mode == "dll" and not native:
+    gal_targets = galaxy_hits if galaxy_hits else [(None, "Galaxy64.dll" if want_64 else "Galaxy.dll")]
+    gal_ovr = set(); ovl_gal_rels = []; gal_stats = []
+    for g_dir_h, g_dll_h in gal_targets:
+        src_gal = find_nucleus_eos_dll(g_dll_h, arch)
+        ovl_g_rel = os.path.relpath(g_dir_h, gameroot) if g_dir_h else os.path.dirname(rel_exe)
+        ovl_gal_rels.append(ovl_g_rel)
+        ovl_g_dir = ovl_root if ovl_g_rel in (".", "") else os.path.join(ovl_root, ovl_g_rel)
+        ovl_g_file = os.path.join(ovl_g_dir, g_dll_h)
+        orig_g_file = os.path.join(g_dir_h, g_dll_h) if g_dir_h else None
+        if src_gal:
+            if orig_g_file and os.path.isfile(orig_g_file) and file_sha256(src_gal) == file_sha256(orig_g_file):
+                gal_stats.append("matches game file (skipped)")
+                if os.path.isfile(ovl_g_file): os.remove(ovl_g_file)
+            else:
+                os.makedirs(ovl_g_dir, exist_ok=True); shutil.copy2(src_gal, ovl_g_file); gal_stats.append("copied into overlay/")
+        else:
+            gal_stats.append("not found in nucleus/")
+            print(f"[split-add] WARN: {g_dll_h} not found in nucleus/; keeping game file.")
+        gal_ovr.add(g_dll_h[:-4])
+    for onm in sorted(gal_ovr):
+        env_d["WINEDLLOVERRIDES"] = add_dll_override(env_d.get("WINEDLLOVERRIDES", ""), onm)
+    base_gal_cfg = {}
+    for _gr, _gd, _gf in os.walk(gameroot):
+        if os.path.basename(_gr).lower() != "ngalaxye_settings":
+            continue
+        for _fn in _gf:
+            if _fn.lower() == "nemirtingasgalaxyemu.json":
+                try:
+                    _d = json.load(open(os.path.join(_gr, _fn), encoding="utf-8", errors="ignore"))
+                    if isinstance(_d, dict): base_gal_cfg = _d; break
+                except (OSError, json.JSONDecodeError):
+                    pass
+    _gal_pid = str(galaxy_appid_opt or base_gal_cfg.get("productid") or appid or 0)
+    for slot in (1, 2, 3, 4):
+        pname = profiles[slot - 1] if slot - 1 < len(profiles) else f"Player{slot}"
+        _gid_int = 100000000000000 + (int(hashlib.sha256(f"split-galaxy:{slot}:{pname}".encode("utf-8")).hexdigest()[:12], 16) % 90000000000000)
+        g_cfg_e = copy.deepcopy(base_gal_cfg)
+        g_cfg_e.setdefault("api_version", "1.152.0")
+        g_cfg_e["enable_overlay"] = False
+        g_cfg_e["galaxyid"] = _gid_int
+        g_cfg_e.setdefault("language", "english")
+        g_cfg_e["productid"] = _gal_pid
+        g_cfg_e["username"] = pname
+        for grel in list(dict.fromkeys([os.path.dirname(rel_exe) or "."] + [r or "." for r in ovl_gal_rels])):
+            base_ovl = os.path.join(gdir, f"overlay_p{slot}")
+            gndir = os.path.join(base_ovl, "ngalaxye_settings") if grel in (".", "") else os.path.join(base_ovl, grel, "ngalaxye_settings")
+            os.makedirs(gndir, exist_ok=True)
+            open(os.path.join(gndir, "NemirtingasGalaxyEmu.json"), "w", encoding="utf-8").write(json.dumps(g_cfg_e, indent=2) + chr(10))
+    galaxy_info = f"{gal_targets[0][1]} ({gal_stats[0]}, ProductId={_gal_pid})"
+elif galaxy_mode == "none":
+    for old_gd in glob.glob(os.path.join(ovl_root, "**", "Galaxy*.dll"), recursive=True):
+        try: os.remove(old_gd)
+        except OSError: pass
+    for old_gj in glob.glob(os.path.join(gdir, "overlay_p*", "**", "NemirtingasGalaxyEmu.json"), recursive=True):
+        try: os.remove(old_gj)
+        except OSError: pass
+    for onm in ("Galaxy64", "Galaxy"):
+        if "WINEDLLOVERRIDES" in env_d:
+            nv = remove_dll_override(env_d["WINEDLLOVERRIDES"], onm)
+            if nv: env_d["WINEDLLOVERRIDES"] = nv
+            else: env_d.pop("WINEDLLOVERRIDES", None)
+
+_iso_emu_active = (gb_mode == "steamclient") or ((gb_mode == "dll" or eos_mode == "dll" or galaxy_mode == "dll") and not no_overlay)
 if not native and not shared_app_dir and _iso_emu_active:
     px_builtin, px_disabled = detect_proxy_overrides(gameroot, exe_abs, api_dir)
     for onm in px_builtin:
@@ -1069,7 +1144,7 @@ elif "netns" in prev_cfg:
 elif g_net_def in ("true", "false"):
     _eff_netns = (g_net_def == "true")
 else:
-    _eff_netns = (gb_mode != "none" or eos_mode != "none")
+    _eff_netns = (gb_mode != "none" or eos_mode != "none" or galaxy_mode != "none")
 if reg_opt is not None:
     do_reg = reg_opt
 elif "no_register" in prev_cfg:
@@ -1104,7 +1179,7 @@ cfg.update({
     "fps_limit": g_int(prev_cfg, "fps_limit", g_int(gcfg, "default_fps_limit", 60, 0, 360), 0, 360),
     "vkbasalt": (bool(prev_cfg["vkbasalt"]) if "vkbasalt" in prev_cfg else lutris_vkbasalt),
     "mangohud_af": g_int(prev_cfg, "mangohud_af", g_int(gcfg, "default_mangohud_af", 16, 0, 16), 0, 16),
-    "steam_appid": appid, "goldberg_mode": gb_mode, "eos_mode": eos_mode, "no_register": (not do_reg),
+    "steam_appid": appid, "goldberg_mode": gb_mode, "eos_mode": eos_mode, "galaxy_mode": galaxy_mode, "no_register": (not do_reg),
     "goldberg_win_dir": os.path.join(gb_root, "steamclient_experimental"),
     "goldberg_linux_dir": gb_linux_dir, "goldberg_variant": gb_variant,
     "steam_runtime": (
@@ -1125,5 +1200,6 @@ os.makedirs(os.path.join(base, "games"), exist_ok=True)
 open(cfg_out, "w").write(json.dumps(cfg, indent=2) + chr(10))
 print(f"[split-add] {gname} -> {cfg_out} (native={native}, arch={arch}, AppID={appid}, Goldberg={gb_mode}, EOS={eos_mode}, SteamRT={cfg.get('steam_runtime', 'none')})")
 if eos_info: print(f"  EOS: {eos_info}")
+if galaxy_info: print(f"  Galaxy: {galaxy_info}")
 if proxy_info: print(f"  Proxy loaders disabled (isolated LAN mode): {proxy_info}")
 if do_reg: subprocess.run([os.path.expanduser("~/.local/bin/split-register"), slug])

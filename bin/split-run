@@ -123,6 +123,7 @@ stop_bin = _bin_path("split-stop")
 audio_bin = _bin_path("split-audio")
 chord_bin = _bin_path("split-chord")
 handler_bin = _bin_path("split-handler.py")
+backdrop_bin = _bin_path("split-backdrop")
 umu_bin = os.path.expanduser("~/.local/share/lutris/runtime/umu/umu-run")
 if not os.path.exists(umu_bin):
     umu_bin = shutil.which("umu-run") or "umu-run"
@@ -631,7 +632,27 @@ if not native:
         print("ERROR: No valid Proton/Wine runner found. Configure one in Game Settings or Global Settings.")
         sys.exit(1)
 
-use_netns = bool(cfg.get("netns", False)) if netns_ovr is None else netns_ovr
+_nb_cfg = str(cfg.get("net_backend", "auto") or "auto").lower()
+if netns_ovr is not None:
+    use_netns = netns_ovr
+    net_backend = "netns" if use_netns else "none"
+elif _nb_cfg == "pasta":
+    if shutil.which("pasta"):
+        use_netns = False
+        net_backend = "pasta"
+    else:
+        print("  [WARN] net_backend=pasta requested but 'pasta' is not installed; falling back to netns flag.")
+        use_netns = bool(cfg.get("netns", False))
+        net_backend = "netns" if use_netns else "none"
+elif _nb_cfg == "none":
+    use_netns = False
+    net_backend = "none"
+elif _nb_cfg == "netns":
+    use_netns = True
+    net_backend = "netns"
+else:
+    use_netns = bool(cfg.get("netns", False))
+    net_backend = "netns" if use_netns else "none"
 g_disp = cfg.get("name", slug)
 arch_lbl = cfg.get("arch", "x64")
 srt_dirs, srt_prefix, srt_lbl = resolve_steam_runtime(cfg.get("steam_runtime", "auto"), gameroot, arch_lbl) if native else ([], [], "none")
@@ -689,6 +710,14 @@ try:
                             if eu and eu != pname:
                                 print(f"  [WARN] P{slot} EOS username ({eu}) != {pname}. Run: split-upgrade {slug}")
                         except Exception: pass
+                        break
+                    if fn_e.lower() == "nemirtingasgalaxyemu.json":
+                        try:
+                            gu = json.load(open(os.path.join(r_e, fn_e), encoding="utf-8")).get("username", "")
+                            if gu and gu != pname:
+                                print(f"  [WARN] P{slot} Galaxy username ({gu}) != {pname}. Run: split-upgrade {slug}")
+                        except (OSError, json.JSONDecodeError):
+                            pass
                         break
 
         pfx = ""
@@ -900,7 +929,9 @@ try:
             "prefix": pfx, "windata": windata, "linux_home": linux_home, "mount_dir": mnt, "cwd": cwd_mnt,
             "gse_dir": gse_dir, "gse_app": gse_app if (gb_mode == "steamclient" and os.path.isdir(gse_app)) else "",
             "steamclient_ld_dir": sc_ld_dir, "host_ro_binds": h_ro, "host_binds": h_rw,
-            "goldberg_mode": gb_mode, "netns": use_netns,
+            "goldberg_mode": gb_mode, "netns": use_netns, "net_backend": net_backend,
+            "kbd_events": cfg.get("kbd_events", []) if isinstance(cfg.get("kbd_events"), list) else [],
+            "mouse_events": cfg.get("mouse_events", []) if isinstance(cfg.get("mouse_events"), list) else [],
             "goldberg_win_dir": gb_win, "goldberg_linux_dir": gb_lin,
             "coldclient_ini": coldclient_fp, "env": env_d,
         }
@@ -933,6 +964,12 @@ for idx, (slot, cwd_mnt, child_env, cmd) in enumerate(cmds_to_launch):
     launched_procs.append((slot, pr))
     logf.close()
     if idx < len(cmds_to_launch) - 1:
+        _wfw = int(cfg.get("wait_for_window_sec", 0) or 0) if str(cfg.get("wait_for_window_sec", 0) or 0).isdigit() else 0
+        if use_gs and _wfw > 0:
+            _gf_w = os.path.join(sdir, f"gspid-{slug}-{slot}")
+            _dl_w = time.monotonic() + min(60, _wfw)
+            while time.monotonic() < _dl_w and not os.path.isfile(_gf_w) and pr.poll() is None:
+                time.sleep(0.15)
         time.sleep(float(cfg.get("pause_between_starts", 1.0)))
 
 gs_pids = []
@@ -977,6 +1014,15 @@ else:
     subprocess.run(tile_cmd)
 try: fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN); lock_f.close()
 except Exception: pass
+
+if cfg.get("black_backdrop", False) and use_gs and os.path.isfile(backdrop_bin):
+    subprocess.Popen([backdrop_bin, slug, sid], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+_gptk_p = str(cfg.get("gptokeyb_profile", "") or "").strip()
+if _gptk_p and os.path.isfile(os.path.expanduser(_gptk_p)) and shutil.which("gptokeyb"):
+    _gcmd = ["gptokeyb", "-c", os.path.expanduser(_gptk_p)]
+    _g_env = os.environ.copy(); _g_env["SPLIT_SESSION"] = "1"; _g_env["SPLIT_GAME"] = slug
+    subprocess.Popen(_gcmd, env=_g_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 if cfg.get("exit_chord", True) and assigned_pad_evs and os.path.isfile(chord_bin):
     try:

@@ -133,7 +133,16 @@ def apply_handler(handler_path, base_root, ctx, phase="pre", allow_hooks=False):
 if __name__ == "__main__":
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: split-handler.py <handler.json> <base_root> <ctx.json> <pre|post> [--allow-hooks]")
+        print("Usage: split-handler.py <handler.json> <base_root> <ctx.json> <pre|post> [--allow-hooks] | --import-zip <archive.zip> <slug>")
+        sys.exit(0)
+    if args[0] == "--import-zip" and len(args) >= 3:
+        _zslug = args[2]
+        if not _zslug or _zslug.startswith((".", "-")) or ".." in _zslug or not re.match(r"^[A-Za-z0-9._-]+$", _zslug):
+            sys.stderr.write(f"ERROR: Invalid slug: {_zslug}\n")
+            sys.exit(1)
+        _dst = os.path.expanduser(f"~/.local/share/split-screen/handlers/{_zslug}")
+        extract_handler_zip(args[1], _dst)
+        print(f"[split-handler] Extracted handler safely -> {_dst}")
         sys.exit(0)
     allow_h = "--allow-hooks" in args
     pos = [a for a in args if a != "--allow-hooks"]

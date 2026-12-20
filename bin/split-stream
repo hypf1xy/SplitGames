@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Remote-play helper for Sunshine / Apollo / Moonlight / Nightjar + headless gamescope."""
+import json, os, re, shlex, shutil, subprocess, sys
+
+SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_self_dir = os.path.dirname(os.path.abspath(__file__))
+_audio_lp = os.path.expanduser("~/.local/bin/split-audio")
+audio_bin = _audio_lp if os.path.isfile(_audio_lp) else os.path.join(_self_dir, "split-audio")
+
+
+def valid_slug(s):
+    return bool(s and not s.startswith((".", "-")) and ".." not in s and SLUG_RE.match(s))
+
+
+def check_env():
+    gs_b = "/usr/bin/gamescope" if os.path.isfile("/usr/bin/gamescope") else (shutil.which("gamescope") or "")
+    gs_headless = False
+    if gs_b:
+        try:
+            r = subprocess.run([gs_b, "--help"], capture_output=True, text=True, timeout=2, check=False)
+            gs_headless = "--backend" in (r.stdout + r.stderr)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {
+        "sunshine": bool(shutil.which("sunshine")),
+        "apollo": bool(shutil.which("apollo")),
+        "pactl": bool(shutil.which("pactl")),
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "gamescope_headless": gs_headless,
+    }
+
+
+def make_sunshine_app(slug, slot, sink_name, width=1280, height=720):
+    if not valid_slug(slug) or not (1 <= slot <= 4):
+        raise ValueError(f"Invalid slug or slot: {slug!r}, {slot!r}")
+    run_bin = os.path.expanduser("~/.local/bin/split-run")
+    sink_q = shlex.quote(sink_name) if sink_name else ""
+    env_pref = f"env PULSE_SINK={sink_q} PIPEWIRE_NODE={sink_q} " if sink_q else ""
+    return {
+        "name": f"SplitGames {slug} P{slot}",
+        "detached": [f"{env_pref}{shlex.quote(run_bin)} {shlex.quote(slug)} --wait"],
+        "prep-cmd": [
+            {
+                "do": f"{shlex.quote(audio_bin)} --create {shlex.quote(slug)} {slot} null",
+                "undo": f"{shlex.quote(audio_bin)} --cleanup {shlex.quote(slug)}",
+            }
+        ],
+        "_hint_headless_gamescope": f"gamescope --backend headless -W {int(width)} -H {int(height)} --",
+        "_hint_sunshine_conf": f"audio_sink = {sink_name}" if sink_name else "",
+    }
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: split-stream --check | --prepare <slug> <slot> | --sunshine-app <slug> <slot> | --cleanup <slug>")
+        sys.exit(0)
+    cmd = args[0]
+    if cmd == "--check":
+        print(json.dumps(check_env(), indent=2))
+    elif cmd in ("--prepare", "--sunshine-app") and len(args) >= 3:
+        slug, sl_s = args[1], args[2]
+        if not valid_slug(slug) or not sl_s.isdigit():
+            sys.exit(1)
+        slot = int(sl_s)
+        sink_name = f"split_{re.sub(r'[^A-Za-z0-9_]', '_', slug)}_p{slot}"
+        if cmd == "--prepare" and os.path.isfile(audio_bin):
+            r = subprocess.run([audio_bin, "--create", slug, str(slot), "null"], capture_output=True, text=True, check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                sink_name = r.stdout.strip()
+        print(json.dumps(make_sunshine_app(slug, slot, sink_name), indent=2))
+        if sink_name:
+            sys.stderr.write(f"[split-stream] NOTE: Set 'audio_sink = {sink_name}' in sunshine.conf to prevent host audio bleed.\n")
+    elif cmd == "--cleanup" and len(args) >= 2:
+        if not valid_slug(args[1]):
+            sys.exit(1)
+        if os.path.isfile(audio_bin):
+            subprocess.run([audio_bin, "--cleanup", args[1]], check=False)
+    else:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

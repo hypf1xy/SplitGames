@@ -43,7 +43,7 @@ else:
 mnt_prefixes = tuple(dict.fromkeys([target_tmp.rstrip(os.sep) + os.sep, target_real.rstrip(os.sep) + os.sep]))
 debug = os.environ.get("SPLIT_DEBUG") == "1"
 skip_comm = {"lutris", "fish", "zsh", "konsole", "kwin_wayland", "systemd", "fuse-overlayfs", "fusermount3"}
-skip_scripts = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui", "split-audio", "split-chord", "split-handler.py"}
+skip_scripts = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui", "split-audio", "split-chord", "split-handler.py", "split-steam-shortcut", "split-stream", "split-backdrop"}
 phase1_skip = {"wineserver", "split-netexec", "bwrap", "srt-bwrap", "pv-adverb", "gamescope", "gamescopereaper", "sudo", "game-performance", "systemd-inhibit", "powerprofilesctl", "tlpctl", "game-performanc", "powerprofilesct"}
 
 def is_reaper_proc(pid, target_slug=None):

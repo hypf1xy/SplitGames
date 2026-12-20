@@ -25,7 +25,7 @@ GUI_CFG_PATH = os.path.join(HOME, ".config/split-gui/ui.json")
 BAGLAM_MD = os.path.join(HOME, "SplitScreen-Context.md")
 
 SKIP_COMM = {"lutris", "fish", "zsh", "konsole", "kwin_wayland", "systemd", "fuse-overlayfs", "fusermount3", "game-performance", "game-performanc", "systemd-inhibit", "powerprofilesctl", "powerprofilesct", "tlpctl"}
-SKIP_SCRIPTS = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui", "split-audio", "split-chord", "split-handler.py"}
+SKIP_SCRIPTS = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui", "split-audio", "split-chord", "split-handler.py", "split-steam-shortcut", "split-stream", "split-backdrop"}
 
 def resolve_goldberg_root():
     eg = os.environ.get("SPLIT_GOLDBERG_DIR", "").strip()
@@ -427,13 +427,39 @@ def get_service_states():
     except Exception: pass
     return out
 
+_GS_EVDEV_CACHE: bool | None = None
+
+def _check_gs_evdev():
+    global _GS_EVDEV_CACHE
+    if _GS_EVDEV_CACHE is not None:
+        return _GS_EVDEV_CACHE
+    gs_b = "/usr/bin/gamescope" if os.path.isfile("/usr/bin/gamescope") else (shutil.which("gamescope") or "")
+    if not gs_b:
+        _GS_EVDEV_CACHE = False
+        return False
+    try:
+        r = subprocess.run([gs_b, "--help"], capture_output=True, text=True, timeout=2, check=False)
+        _GS_EVDEV_CACHE = "--evdev" in (r.stdout + r.stderr)
+    except (OSError, subprocess.SubprocessError):
+        _GS_EVDEV_CACHE = False
+    return _GS_EVDEV_CACHE
+
+def _check_userns_ok():
+    p = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+    if not os.path.isfile(p):
+        return True
+    try:
+        return open(p, encoding="utf-8").read().strip() != "1"
+    except OSError:
+        return True
+
 def get_component_status():
     gb = resolve_goldberg_root()
     ms_p = "/sys/class/net/br-split/bridge/multicast_snooping"
     ms = "none"
     if os.path.isfile(ms_p):
         try: ms = open(ms_p).read().strip()
-        except Exception: ms = "?"
+        except OSError: ms = "?"
     return {
         "Goldberg/nucleus": os.path.isdir(os.path.join(gb, "nucleus")),
         "releaselinux": os.path.isfile(os.path.join(gb, "releaselinux/regular/x64/libsteam_api.so")),
@@ -444,6 +470,10 @@ def get_component_status():
         "pactl": bool(shutil.which("pactl")),
         "uinput": os.access("/dev/uinput", os.W_OK),
         "pasta": bool(shutil.which("pasta")),
+        "gs_evdev": _check_gs_evdev(),
+        "userns_ok": _check_userns_ok(),
+        "sunshine": bool(shutil.which("sunshine") or shutil.which("apollo")),
+        "gptokeyb": bool(shutil.which("gptokeyb")),
         "br_snooping": ms,
     }
 
