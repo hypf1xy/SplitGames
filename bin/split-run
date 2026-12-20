@@ -383,7 +383,7 @@ if len(sys.argv) < 2:
     sys.exit(1)
 
 slug = sys.argv[1]
-if not slug or slug.startswith((".", "-")) or not re.match("^[A-Za-z0-9._-]+$", slug):
+if not slug or slug.startswith((".", "-")) or ".." in slug or not re.match("^[A-Za-z0-9._-]+$", slug):
     print(f"ERROR: Invalid game slug: {slug}")
     sys.exit(1)
 opts = sys.argv[2:]
@@ -508,7 +508,7 @@ except Exception:
     pass
 if not mons:
     mons = [(0, 0, 1920, 1080)]
-mons.sort(key=lambda g: g[0])
+mons.sort(key=lambda g: (g[0], g[1]))
 mw, mh = mons[0][2], mons[0][3]
 
 def inst_res(idx):
@@ -569,17 +569,45 @@ _nn_p = [x for x in pad_sel[:players] if x >= 0]
 if len(set(_nn_p)) < len(_nn_p): print("  [WARN] Same controller assigned to multiple players: " + str(pad_sel[:players]))
 if any(x >= len(pads) for x in _nn_p): print("  [WARN] Disconnected controller index selected: " + str(pad_sel[:players]))
 prof_names = cfg.get("profiles", ["Player1", "Player2", "Player3", "Player4"])
+def _valid_proton_dir(d):
+    return bool(d) and os.path.isdir(d) and (
+        os.path.isfile(os.path.join(d, "proton"))
+        or os.path.isfile(os.path.join(d, "bin", "wine"))
+        or os.path.isfile(os.path.join(d, "files", "bin", "wine"))
+    )
+
 proton_path = ""
 if not native:
+    wine_root = os.path.expanduser("~/.local/share/lutris/runners/wine")
     proton_name = str(cfg.get("proton") or "").strip() or load_default_proton()
-    proton_exp = os.path.expanduser(proton_name)
-    proton_path = proton_exp if os.path.isabs(proton_exp) else os.path.expanduser(f"~/.local/share/lutris/runners/wine/{proton_exp}")
-    if not os.path.isdir(proton_path):
-        wine_root = os.path.expanduser("~/.local/share/lutris/runners/wine")
+    if not proton_name:
+        for _wy in (
+            os.path.expanduser("~/.config/lutris/runners/wine.yml"),
+            os.path.expanduser("~/.local/share/lutris/runners/wine.yml"),
+        ):
+            if os.path.isfile(_wy):
+                try:
+                    _wtxt = open(_wy, encoding="utf-8", errors="ignore").read()
+                    _mw = re.search(r"^wine:\s*\n(?:[ \t]+.*\n)*?[ \t]+version:\s*['\"]?([^'\"\n#]+)['\"]?", _wtxt, re.M)
+                    if _mw:
+                        proton_name = _mw.group(1).strip()
+                        break
+                except OSError:
+                    pass
+    proton_exp = os.path.expanduser(proton_name) if proton_name else ""
+    proton_path = (
+        proton_exp
+        if (proton_exp and os.path.isabs(proton_exp))
+        else (os.path.join(wine_root, proton_exp) if proton_exp else "")
+    )
+    if not _valid_proton_dir(proton_path):
         cands = [os.path.join(wine_root, x) for x in ("Proton-GE Latest", "Proton-CachyOS Latest-x86_64_v3", "GDK-Proton11-17")]
         if os.path.isdir(wine_root):
             cands += [os.path.join(wine_root, d) for d in sorted(os.listdir(wine_root)) if "proton" in d.lower()]
-        proton_path = next((d for d in cands if os.path.isdir(d)), proton_path)
+        proton_path = next((d for d in cands if _valid_proton_dir(d)), "")
+    if not proton_path:
+        print("ERROR: No valid Proton/Wine runner found. Configure one in Game Settings or Global Settings.")
+        sys.exit(1)
 
 use_netns = bool(cfg.get("netns", False)) if netns_ovr is None else netns_ovr
 g_disp = cfg.get("name", slug)

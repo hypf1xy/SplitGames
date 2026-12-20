@@ -43,6 +43,14 @@ cleanup() {
     ip netns del "split-p$i" 2>/dev/null || true
     ip link del "veth-sp$i" 2>/dev/null || true
   done
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -D INPUT -i br-split -j SPLIT_ISO_IN 2>/dev/null || true
+    iptables -F SPLIT_ISO_IN 2>/dev/null || true
+    iptables -X SPLIT_ISO_IN 2>/dev/null || true
+    iptables -D FORWARD -i br-split -j SPLIT_ISO_FWD 2>/dev/null || true
+    iptables -F SPLIT_ISO_FWD 2>/dev/null || true
+    iptables -X SPLIT_ISO_FWD 2>/dev/null || true
+  fi
   ip link del br-split 2>/dev/null || true
   restore_host_state
 }
@@ -92,6 +100,22 @@ case "$CMD" in
         ip netns exec "split-p$i" iptables -A INPUT -i lo -d "127.0.0.1$k" -j DROP 2>/dev/null || true
       done
     done
+
+    if command -v iptables >/dev/null 2>&1; then
+      iptables -N SPLIT_ISO_IN 2>/dev/null || iptables -F SPLIT_ISO_IN
+      iptables -A SPLIT_ISO_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      iptables -A SPLIT_ISO_IN -j DROP
+      iptables -D INPUT -i br-split -j SPLIT_ISO_IN 2>/dev/null || true
+      iptables -I INPUT 1 -i br-split -j SPLIT_ISO_IN
+
+      iptables -N SPLIT_ISO_FWD 2>/dev/null || iptables -F SPLIT_ISO_FWD
+      iptables -A SPLIT_ISO_FWD -o br-split -j ACCEPT
+      iptables -A SPLIT_ISO_FWD -j DROP
+      iptables -D FORWARD -i br-split -j SPLIT_ISO_FWD 2>/dev/null || true
+      iptables -I FORWARD 1 -i br-split -j SPLIT_ISO_FWD
+    else
+      echo "UYARI: iptables bulunamadi; br-split host/dis-ag izolasyonu atlandi." >&2
+    fi
 
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
       if ! ufw status 2>/dev/null | grep -q "ALLOW FWD.*on br-split"; then

@@ -57,10 +57,18 @@ i = 0
 while i < len(args):
     a = args[i]
     if a == "--players" and i + 1 < len(args):
-        players = max(1, min(4, int(args[i + 1])))
+        _pv = args[i + 1].strip()
+        if not _pv.isdigit():
+            sys.stderr.write(f"[split-tile] ERROR: Invalid --players value: {_pv}" + chr(10))
+            sys.exit(1)
+        players = max(1, min(4, int(_pv)))
         saw_players = True; i += 2
     elif a.startswith("--players="):
-        players = max(1, min(4, int(a.split("=", 1)[1])))
+        _pv = a.split("=", 1)[1].strip()
+        if not _pv.isdigit():
+            sys.stderr.write(f"[split-tile] ERROR: Invalid --players value: {_pv}" + chr(10))
+            sys.exit(1)
+        players = max(1, min(4, int(_pv)))
         saw_players = True; i += 1
     elif a == "--vertical":
         vertical = True; saw_layout = True; i += 1
@@ -118,7 +126,7 @@ except Exception:
 
 if not mons:
     mons = [(0, 0, 1920, 1080)]
-mons.sort(key=lambda g: g[0])
+mons.sort(key=lambda g: (g[0], g[1]))
 
 if players == 2 and len(mons) >= 2 and not force_split:
     geo = [

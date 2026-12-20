@@ -216,7 +216,11 @@ class GameEditorPage(QWidget):
         if not slug: return
         p = os.path.join(core.GAMES_DIR, slug + ".json")
         if not os.path.isfile(p): return
-        try: d = json.load(open(p, encoding="utf-8"))
+        try:
+            with open(p, encoding="utf-8") as _f:
+                d = json.load(_f)
+            if not isinstance(d, dict):
+                raise ValueError("Root JSON must be an object (dict).")
         except Exception as e:
             QMessageBox.warning(self, "JSON Error", str(e)); return
         self._slug = slug; self._raw = dict(d)
@@ -224,22 +228,22 @@ class GameEditorPage(QWidget):
         if idx >= 0 and self.game_combo.currentIndex() != idx:
             self.game_combo.blockSignals(True); self.game_combo.setCurrentIndex(idx); self.game_combo.blockSignals(False)
         self.ed_name.setText(str(d.get("name", slug)))
-        self.sp_players.setValue(max(1, min(4, int(d.get("players", 2)))))
+        self.sp_players.setValue(core.safe_int(d.get("players"), 2, 1, 4))
         self.cb_vert.setChecked(bool(d.get("vertical_2p", True)))
         self.cb_single.setChecked(bool(d.get("single_monitor_split", False)))
         self.cb_169.setChecked(bool(d.get("force_16_9", False)))
-        self.sp_rw.setValue(int(d.get("render_w", 1280)))
-        self.sp_rh.setValue(int(d.get("render_h", 720)))
+        self.sp_rw.setValue(core.safe_int(d.get("render_w"), 1280, 320, 7680))
+        self.sp_rh.setValue(core.safe_int(d.get("render_h"), 720, 240, 4320))
         sc_v = str(d.get("scaler", ""))
         if self.cb_scaler.findText(sc_v) < 0: self.cb_scaler.addItem(sc_v)
         self.cb_scaler.setCurrentText(sc_v)
         self.cb_stretch_wide.setChecked(bool(d.get("stretch_wide", False)))
         self.cb_600p.setChecked(bool(d.get("lowres_600p", False)))
-        self.sp_fps.setValue(int(d.get("fps_limit", 60)))
-        self.sp_af.setValue(int(d.get("mangohud_af", 16)))
+        self.sp_fps.setValue(core.safe_int(d.get("fps_limit"), 60, 0, 360))
+        self.sp_af.setValue(core.safe_int(d.get("mangohud_af"), 16, 0, 16))
         self.cb_vkbasalt.setChecked(bool(d.get("vkbasalt", True)))
         self.cb_grab.setChecked(bool(d.get("grab_cursor", False)))
-        self.sp_pause.setValue(float(d.get("pause_between_starts", 1.0)))
+        self.sp_pause.setValue(core.safe_float(d.get("pause_between_starts"), 1.0, 0.0, 15.0))
         self.cb_native.setChecked(bool(d.get("native", False)))
         self.cb_proton.setEditText(str(d.get("proton", "")))
         self.ed_seed.setText(str(d.get("seed_prefix", "")))
@@ -263,7 +267,8 @@ class GameEditorPage(QWidget):
         self.cb_exp_wl.setChecked(bool(d.get("expose_wayland", False)))
         self.cb_iso_dev.setChecked(bool(d.get("isolate_dev", False)))
         self.cb_no_ovl.setChecked(bool(d.get("no_overlay", False)))
-        self.ed_profs.setText(", ".join(str(x) for x in d.get("profiles", ["Player1", "Player2", "Player3", "Player4"])))
+        _pr = d.get("profiles") if isinstance(d.get("profiles"), list) else ["Player1", "Player2", "Player3", "Player4"]
+        self.ed_profs.setText(", ".join(str(x) for x in _pr))
         self.ed_exe.setText(str(d.get("exe", "")))
         self.ed_root.setText(str(d.get("gameroot", "")))
         self.ed_ro.setPlainText(chr(10).join(str(x) for x in d.get("host_ro_binds", [])))
@@ -344,7 +349,13 @@ class GameEditorPage(QWidget):
         new_d["isolate_dev"] = self.cb_iso_dev.isChecked()
         new_d["no_overlay"] = self.cb_no_ovl.isChecked()
         profs = [x.strip() for x in self.ed_profs.text().split(",") if x.strip()]
-        if profs: new_d["profiles"] = profs
+        if validate:
+            _cp, _perr = core.validate_profiles(profs)
+            if _cp is None:
+                QMessageBox.warning(self, "Invalid Profiles", _perr); return None
+            new_d["profiles"] = _cp
+        elif profs:
+            new_d["profiles"] = profs
         new_d["exe"] = self.ed_exe.text().strip()
         new_d["gameroot"] = self.ed_root.text().strip()
         ro = [x.strip() for x in self.ed_ro.toPlainText().splitlines() if x.strip()]
@@ -373,6 +384,13 @@ class GameEditorPage(QWidget):
             try:
                 new_d = json.loads(self.json_edit.toPlainText())
                 if not isinstance(new_d, dict): raise ValueError("Root JSON must be an object (dict).")
+                if "profiles" in new_d:
+                    if not isinstance(new_d["profiles"], list):
+                        raise ValueError("'profiles' must be a list of profile names.")
+                    _cp, _perr = core.validate_profiles(new_d["profiles"])
+                    if _cp is None:
+                        raise ValueError(_perr)
+                    new_d["profiles"] = _cp
             except Exception as e:
                 QMessageBox.warning(self, "Invalid JSON", str(e)); return
         else:

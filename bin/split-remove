@@ -113,7 +113,9 @@ title_desk = None
 if os.path.isfile(cfg_json):
     try:
         jn = json.load(open(cfg_json)).get("name")
-        if jn: title_desk = f"{jn} (Split-Screen).desktop"
+        if jn:
+            _safe_jn = re.sub(r"[/\\\x00-\x1f]+", "_", f"{jn} (Split-Screen)").strip(" .").replace("..", "_") or "Split-Screen"
+            title_desk = f"{_safe_jn}.desktop"
     except Exception:
         pass
 
@@ -162,11 +164,15 @@ for ddir in sorted(ddirs):
             except Exception:
                 pass
 
+real_ddirs = [os.path.realpath(d) for d in ddirs if os.path.isdir(d)]
 seen_d = set()
 for dp in desk_cands:
     if dp in seen_d: continue
     seen_d.add(dp)
     if os.path.exists(dp) or os.path.islink(dp):
+        _parent_r = os.path.realpath(os.path.dirname(dp))
+        if not any(os.path.commonpath([_parent_r, _rd]) == _rd for _rd in real_ddirs):
+            continue
         rm_path(dp)
         desk_hit = True
 if desk_hit and shutil.which("update-desktop-database"):

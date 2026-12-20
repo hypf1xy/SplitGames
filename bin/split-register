@@ -129,7 +129,8 @@ if not no_desktop:
     if not ddir or not os.path.isdir(ddir):
         ddir = os.path.expanduser("~/Desktop")
     if os.path.isdir(ddir):
-        mdesk = os.path.join(ddir, f"{title}.desktop")
+        _safe_t = re.sub(r"[/\\\x00-\x1f]+", "_", str(title)).strip(" .").replace("..", "_") or "Split-Screen"
+        mdesk = os.path.join(ddir, f"{_safe_t}.desktop")
         shutil.copy2(desk_path, mdesk)
         os.chmod(mdesk, 0o744)
         print(f"[split-register] Desktop shortcut: {mdesk}")

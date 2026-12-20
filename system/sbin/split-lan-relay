@@ -147,7 +147,7 @@ def main():
                 continue
             src_slot = fd_to_slot[fd]; ps = pkts[src_slot]
             while True:
-                try: pkt, addr = ps.recvfrom(65535)
+                try: pkt, addr = ps.recvfrom(65568)
                 except (BlockingIOError, OSError): break
                 if addr[2] != 4 or len(pkt) < 34: continue
                 if pkt[12:14] != bytes([8, 0]): continue

@@ -412,14 +412,19 @@ class MainWindow(QMainWindow):
             self.sel_title.setText(str(g.get("name", slug)))
             mode = ("Native (" + str(g.get("arch", "x64")) + ")") if g.get("native", False) else str(g.get("proton", "Proton"))
             self.sel_meta.setText(mode + " · AppID: " + str(g.get("steam_appid") or "-") + chr(10) + str(g.get("exe", "")))
-            p = max(1, min(4, int(g.get("players", 2)))); self.p_btns[p].setChecked(True)
+            p = core.safe_int(g.get("players"), 2, 1, 4); self.p_btns[p].setChecked(True)
             vert = bool(g.get("vertical_2p", True)); self.btn_vert.setChecked(vert); self.btn_horiz.setChecked(not vert)
             self.cb_force_split.setChecked(bool(g.get("single_monitor_split", False)))
             self.cb_force_split.setEnabled(len(self.monitors) >= 2)
             self.cb_gamescope.setChecked(bool(self.ui_cfg.get("default_use_gamescope", True))); self.cb_netns.setChecked(bool(g.get("netns", False)))
             cfg_pads = g.get("pads")
-            if isinstance(cfg_pads, list) and cfg_pads: self._pad_order = [int(x) for x in cfg_pads]
-            else: self._pad_order = list(range(max(4, len(self.pads))))
+            if isinstance(cfg_pads, list) and cfg_pads:
+                try:
+                    self._pad_order = [int(x) for x in cfg_pads]
+                except (TypeError, ValueError):
+                    self._pad_order = list(range(max(4, len(self.pads))))
+            else:
+                self._pad_order = list(range(max(4, len(self.pads))))
         finally: self._loading_game = False
         self.preview.clear_pick(); self._update_layout_btns(); self._update_preview(); self._update_selected_state(); self._refresh_log_sources()
 
@@ -466,6 +471,8 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(running); self.btn_swap_live.setEnabled(bool(self.sessions))
 
     def refresh_all(self, keep_pad_order=True):
+        if hasattr(self, "gp_mon"):
+            self.gp_mon.reset_retry()
         self.monitors = core.get_monitors(); self.games = core.list_games()
         self.games_map = {g["_slug"]: g for g in self.games}
         self.pads = core.get_pads(); self._rebuild_cards()
@@ -617,7 +624,7 @@ class MainWindow(QMainWindow):
     def _open_game_saves(self):
         g = self.games_map.get(self.selected_slug)
         if not g: return
-        profs = g.get("profiles", ["Player1"])
+        profs = g.get("profiles") if isinstance(g.get("profiles"), list) and g.get("profiles") else ["Player1"]
         p = os.path.join(core.PROFILES_DIR, profs[0], "gamesaves", self.selected_slug)
         self._open_path(p if os.path.isdir(p) else os.path.join(core.PROFILES_DIR, profs[0]))
     def _open_game_overlay(self):
@@ -660,6 +667,7 @@ class MainWindow(QMainWindow):
         new_h = core.safe_int(self.ui_cfg.get("height"), old_h, 660, 4320)
         if (new_w, new_h) != (old_w, old_h) and not self.isMaximized():
             self.resize(new_w, new_h)
+        self._set_log_open(bool(self.ui_cfg.get("log_open", False)))
         self._sync_gamepad_mon()
         self._set_status("Global settings saved (~/.config/split-gui/ui.json).")
 
@@ -708,7 +716,10 @@ class MainWindow(QMainWindow):
         self.ui_cfg["hide_on_launch"] = self.cb_hide_launch.isChecked()
         self.ui_cfg["minimize_on_close"] = self.cb_tray_close.isChecked()
         if self.isVisible(): self.ui_cfg["log_open"] = self.log_drawer.isVisible(); self.ui_cfg["pad_nav"] = self.cb_pad_nav.isChecked()
-        core.save_ui_cfg(self.ui_cfg)
+        try:
+            core.save_ui_cfg(self.ui_cfg)
+        except OSError as exc:
+            print(f"[split-gui] WARN: Failed to save UI state: {exc}", file=sys.stderr)
 
     def closeEvent(self, event):
         self._save_state()
@@ -800,12 +811,15 @@ def run_app():
     app.setApplicationName("SplitGames")
     app.setDesktopFileName("split-gui")
     app.setWindowIcon(widgets.make_app_icon())
-    srv_name = os.path.join(core.XDG_RT, "split-gui.sock") if os.path.isdir(core.XDG_RT) else ("split-gui-" + str(os.getuid()))
+    _rt_env = os.environ.get("XDG_RUNTIME_DIR", "")
+    srv_name = os.path.join(_rt_env, "split-gui.sock") if (_rt_env and os.path.isdir(_rt_env)) else f"/tmp/split-gui-{os.getuid()}.sock"
     probe = QLocalSocket(); probe.connectToServer(srv_name)
     if probe.waitForConnected(200):
         probe.write(b"show"); probe.waitForBytesWritten(200); probe.disconnectFromServer(); return
     QLocalServer.removeServer(srv_name)
-    srv = QLocalServer(); srv.listen(srv_name)
+    srv = QLocalServer()
+    srv.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    srv.listen(srv_name)
     app.setStyleSheet(theme.DARK_QSS)
     if QSystemTrayIcon.isSystemTrayAvailable(): app.setQuitOnLastWindowClosed(False)
     win = MainWindow(smoke_mode=False)

@@ -208,7 +208,9 @@ def has_mount_at_or_under(dp):
     pref = dp.rstrip(os.sep) + os.sep
     return any(m.startswith(pref) for m in active_mounts)
 
-if os.path.isdir(target_tmp) and os.path.commonpath([os.path.realpath(target_tmp), tmp_real]) == tmp_real:
+if used_lazy or rem_fuse:
+    print("[split-stop] WARN: Skipping tmp/ removal while lazy unmount or fuse-overlayfs is still active.")
+elif os.path.isdir(target_tmp) and os.path.commonpath([os.path.realpath(target_tmp), tmp_real]) == tmp_real:
     for root, dirs, _files in os.walk(target_tmp, topdown=True):
         if has_mount_at_or_under(root) and any(d.startswith("game-") and (os.path.ismount(os.path.join(root, d)) or os.path.join(root, d) in active_mounts) for d in dirs):
             dirs[:] = []; continue
@@ -243,8 +245,8 @@ if os.path.isdir(sdir):
     for fn in os.listdir(sdir):
         fp = os.path.join(sdir, fn)
         if os.path.isdir(fp) and not os.path.islink(fp):
-            ct_re = re.compile(f"^(cc|tmp)-{re.escape(slug)}-[0-9]+$") if slug else None
-            if (not slug and fn.startswith(("cc-", "tmp-"))) or (ct_re is not None and ct_re.match(fn)):
+            ct_re = re.compile(f"^(cc|tmp|rt)-{re.escape(slug)}-[0-9]+$") if slug else None
+            if (not slug and fn.startswith(("cc-", "tmp-", "rt-"))) or (ct_re is not None and ct_re.match(fn)):
                 try: shutil.rmtree(fp)
                 except Exception: pass
             continue

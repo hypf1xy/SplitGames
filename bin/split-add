@@ -376,7 +376,14 @@ def detect_proxy_overrides(gameroot, exe_abs, api_dir=None):
             continue
 
     proxy_cands = ("winmm.dll", "winhttp.dll", "version.dll", "dinput8.dll", "dsound.dll", "wsock32.dll")
-    protected = {"steam_api", "steam_api64", "eossdk-win64-shipping", "eossdk-win32-shipping"}
+    proxy_stems = {os.path.splitext(p)[0].lower() for p in proxy_cands}
+    protected = {
+        "steam_api", "steam_api64",
+        "steamclient", "steamclient64",
+        "gameoverlayrenderer", "gameoverlayrenderer64",
+        "eossdk-win64-shipping", "eossdk-win32-shipping",
+        "galaxy", "galaxy64",
+    } | proxy_stems
     builtin_dlls, disabled_dlls = [], []
     seen_b, seen_d = set(), set()
     for sd in scan_dirs:
@@ -718,7 +725,7 @@ while i < len(opts):
 
 if not slug:
     slug = (re.sub("[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(target))[0].lower()).strip("._-") or "oyun") if os.path.isfile(target) else target
-if not slug or slug.startswith((".", "-")) or not re.match("^[A-Za-z0-9._-]+$", slug):
+if not slug or slug.startswith((".", "-")) or ".." in slug or not re.match("^[A-Za-z0-9._-]+$", slug):
     print(f"ERROR: Invalid game slug: {slug}"); sys.exit(1)
 
 direct_exe = os.path.abspath(target) if (os.path.isfile(target) and not target.lower().endswith((".yml", ".yaml"))) else None
@@ -729,16 +736,17 @@ if not direct_exe and not yml_path and os.path.isfile(db_path):
         if runner_opt:
             row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug = ? AND runner = ? ORDER BY installed DESC, id ASC", (target, runner_opt)).fetchone()
             t_esc = target.replace(chr(92), chr(92)*2).replace("%", chr(92) + "%").replace("_", chr(92) + "_")
-            if not row: row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug LIKE ? ESCAPE '\' AND slug NOT LIKE ? AND runner = ? ORDER BY installed DESC, length(slug) ASC", (f"{t_esc}%", "%-split-screen%", runner_opt)).fetchone()
+            if not row: row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug LIKE ? ESCAPE '\\' AND slug NOT LIKE ? AND runner = ? ORDER BY installed DESC, length(slug) ASC", (f"{t_esc}%", "%-split-screen%", runner_opt)).fetchone()
         else:
             row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug = ? ORDER BY installed DESC, (CASE WHEN runner = 'wine' THEN 0 ELSE 1 END), id ASC", (target,)).fetchone()
             t_esc = target.replace(chr(92), chr(92)*2).replace("%", chr(92) + "%").replace("_", chr(92) + "_")
-            if not row: row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug LIKE ? ESCAPE '\' AND slug NOT LIKE ? ORDER BY installed DESC, (CASE WHEN runner = 'wine' THEN 0 ELSE 1 END), length(slug) ASC", (f"{t_esc}%", "%-split-screen%")).fetchone()
+            if not row: row = con.execute("SELECT name, slug, configpath, runner FROM games WHERE slug LIKE ? ESCAPE '\\' AND slug NOT LIKE ? ORDER BY installed DESC, (CASE WHEN runner = 'wine' THEN 0 ELSE 1 END), length(slug) ASC", (f"{t_esc}%", "%-split-screen%")).fetchone()
         con.close()
         if row and row[2]:
             cy = os.path.join(lutris_games, f"{row[2]}.yml")
             if os.path.isfile(cy): yml_path = cy; db_name = row[0]; orig_slug = row[1]; db_runner = row[3]
-    except Exception: pass
+    except sqlite3.Error as exc:
+        print(f"[split-add] WARN: Lutris DB query failed: {exc}", file=sys.stderr)
 
 if not direct_exe and not yml_path:
     cands = sorted(glob.glob(os.path.join(lutris_games, f"{target}*.yml")))

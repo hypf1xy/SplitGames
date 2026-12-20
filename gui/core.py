@@ -194,8 +194,7 @@ def load_ui_cfg():
     return def_cfg
 
 def _save_ui_cfg_raw(d):
-    try: atomic_write_json(GUI_CFG_PATH, d)
-    except Exception: pass
+    atomic_write_json(GUI_CFG_PATH, d)
 
 
 def save_ui_cfg(d):
@@ -218,8 +217,8 @@ def list_games():
                 d["_slug"] = slug
                 d["_path"] = fp
                 out.append(d)
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[split-gui] WARN: Skipping corrupt game config {fp}: {exc}", file=sys.stderr)
     out.sort(key=lambda x: str(x.get("name", x.get("_slug", ""))).lower())
     return out
 
@@ -237,8 +236,8 @@ def list_lutris_games():
             sg = str(slug or "")
             if "-split-screen" in sg: continue
             out.append({"id": gid, "name": str(name or sg), "slug": sg, "runner": str(runner or ""), "configpath": str(cfgp or ""), "installed": bool(inst)})
-    except Exception:
-        pass
+    except sqlite3.Error as exc:
+        print(f"[split-gui] WARN: Lutris DB query failed: {exc}", file=sys.stderr)
     finally:
         try: con.close()
         except Exception: pass
@@ -309,7 +308,7 @@ def get_monitors():
     except Exception:
         pass
     if not mons: mons = [(0, 0, 1920, 1080)]
-    mons.sort(key=lambda g: g[0])
+    mons.sort(key=lambda g: (g[0], g[1]))
     return mons
 
 def compute_layout(mons, players, vertical_2p=True, force_split=False, cfg=None):
