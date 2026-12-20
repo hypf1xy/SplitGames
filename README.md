@@ -19,7 +19,7 @@ Run 1–4 player local split-screen co-op on one Linux PC from a single game ins
 > Looking for the older Python and PySide6 release (v2.0.1)? It stays on the [legacy-python](https://github.com/hypf1xy/SplitGames/tree/legacy-python) branch.
 
 <p align="center">
-  <img src="docs/split-gui.png" alt="SplitGames Rust and CXX-Qt launcher showing the game library, screen layout preview, and launch controls" width="900">
+  <img src="docs/split-gui.png" alt="SplitGames Rust and CXX-Qt launcher showing the game library, screen layout preview, and launch controls" width="820">
 </p>
 
 ## In-game screenshots
