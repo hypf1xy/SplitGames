@@ -5,7 +5,7 @@ umask 022
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)}"
 OUT_DIR="${2:-$ROOT_DIR/dist}"
-TOOLS_DIR="${TOOLS_DIR:-$ROOT_DIR/target/appimage-tools}"
+TOOLS_DIR="${TOOLS_DIR:-${RUNNER_TEMP:-/tmp}/splitgames-appimage-tools}"
 WORK_DIR="$(mktemp -d)"
 APPDIR="$WORK_DIR/SplitGames.AppDir"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -40,9 +40,10 @@ fi
 
 # 2) AppImage araclarini ve static type2-runtime dosyasini indir
 fetch_and_extract() {
-  local name="$1" url="$2"
+  local name="$1" url="$2" bin_rel="$3"
   local dir="$TOOLS_DIR/$name"
-  if [ ! -d "$dir" ]; then
+  if [ ! -x "$dir/$bin_rel" ]; then
+    rm -rf "$dir"
     local img="$TOOLS_DIR/${name}.AppImage"
     curl -fsSL --retry 3 --retry-delay 2 -o "$img" "$url"
     chmod 0755 "$img"
@@ -53,15 +54,19 @@ fetch_and_extract() {
       mv squashfs-root "$dir"
       rm -f "$img"
     )
+    [ -x "$dir/$bin_rel" ] || { echo "ERROR: Missing $dir/$bin_rel after extract" >&2; exit 1; }
   fi
 }
 
 fetch_and_extract "linuxdeploy" \
-  "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+  "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage" \
+  "usr/bin/linuxdeploy"
 fetch_and_extract "linuxdeploy-plugin-qt" \
-  "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
+  "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage" \
+  "usr/bin/linuxdeploy-plugin-qt"
 fetch_and_extract "appimagetool" \
-  "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+  "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+  "usr/bin/appimagetool"
 
 RUNTIME_FILE="$TOOLS_DIR/runtime-x86_64"
 if [ ! -s "$RUNTIME_FILE" ]; then
