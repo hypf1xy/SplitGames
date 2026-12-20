@@ -40,6 +40,7 @@ class GamepadMonitor(QObject):
         self._last_nav = {}
         self._hat_state = {}
         self._trig_state = {}
+        self._last_want = set()
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._poll)
@@ -53,7 +54,10 @@ class GamepadMonitor(QObject):
         need = (self._test_on or (self._nav_on and not self._nav_paused)) and HAS_EVDEV
         if not need: self.stop(); return
         want = [p for p in (pad_paths or []) if p]
-        if set(want) != set(self._devs.keys()): self._open_paths(want)
+        want_set = set(want)
+        if want_set != self._last_want:
+            self._last_want = want_set
+            self._open_paths(want)
         if self._devs and not self._timer.isActive(): self._timer.start()
         elif not self._devs: self._timer.stop()
 
@@ -79,7 +83,13 @@ class GamepadMonitor(QObject):
             except Exception: pass
         self._devs.clear(); self._hat_state.clear(); self._trig_state.clear()
 
-    def stop(self): self._timer.stop(); self._close_all()
+    def reset_retry(self):
+        self._last_want.clear()
+
+    def stop(self):
+        self._timer.stop()
+        self._close_all()
+        self._last_want.clear()
 
     def _emit_nav(self, act, key, cooldown=0.22):
         if not (self._nav_on and not self._nav_paused): return

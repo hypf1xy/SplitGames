@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import glob, json, os, shutil, sys
+import glob, json, os, re, shutil, subprocess, sys
 
 rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 sdir = os.path.join(rt, "split-run")
@@ -300,8 +300,9 @@ def run_inner(slot, cmd, inst):
 
     if inst.get("isolate_dbus", False):
         real_rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-        g_lbl = gslug or "app"
-        slot_rt = f"/tmp/split-rt-{os.getuid()}-{g_lbl}-{slot}"
+        g_lbl = gslug if (gslug and not gslug.startswith((".", "-")) and ".." not in gslug and re.match(r"^[A-Za-z0-9._-]+$", gslug)) else "app"
+        os.makedirs(sdir, mode=0o700, exist_ok=True)
+        slot_rt = os.path.join(sdir, f"rt-{g_lbl}-{slot}")
         if os.path.islink(slot_rt): os.unlink(slot_rt)
         os.makedirs(slot_rt, mode=0o700, exist_ok=True)
         if os.lstat(slot_rt).st_uid != os.getuid(): raise RuntimeError(f"Security: {slot_rt} is not owned by current user")
@@ -441,9 +442,21 @@ def run_inner(slot, cmd, inst):
                 sys.stderr.write(f"[split-wrap] WARN: {pfx_user} is not a valid directory; windata not mounted." + chr(10))
         if pfx and inst.get("goldberg_mode") == "steamclient":
             os.environ["PROTON_DISABLE_LSTEAMCLIENT"] = "1"
-            cur_ov = os.environ.get("WINEDLLOVERRIDES", "")
-            if "steamclient" not in cur_ov.lower():
-                os.environ["WINEDLLOVERRIDES"] = (cur_ov + ";" if cur_ov else "") + "steamclient,steamclient64=n,b"
+            _tset = {"steamclient", "steamclient64"}
+            _kept = []
+            for _it in os.environ.get("WINEDLLOVERRIDES", "").split(";"):
+                _it = _it.strip()
+                if not _it:
+                    continue
+                if "=" in _it:
+                    _kp, _vp = _it.split("=", 1)
+                    _rem = [x.strip() for x in _kp.split(",") if x.strip() and x.strip().lower() not in _tset]
+                    if _rem:
+                        _kept.append(",".join(_rem) + "=" + _vp.strip())
+                elif _it.lower() not in _tset:
+                    _kept.append(_it)
+            _kept.append("steamclient,steamclient64=n,b")
+            os.environ["WINEDLLOVERRIDES"] = ";".join(_kept)
             gb_win = inst.get("goldberg_win_dir") or os.path.join(resolve_goldberg_root(), "steamclient_experimental")
             if not os.path.isdir(gb_win): gb_win = os.path.join(resolve_goldberg_root(), "steamclient_experimental")
             if os.path.isdir(gb_win):
@@ -488,13 +501,28 @@ def run_inner(slot, cmd, inst):
     if ld_preload_val:
         bwrap_args += ["--setenv", "LD_PRELOAD", ld_preload_val]
     final = bwrap_args + ["--"] + cmd
+    _nb = str(inst.get("net_backend", "") or "").lower()
+    if _nb == "pasta" and shutil.which("pasta"):
+        _phelp = ""
+        try:
+            _pr = subprocess.run(["pasta", "--help"], capture_output=True, text=True, timeout=2, check=False)
+            _phelp = _pr.stdout + _pr.stderr
+        except (OSError, subprocess.SubprocessError):
+            _phelp = ""
+        _pcmd = ["pasta", "--config-net"]
+        for _pf in ("--no-map-gw", "--no-pidns"):
+            if _pf in _phelp:
+                _pcmd.append(_pf)
+        os.execvp(_pcmd[0], _pcmd + ["--"] + final)
     if inst.get("netns", False):
         env_name = f"env-{gslug}-{slot}.json" if gslug else f"env-{slot}.json"
         env_fp = os.path.join(sdir, env_name)
         env_out = dict(os.environ)
         if gs_pid > 1:
             env_out["SPLIT_WATCH_PID"] = str(gs_pid)
-        open(env_fp, "w").write(json.dumps(env_out))
+        _efd = os.open(env_fp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(_efd, "w", encoding="utf-8") as _ef:
+            _ef.write(json.dumps(env_out))
         os.execvp("sudo", ["sudo", "-n", "/usr/local/sbin/split-netexec", str(slot), env_fp] + final)
     os.execvp(final[0], final)
 
@@ -543,6 +571,17 @@ if inst.get("use_gamescope", True):
         gs.append("--expose-wayland")
     if inst.get("grab_cursor", False):
         gs.append("--force-grab-cursor")
+    _kbm_evs = [str(x) for x in (inst.get("kbd_events", []) + inst.get("mouse_events", [])) if re.match(r"^/dev/input/event[0-9]+$", str(x))]
+    if _kbm_evs:
+        try:
+            _gr = subprocess.run([gs_bin, "--help"], capture_output=True, text=True, timeout=2, check=False)
+            if "--evdev" in (_gr.stdout + _gr.stderr):
+                for _ev in _kbm_evs:
+                    gs += ["--evdev", _ev]
+            else:
+                sys.stderr.write("[split-wrap] WARN: Installed gamescope lacks --evdev; skipping multi-KBM flags.\n")
+        except (OSError, subprocess.SubprocessError):
+            pass
     final = prefix + gs + ["--", os.path.abspath(__file__), "--inner", str(slot)] + cmd
     os.execvp(final[0], final)
 else:

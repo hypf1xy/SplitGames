@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Add a SplitGames entry as a Non-Steam shortcut in Steam's binary shortcuts.vdf."""
+import glob, json, os, re, shlex, shutil, struct, subprocess, sys, tempfile, time, zlib
+
+TYPE_MAP = 0x00
+TYPE_STR = 0x01
+TYPE_INT = 0x02
+TYPE_END = 0x08
+
+
+def _read_cstr(buf, pos):
+    end = buf.find(b"\x00", pos)
+    if end < 0:
+        raise ValueError("Unterminated string in shortcuts.vdf")
+    return buf[pos:end].decode("utf-8", errors="replace"), end + 1
+
+
+def _read_map(buf, pos):
+    out = {}
+    while pos < len(buf):
+        tag = buf[pos]
+        pos += 1
+        if tag == TYPE_END:
+            return out, pos
+        key, pos = _read_cstr(buf, pos)
+        if tag == TYPE_MAP:
+            val, pos = _read_map(buf, pos)
+        elif tag == TYPE_STR:
+            val, pos = _read_cstr(buf, pos)
+        elif tag == TYPE_INT:
+            if pos + 4 > len(buf):
+                raise ValueError("Truncated uint32 in shortcuts.vdf")
+            val = struct.unpack_from("<I", buf, pos)[0]
+            pos += 4
+        else:
+            raise ValueError(f"Unsupported binary VDF tag: {tag:#x}")
+        out[key] = val
+    raise ValueError("Unexpected EOF in shortcuts.vdf")
+
+
+def load_binary_vdf(path):
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return {"shortcuts": {}}
+    raw = open(path, "rb").read()
+    root, _ = _read_map(raw, 0)
+    if "shortcuts" not in root or not isinstance(root["shortcuts"], dict):
+        root["shortcuts"] = {}
+    return root
+
+
+def _encode_map(d):
+    chunks = []
+    for k, v in d.items():
+        ks = str(k)
+        if "\x00" in ks:
+            raise ValueError("NUL byte in VDF key")
+        kb = ks.encode("utf-8") + b"\x00"
+        if isinstance(v, dict):
+            chunks.append(bytes([TYPE_MAP]) + kb + _encode_map(v) + bytes([TYPE_END]))
+        elif isinstance(v, int) and not isinstance(v, bool):
+            chunks.append(bytes([TYPE_INT]) + kb + struct.pack("<I", v & 0xFFFFFFFF))
+        else:
+            vs = str(v)
+            if "\x00" in vs:
+                raise ValueError("NUL byte in VDF string value")
+            chunks.append(bytes([TYPE_STR]) + kb + vs.encode("utf-8") + b"\x00")
+    return b"".join(chunks)
+
+
+def save_binary_vdf(path, data):
+    raw = _encode_map(data) + bytes([TYPE_END])
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    if os.path.isfile(path):
+        shutil.copy2(path, f"{path}.bak.{int(time.time())}")
+    fd, tmp = tempfile.mkstemp(prefix=".vdf_", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def find_shortcut_files():
+    pats = (
+        "~/.local/share/Steam/userdata/*/config/shortcuts.vdf",
+        "~/.steam/steam/userdata/*/config/shortcuts.vdf",
+        "~/.var/app/com.valvesoftware.Steam/.local/share/Steam/userdata/*/config/shortcuts.vdf",
+    )
+    found, seen = [], set()
+    for pat in pats:
+        for fp in sorted(glob.glob(os.path.expanduser(pat))):
+            rp = os.path.realpath(fp)
+            if rp not in seen:
+                seen.add(rp)
+                found.append(fp)
+    if not found:
+        for root in (
+            "~/.local/share/Steam/userdata",
+            "~/.var/app/com.valvesoftware.Steam/.local/share/Steam/userdata",
+        ):
+            r = os.path.expanduser(root)
+            if not os.path.isdir(r):
+                continue
+            for uid in sorted(os.listdir(r)):
+                if uid.isdigit() and uid != "0":
+                    cand = os.path.join(r, uid, "config", "shortcuts.vdf")
+                    rp = os.path.realpath(cand)
+                    if rp not in seen:
+                        seen.add(rp)
+                        found.append(cand)
+    return found
+
+
+def upsert_shortcut(vdf_path, slug, title, run_bin, icon=""):
+    data = load_binary_vdf(vdf_path)
+    sc = data["shortcuts"]
+    exe_q = f'"{run_bin}"'
+    start_q = f'"{os.path.dirname(run_bin)}"'
+    launch_opts = f"{shlex.quote(slug)} --wait"
+    appid = (zlib.crc32((exe_q + title).encode("utf-8")) | 0x80000000) & 0xFFFFFFFF
+    entry = {
+        "appid": appid,
+        "AppName": title,
+        "Exe": exe_q,
+        "StartDir": start_q,
+        "icon": icon,
+        "ShortcutPath": "",
+        "LaunchOptions": launch_opts,
+        "IsHidden": 0,
+        "AllowDesktopConfig": 1,
+        "AllowOverlay": 1,
+        "OpenVR": 0,
+        "Devkit": 0,
+        "DevkitGameID": "",
+        "DevkitOverrideAppID": 0,
+        "LastPlayTime": 0,
+        "FlatpakAppID": "",
+        "tags": {"0": "SplitGames"},
+    }
+    target_key = None
+    for k, cur in sc.items():
+        if isinstance(cur, dict) and cur.get("Exe") == exe_q and cur.get("LaunchOptions") == launch_opts:
+            target_key = k
+            break
+    if target_key is None:
+        nums = [int(k) for k in sc if str(k).isdigit()]
+        target_key = str((max(nums) + 1) if nums else 0)
+    sc[target_key] = entry
+    save_binary_vdf(vdf_path, data)
+    return target_key, appid
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or "-h" in args or "--help" in args:
+        print("Usage: split-steam-shortcut <game-slug> [--force] [--vdf <path>]")
+        sys.exit(0 if args and args[0] in ("-h", "--help") else 1)
+    slug = args[0]
+    if not slug or slug.startswith((".", "-")) or ".." in slug or not re.match(r"^[A-Za-z0-9._-]+$", slug):
+        print(f"ERROR: Invalid game slug: {slug}")
+        sys.exit(1)
+    force = "--force" in args
+    vdf_ovr = ""
+    if "--vdf" in args:
+        idx = args.index("--vdf")
+        if idx + 1 >= len(args):
+            print("ERROR: --vdf requires a file path")
+            sys.exit(1)
+        vdf_ovr = os.path.expanduser(args[idx + 1])
+    if not force and not vdf_ovr:
+        if subprocess.run(["pgrep", "-x", "steam"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0:
+            print("ERROR: Close Steam before editing shortcuts.vdf (or pass --force).")
+            sys.exit(1)
+    cfg_p = os.path.expanduser(f"~/.local/share/split-screen/games/{slug}.json")
+    if not os.path.isfile(cfg_p):
+        print(f"ERROR: {cfg_p} not found.")
+        sys.exit(1)
+    cfg = json.load(open(cfg_p, encoding="utf-8"))
+    title = f"{cfg.get('name', slug)} (Split-Screen)"
+    run_bin = os.path.expanduser("~/.local/bin/split-run")
+    targets = [vdf_ovr] if vdf_ovr else find_shortcut_files()
+    if not targets:
+        print("ERROR: No Steam userdata shortcuts.vdf found.")
+        sys.exit(1)
+    for vp in targets:
+        key, aid = upsert_shortcut(vp, slug, title, run_bin)
+        print(f"[split-steam-shortcut] Added/updated '{title}' (idx={key}, appid={aid}) -> {vp}")
+
+
+if __name__ == "__main__":
+    main()

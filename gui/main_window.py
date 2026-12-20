@@ -1,14 +1,32 @@
 import os, sys, time
-from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, Qt, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame,
-    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+    QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 )
 import core, theme, widgets, editor, manager, gamepad, settings
+
+class _WorkerSignals(QObject):
+    done = Signal(object)
+
+
+class _FuncWorker(QRunnable):
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+        self.signals = _WorkerSignals()
+
+    def run(self):
+        try:
+            res = self._fn()
+        except Exception as exc:
+            res = {"_error": str(exc)}
+        self.signals.done.emit(res)
+
 
 class MainWindow(QMainWindow):
     def __init__(self, smoke_mode=False):
@@ -33,6 +51,12 @@ class MainWindow(QMainWindow):
         self._grid_cols = 0
         self._tray_notified = False
         self._syncing_toggles = False
+        self._assign_mode = False
+        self._assign_picked = []
+        self._status_busy = False
+        self._relay_busy = False
+        self._active_workers = set()
+        self._pool = QThreadPool.globalInstance()
         self.tray = None
         self.setWindowTitle("SplitGames")
         self.setWindowIcon(widgets.make_app_icon())
@@ -251,10 +275,12 @@ class MainWindow(QMainWindow):
         tb = QFrame(); tb.setObjectName("StatCard"); tb.setFixedHeight(54)
         tbl = QHBoxLayout(tb); tbl.setContentsMargins(12, 0, 12, 0); tbl.setSpacing(10)
         self.cb_pad_test = QCheckBox("Press to Identify (Live Test)"); self.cb_pad_test.toggled.connect(lambda _v: self._sync_gamepad_mon())
+        self.btn_assign_pads = QPushButton("Press to Assign P1->P4"); self.btn_assign_pads.clicked.connect(self._toggle_assign_pads)
         self.pad_test_lbl = QLabel("Test off. Enable and press a button to identify controllers."); self.pad_test_lbl.setObjectName("PillInfo"); self.pad_test_lbl.setFixedHeight(28)
-        tbl.addWidget(self.cb_pad_test); tbl.addWidget(self.pad_test_lbl, 1); v.addWidget(tb)
+        tbl.addWidget(self.cb_pad_test); tbl.addWidget(self.btn_assign_pads); tbl.addWidget(self.pad_test_lbl, 1); v.addWidget(tb)
         h2 = QHBoxLayout(); t2 = QLabel("Player Profiles"); t2.setObjectName("TitleLbl")
         h2.addWidget(t2); h2.addStretch(1)
+        btn_sid = QPushButton("Set SteamID64"); btn_sid.clicked.connect(self._set_selected_profile_steamid); h2.addWidget(btn_sid)
         btn_prof = QPushButton("Open Profile Folder"); btn_prof.clicked.connect(self._open_selected_profile); h2.addWidget(btn_prof); v.addLayout(h2)
         self.prof_table = QTableWidget(0, 4)
         self.prof_table.setHorizontalHeaderLabels(["Profile", "SteamID64", "Game Saves", "Folder"])
@@ -269,7 +295,7 @@ class MainWindow(QMainWindow):
         page = QWidget(); v = QVBoxLayout(page); v.setContentsMargins(18, 16, 18, 16); v.setSpacing(14)
         t = QLabel("System, Network & Maintenance"); t.setObjectName("TitleLbl"); v.addWidget(t)
         self.sys_grid = QGridLayout(); self.sys_grid.setSpacing(10); self.sys_cards = {}
-        keys = [( "net", "split-net.service"), ("relay", "split-lan-relay.service"), ("snooping", "br-split multicast_snooping"), ("ram", "Available RAM"), ("gb", "Goldberg / nucleus"), ("lin", "Goldberg releaselinux"), ("umu", "umu-run"), ("gs", "gamescope (/usr/bin)"), ("fuse", "fuse-overlayfs"), ("bwrap", "bubblewrap (bwrap)"), ("mounts", "Active Split Mounts"), ("mons", "Monitor Resolution")]
+        keys = [( "net", "split-net.service"), ("relay", "split-lan-relay.service"), ("snooping", "br-split multicast_snooping"), ("ram", "Available RAM"), ("gb", "Goldberg / nucleus"), ("lin", "Goldberg releaselinux"), ("umu", "umu-run"), ("gs", "gamescope (/usr/bin)"), ("fuse", "fuse-overlayfs"), ("bwrap", "bubblewrap (bwrap)"), ("pactl", "Audio Routing (pactl)"), ("uinput", "Virtual Pad (/dev/uinput)"), ("pasta", "Rootless Net (pasta)"), ("gs_evdev", "Multi-KBM (gs-evdev)"), ("userns_ok", "UserNS / AppArmor"), ("sunshine", "Sunshine / Apollo"), ("mounts", "Active Split Mounts"), ("mons", "Monitor Resolution")]
         for i, (k, lbl) in enumerate(keys):
             fr = QFrame(); fr.setObjectName("StatCard"); fr.setFixedHeight(70)
             fl = QVBoxLayout(fr); fl.setContentsMargins(12, 9, 12, 9); fl.setSpacing(3)
@@ -412,14 +438,19 @@ class MainWindow(QMainWindow):
             self.sel_title.setText(str(g.get("name", slug)))
             mode = ("Native (" + str(g.get("arch", "x64")) + ")") if g.get("native", False) else str(g.get("proton", "Proton"))
             self.sel_meta.setText(mode + " · AppID: " + str(g.get("steam_appid") or "-") + chr(10) + str(g.get("exe", "")))
-            p = max(1, min(4, int(g.get("players", 2)))); self.p_btns[p].setChecked(True)
+            p = core.safe_int(g.get("players"), 2, 1, 4); self.p_btns[p].setChecked(True)
             vert = bool(g.get("vertical_2p", True)); self.btn_vert.setChecked(vert); self.btn_horiz.setChecked(not vert)
             self.cb_force_split.setChecked(bool(g.get("single_monitor_split", False)))
             self.cb_force_split.setEnabled(len(self.monitors) >= 2)
             self.cb_gamescope.setChecked(bool(self.ui_cfg.get("default_use_gamescope", True))); self.cb_netns.setChecked(bool(g.get("netns", False)))
             cfg_pads = g.get("pads")
-            if isinstance(cfg_pads, list) and cfg_pads: self._pad_order = [int(x) for x in cfg_pads]
-            else: self._pad_order = list(range(max(4, len(self.pads))))
+            if isinstance(cfg_pads, list) and cfg_pads:
+                try:
+                    self._pad_order = [int(x) for x in cfg_pads]
+                except (TypeError, ValueError):
+                    self._pad_order = list(range(max(4, len(self.pads))))
+            else:
+                self._pad_order = list(range(max(4, len(self.pads))))
         finally: self._loading_game = False
         self.preview.clear_pick(); self._update_layout_btns(); self._update_preview(); self._update_selected_state(); self._refresh_log_sources()
 
@@ -466,6 +497,8 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(running); self.btn_swap_live.setEnabled(bool(self.sessions))
 
     def refresh_all(self, keep_pad_order=True):
+        if hasattr(self, "gp_mon"):
+            self.gp_mon.reset_retry()
         self.monitors = core.get_monitors(); self.games = core.list_games()
         self.games_map = {g["_slug"]: g for g in self.games}
         self.pads = core.get_pads(); self._rebuild_cards()
@@ -488,33 +521,70 @@ class MainWindow(QMainWindow):
     def _set_pill(self, lbl, txt, obj_name):
         lbl.setText(txt); lbl.setObjectName(obj_name); lbl.style().unpolish(lbl); lbl.style().polish(lbl)
 
-    def _refresh_status(self):
+    def _collect_status_snap(self, prev_fp):
         fp = core.get_input_fingerprint()
-        if fp != self._input_fp:
-            self._input_fp = fp; self.pads = core.get_pads(); self._refresh_pads_table(); self._update_preview()
-        self.sessions = core.get_active_sessions(); svcs = core.get_service_states()
+        pads = core.get_pads() if fp != prev_fp else None
+        return {
+            "fp": fp,
+            "pads": pads,
+            "sessions": core.get_active_sessions(),
+            "svcs": core.get_service_states(),
+            "mem": core.get_mem_info(),
+            "comp": core.get_component_status(),
+        }
+
+    def _apply_status_snap(self, snap):
+        if self._quitting or not isinstance(snap, dict) or "_error" in snap:
+            return
+        if snap.get("pads") is not None:
+            self._input_fp = snap["fp"]
+            self.pads = snap["pads"]
+            self._refresh_pads_table()
+            self._update_preview()
+        self.sessions = snap["sessions"]
+        svcs = snap["svcs"]
         s_net = svcs.get("split-net.service", "?")
         s_rel = svcs.get("split-lan-relay.service", "?")
         self._set_pill(self.pill_net, "split-net: " + s_net, "PillOk" if s_net == "active" else "PillBad")
         self._set_pill(self.pill_relay, "relay: " + s_rel, "PillOk" if s_rel == "active" else "PillBad")
         self._set_pill(self.pill_pads, "Pads: " + str(len(self.pads)), "PillOk" if self.pads else "PillWarn")
-        avail, tot = core.get_mem_info()
+        avail, tot = snap["mem"]
         ram_obj = "PillOk" if avail >= 6.0 else ("PillWarn" if avail >= 3.5 else "PillBad")
         self._set_pill(self.pill_ram, f"RAM: {avail:.1f}/{tot:.0f} GB", ram_obj)
         for sg, c in self._cards.items():
             info = self.sessions.get(sg); rn = bool(info and (info["pids"] > 0 or info["mounts"] > 0))
             c.set_running(rn, (str(info["pids"]) + " proc") if rn else "")
         self._update_selected_state(); self.editor_page.set_sessions(self.sessions)
-        comp = core.get_component_status(); tot_m = sum(x["mounts"] for x in self.sessions.values())
+        comp = snap["comp"]; tot_m = sum(x["mounts"] for x in self.sessions.values())
         self._set_stat(self.sys_cards["net"], s_net, s_net == "active")
         self._set_stat(self.sys_cards["relay"], s_rel, s_rel == "active")
         self._set_stat(self.sys_cards["snooping"], str(comp["br_snooping"]), str(comp["br_snooping"]) == "0", warn=True)
         self._set_stat(self.sys_cards["ram"], f"{avail:.1f} / {tot:.1f} GiB", avail >= 6.0, warn=(avail >= 3.5))
-        for ck, mk in (("gb", "Goldberg/nucleus"), ("lin", "releaselinux"), ("umu", "umu-run"), ("gs", "gamescope"), ("fuse", "fuse-overlayfs"), ("bwrap", "bwrap")):
-            self._set_stat(self.sys_cards[ck], "OK" if comp[mk] else "Missing", bool(comp[mk]))
+        for ck, mk in (("gb", "Goldberg/nucleus"), ("lin", "releaselinux"), ("umu", "umu-run"), ("gs", "gamescope"), ("fuse", "fuse-overlayfs"), ("bwrap", "bwrap"), ("pactl", "pactl"), ("uinput", "uinput"), ("pasta", "pasta"), ("gs_evdev", "gs_evdev"), ("userns_ok", "userns_ok"), ("sunshine", "sunshine")):
+            is_opt = ck in ("pasta", "gs_evdev", "sunshine")
+            self._set_stat(self.sys_cards[ck], "OK" if comp.get(mk) else ("Optional" if is_opt else "Missing"), bool(comp.get(mk)), warn=is_opt)
         self.sys_cards["mounts"].setText(str(tot_m))
         self.sys_cards["mons"].setText(" + ".join(str(m[2]) + "x" + str(m[3]) for m in self.monitors))
         if hasattr(self, "gp_mon"): self._sync_gamepad_mon()
+
+    def _refresh_status(self):
+        if self._quitting:
+            return
+        if self.smoke_mode:
+            self._apply_status_snap(self._collect_status_snap(self._input_fp))
+            return
+        if self._status_busy:
+            return
+        self._status_busy = True
+        prev_fp = self._input_fp
+        w = _FuncWorker(lambda: self._collect_status_snap(prev_fp))
+        self._active_workers.add(w)
+        def _done(snap):
+            self._active_workers.discard(w)
+            self._status_busy = False
+            self._apply_status_snap(snap)
+        w.signals.done.connect(_done)
+        self._pool.start(w)
 
     def _refresh_pads_table(self):
         self.pads_table.setRowCount(len(self.pads))
@@ -617,7 +687,7 @@ class MainWindow(QMainWindow):
     def _open_game_saves(self):
         g = self.games_map.get(self.selected_slug)
         if not g: return
-        profs = g.get("profiles", ["Player1"])
+        profs = g.get("profiles") if isinstance(g.get("profiles"), list) and g.get("profiles") else ["Player1"]
         p = os.path.join(core.PROFILES_DIR, profs[0], "gamesaves", self.selected_slug)
         self._open_path(p if os.path.isdir(p) else os.path.join(core.PROFILES_DIR, profs[0]))
     def _open_game_overlay(self):
@@ -660,6 +730,7 @@ class MainWindow(QMainWindow):
         new_h = core.safe_int(self.ui_cfg.get("height"), old_h, 660, 4320)
         if (new_w, new_h) != (old_w, old_h) and not self.isMaximized():
             self.resize(new_w, new_h)
+        self._set_log_open(bool(self.ui_cfg.get("log_open", False)))
         self._sync_gamepad_mon()
         self._set_status("Global settings saved (~/.config/split-gui/ui.json).")
 
@@ -708,7 +779,10 @@ class MainWindow(QMainWindow):
         self.ui_cfg["hide_on_launch"] = self.cb_hide_launch.isChecked()
         self.ui_cfg["minimize_on_close"] = self.cb_tray_close.isChecked()
         if self.isVisible(): self.ui_cfg["log_open"] = self.log_drawer.isVisible(); self.ui_cfg["pad_nav"] = self.cb_pad_nav.isChecked()
-        core.save_ui_cfg(self.ui_cfg)
+        try:
+            core.save_ui_cfg(self.ui_cfg)
+        except OSError as exc:
+            print(f"[split-gui] WARN: Failed to save UI state: {exc}", file=sys.stderr)
 
     def closeEvent(self, event):
         self._save_state()
@@ -721,13 +795,16 @@ class MainWindow(QMainWindow):
         if self._procs and not self.smoke_mode:
             ans = QMessageBox.question(self, "Tasks Running", str(len(self._procs)) + " background task(s) are still running. Quit anyway?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
             if ans != QMessageBox.StandardButton.Yes: event.ignore(); return
-        self._status_timer.stop(); self._log_timer.stop(); self.gp_mon.stop(); event.accept()
+        self._quitting = True
+        self._status_timer.stop(); self._log_timer.stop(); self.gp_mon.stop()
+        self._pool.waitForDone(2000)
+        event.accept()
         if not self.smoke_mode: QApplication.quit()
 
 
     def _sync_gamepad_mon(self):
         if self.smoke_mode or not hasattr(self, "gp_mon"): return
-        test_on = self.cb_pad_test.isChecked() and self.isVisible() and self.stack.currentIndex() == 3
+        test_on = (self.cb_pad_test.isChecked() or self._assign_mode) and self.isVisible() and self.stack.currentIndex() == 3
         nav_on = self.cb_pad_nav.isChecked() and self.isVisible() and self.isActiveWindow()
         paused = bool(self.sessions) or (time.monotonic() < self._launch_guard_until) or (self.stack.currentIndex() != 0)
         self.pad_nav_hint.setVisible(self.cb_pad_nav.isChecked())
@@ -745,10 +822,57 @@ class MainWindow(QMainWindow):
         if self.cb_pad_test.isChecked(): self._set_pill(self.pad_test_lbl, msg, "PillInfo")
         self._set_status("[Pad] " + msg)
 
+    def _toggle_assign_pads(self):
+        if len(self.pads) < 2:
+            QMessageBox.information(self, "Controllers", "Connect at least 2 controllers to assign order.")
+            return
+        self._assign_mode = not self._assign_mode
+        self._assign_picked = []
+        if self._assign_mode:
+            self.btn_assign_pads.setText("Cancel Assign")
+            self._set_pill(self.pad_test_lbl, "Press a button on Player 1 controller...", "PillWarn")
+        else:
+            self.btn_assign_pads.setText("Press to Assign P1->P4")
+            self._set_pill(self.pad_test_lbl, "Assignment cancelled.", "PillInfo")
+        self._sync_gamepad_mon()
+
+    def _set_selected_profile_steamid(self):
+        profs = core.get_profiles_info()
+        row = self.prof_table.currentRow()
+        if not (0 <= row < len(profs)):
+            QMessageBox.information(self, "Profiles", "Select a profile row first.")
+            return
+        pr = profs[row]
+        val, ok = QInputDialog.getText(
+            self, "Set SteamID64",
+            f"SteamID64 for {pr['name']} (17 digits, starts with 7656119):",
+            text=pr["steamid"] if pr["steamid"] != "-" else "",
+        )
+        if not ok or not val.strip():
+            return
+        try:
+            core.set_profile_steamid(pr["name"], val.strip())
+            self._refresh_profiles_table()
+            self._set_status(f"SteamID64 updated for {pr['name']}.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid SteamID64", str(exc))
+
     def _on_pad_event(self, ev_path, _kind, label):
         found = -1
         for i, pd in enumerate(self.pads):
             if pd.get("event") == ev_path: found = i; break
+        if self._assign_mode and found >= 0:
+            if found not in self._assign_picked:
+                self._assign_picked.append(found)
+                if len(self._assign_picked) >= len(self.pads):
+                    self._assign_mode = False
+                    self.btn_assign_pads.setText("Press to Assign P1->P4")
+                    order_str = ",".join(str(x) for x in self._assign_picked)
+                    self._assign_picked = []
+                    self._start_cli("Controller order", [os.path.join(core.BIN_DIR, "split-wrap"), "--set-order", order_str], on_done=lambda rc: self._after_pad_change(rc, 0))
+                    return
+                self._set_pill(self.pad_test_lbl, f"P{len(self._assign_picked)} assigned. Press a button on Player {len(self._assign_picked) + 1}...", "PillWarn")
+            return
         if found >= 0:
             self.pads_table.selectRow(found)
             nm = str(self.pads[found].get("name", ""))
@@ -757,7 +881,7 @@ class MainWindow(QMainWindow):
             self._set_pill(self.pad_test_lbl, ev_path + " · " + label, "PillOk")
 
     def _on_pad_nav(self, act):
-        if self.sessions or time.monotonic() < self._launch_guard_until or self.stack.currentIndex() != 0 or not self.games or not self.isActiveWindow(): return
+        if self.sessions or time.monotonic() < self._launch_guard_until or self.stack.currentIndex() != 0 or not self.games or not self.isActiveWindow() or self.search_edit.hasFocus(): return
         q_nav = self.search_edit.text().strip().lower() if hasattr(self, "search_edit") else ""
         slugs = [g["_slug"] for g in self.games if (not q_nav) or (q_nav in str(g.get("name", g["_slug"])).lower()) or (q_nav in g["_slug"].lower())]
         if not slugs: return
@@ -780,7 +904,23 @@ class MainWindow(QMainWindow):
             self.launch_selected()
 
     def _refresh_relay_stats(self):
-        if hasattr(self, "relay_stats_lbl"): self.relay_stats_lbl.setText(core.get_relay_stats())
+        if not hasattr(self, "relay_stats_lbl") or self._quitting:
+            return
+        if self.smoke_mode:
+            self.relay_stats_lbl.setText(core.get_relay_stats())
+            return
+        if self._relay_busy:
+            return
+        self._relay_busy = True
+        w = _FuncWorker(core.get_relay_stats)
+        self._active_workers.add(w)
+        def _done(res):
+            self._active_workers.discard(w)
+            self._relay_busy = False
+            if not self._quitting and isinstance(res, str):
+                self.relay_stats_lbl.setText(res)
+        w.signals.done.connect(_done)
+        self._pool.start(w)
 
     def _copy_relay_cmd(self):
         txt = "sudo systemctl kill -s SIGUSR1 split-lan-relay.service && sleep 0.3 && journalctl -u split-lan-relay.service -n 5 --no-pager"
@@ -800,12 +940,15 @@ def run_app():
     app.setApplicationName("SplitGames")
     app.setDesktopFileName("split-gui")
     app.setWindowIcon(widgets.make_app_icon())
-    srv_name = os.path.join(core.XDG_RT, "split-gui.sock") if os.path.isdir(core.XDG_RT) else ("split-gui-" + str(os.getuid()))
+    _rt_env = os.environ.get("XDG_RUNTIME_DIR", "")
+    srv_name = os.path.join(_rt_env, "split-gui.sock") if (_rt_env and os.path.isdir(_rt_env)) else f"/tmp/split-gui-{os.getuid()}.sock"
     probe = QLocalSocket(); probe.connectToServer(srv_name)
     if probe.waitForConnected(200):
         probe.write(b"show"); probe.waitForBytesWritten(200); probe.disconnectFromServer(); return
     QLocalServer.removeServer(srv_name)
-    srv = QLocalServer(); srv.listen(srv_name)
+    srv = QLocalServer()
+    srv.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    srv.listen(srv_name)
     app.setStyleSheet(theme.DARK_QSS)
     if QSystemTrayIcon.isSystemTrayAvailable(): app.setQuitOnLastWindowClosed(False)
     win = MainWindow(smoke_mode=False)

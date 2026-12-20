@@ -72,6 +72,13 @@ class GameEditorPage(QWidget):
         self.cb_vkbasalt = QCheckBox("Enable vkBasalt (vkbasalt)")
         self.cb_grab = QCheckBox("Grab mouse cursor (grab_cursor)")
         self.sp_pause = QDoubleSpinBox(); self.sp_pause.setRange(0.0, 15.0); self.sp_pause.setSingleStep(0.25)
+        self.cb_layout_mode = QComboBox(); self.cb_layout_mode.addItems(["auto", "3x1", "1x3"])
+        self.sp_divider = QSpinBox(); self.sp_divider.setRange(0, 16)
+        self.cb_hide_panels = QCheckBox("Auto-hide KDE panels while playing (hide_panels)")
+        self.cb_cpu_aff = QCheckBox("Split CPU cores evenly per player (cpu_affinity=auto)")
+        self.cb_exit_chord = QCheckBox("Hold Start+Select (2s) to stop game (exit_chord)")
+        self.cb_exit_chord.setChecked(True)
+        self.ed_audio = QLineEdit(); self.ed_audio.setPlaceholderText("e.g. left, right  or  null, null  (empty = default)")
         fm.addRow("Game Name:", self.ed_name)
         fm.addRow("Default Players:", self.sp_players)
         fm.addRow("", self.cb_vert)
@@ -86,6 +93,12 @@ class GameEditorPage(QWidget):
         fm.addRow("", self.cb_vkbasalt)
         fm.addRow("", self.cb_grab)
         fm.addRow("Launch Delay (s):", self.sp_pause)
+        fm.addRow("3P Layout Mode:", self.cb_layout_mode)
+        fm.addRow("Divider Gap (px):", self.sp_divider)
+        fm.addRow("Per-Player Audio Sinks:", self.ed_audio)
+        fm.addRow("", self.cb_hide_panels)
+        fm.addRow("", self.cb_cpu_aff)
+        fm.addRow("", self.cb_exit_chord)
         return sc
 
     def _build_runner_tab(self):
@@ -100,6 +113,7 @@ class GameEditorPage(QWidget):
         self.cb_gb_mode = QComboBox(); self.cb_gb_mode.addItems(["none", "dll", "steamclient"])
         self.cb_gb_var = QComboBox(); self.cb_gb_var.addItems(["experimental", "regular"])
         self.cb_eos = QComboBox(); self.cb_eos.addItems(["none", "dll"])
+        self.cb_galaxy = QComboBox(); self.cb_galaxy.addItems(["none", "dll"])
         self.cb_srt = QComboBox(); self.cb_srt.addItems(["auto", "none", "scout", "soldier", "sniper", "4"])
         self.ed_umu = QLineEdit(); self.ed_umu.setPlaceholderText("Empty = auto")
         self.ed_verb = QLineEdit(); self.ed_verb.setPlaceholderText("waitforexitandrun")
@@ -118,6 +132,7 @@ class GameEditorPage(QWidget):
         fm.addRow("Goldberg Mode:", self.cb_gb_mode)
         fm.addRow("Goldberg Variant:", self.cb_gb_var)
         fm.addRow("EOS Mode:", self.cb_eos)
+        fm.addRow("GOG Galaxy Mode:", self.cb_galaxy)
         fm.addRow("Steam Linux Runtime:", self.cb_srt)
         fm.addRow("UMU GameID:", self.ed_umu)
         fm.addRow("Proton Verb:", self.ed_verb)
@@ -127,6 +142,10 @@ class GameEditorPage(QWidget):
     def _build_iso_tab(self):
         sc, fm = self._wrap_form()
         self.cb_netns = QCheckBox("Virtual LAN isolation (netns)")
+        self.cb_net_backend = QComboBox(); self.cb_net_backend.addItems(["auto", "netns", "pasta", "none"])
+        self.cb_backdrop = QCheckBox("Black backdrop curtain behind split windows (black_backdrop)")
+        self.sp_wait_win = QSpinBox(); self.sp_wait_win.setRange(0, 60)
+        self.ed_gptokeyb = QLineEdit(); self.ed_gptokeyb.setPlaceholderText("Optional gptokeyb .gptk config path")
         self.cb_iso_tmp = QCheckBox("Isolate /tmp (isolate_tmp)")
         self.cb_iso_dbus = QCheckBox("Isolate D-Bus session (isolate_dbus)")
         self.cb_exp_wl = QCheckBox("Expose Wayland socket (expose_wayland)")
@@ -138,6 +157,10 @@ class GameEditorPage(QWidget):
         self.ed_ro = QPlainTextEdit(); self.ed_ro.setFixedHeight(74); self.ed_ro.setPlaceholderText("One path per line (host_ro_binds)")
         self.ed_rw = QPlainTextEdit(); self.ed_rw.setFixedHeight(74); self.ed_rw.setPlaceholderText("One path per line (host_binds)")
         fm.addRow("", self.cb_netns)
+        fm.addRow("Network Backend:", self.cb_net_backend)
+        fm.addRow("", self.cb_backdrop)
+        fm.addRow("Sequential Ready Wait (s):", self.sp_wait_win)
+        fm.addRow("gptokeyb Profile:", self.ed_gptokeyb)
         fm.addRow("", self.cb_iso_tmp)
         fm.addRow("", self.cb_iso_dbus)
         fm.addRow("", self.cb_exp_wl)
@@ -216,7 +239,11 @@ class GameEditorPage(QWidget):
         if not slug: return
         p = os.path.join(core.GAMES_DIR, slug + ".json")
         if not os.path.isfile(p): return
-        try: d = json.load(open(p, encoding="utf-8"))
+        try:
+            with open(p, encoding="utf-8") as _f:
+                d = json.load(_f)
+            if not isinstance(d, dict):
+                raise ValueError("Root JSON must be an object (dict).")
         except Exception as e:
             QMessageBox.warning(self, "JSON Error", str(e)); return
         self._slug = slug; self._raw = dict(d)
@@ -224,22 +251,30 @@ class GameEditorPage(QWidget):
         if idx >= 0 and self.game_combo.currentIndex() != idx:
             self.game_combo.blockSignals(True); self.game_combo.setCurrentIndex(idx); self.game_combo.blockSignals(False)
         self.ed_name.setText(str(d.get("name", slug)))
-        self.sp_players.setValue(max(1, min(4, int(d.get("players", 2)))))
+        self.sp_players.setValue(core.safe_int(d.get("players"), 2, 1, 4))
         self.cb_vert.setChecked(bool(d.get("vertical_2p", True)))
         self.cb_single.setChecked(bool(d.get("single_monitor_split", False)))
         self.cb_169.setChecked(bool(d.get("force_16_9", False)))
-        self.sp_rw.setValue(int(d.get("render_w", 1280)))
-        self.sp_rh.setValue(int(d.get("render_h", 720)))
+        self.sp_rw.setValue(core.safe_int(d.get("render_w"), 1280, 320, 7680))
+        self.sp_rh.setValue(core.safe_int(d.get("render_h"), 720, 240, 4320))
         sc_v = str(d.get("scaler", ""))
         if self.cb_scaler.findText(sc_v) < 0: self.cb_scaler.addItem(sc_v)
         self.cb_scaler.setCurrentText(sc_v)
         self.cb_stretch_wide.setChecked(bool(d.get("stretch_wide", False)))
         self.cb_600p.setChecked(bool(d.get("lowres_600p", False)))
-        self.sp_fps.setValue(int(d.get("fps_limit", 60)))
-        self.sp_af.setValue(int(d.get("mangohud_af", 16)))
+        self.sp_fps.setValue(core.safe_int(d.get("fps_limit"), 60, 0, 360))
+        self.sp_af.setValue(core.safe_int(d.get("mangohud_af"), 16, 0, 16))
         self.cb_vkbasalt.setChecked(bool(d.get("vkbasalt", True)))
         self.cb_grab.setChecked(bool(d.get("grab_cursor", False)))
-        self.sp_pause.setValue(float(d.get("pause_between_starts", 1.0)))
+        self.sp_pause.setValue(core.safe_float(d.get("pause_between_starts"), 1.0, 0.0, 15.0))
+        _lm = str(d.get("layout_mode", "auto") or "auto").lower()
+        self.cb_layout_mode.setCurrentText(_lm if _lm in ("auto", "3x1", "1x3") else "auto")
+        self.sp_divider.setValue(core.safe_int(d.get("divider_px", 0), 0, 0, 16))
+        self.cb_hide_panels.setChecked(bool(d.get("hide_panels", False)))
+        self.cb_cpu_aff.setChecked(str(d.get("cpu_affinity", "")) == "auto")
+        self.cb_exit_chord.setChecked(bool(d.get("exit_chord", True)))
+        _as = d.get("audio_sinks") if isinstance(d.get("audio_sinks"), list) else []
+        self.ed_audio.setText(", ".join(str(x) for x in _as))
         self.cb_native.setChecked(bool(d.get("native", False)))
         self.cb_proton.setEditText(str(d.get("proton", "")))
         self.ed_seed.setText(str(d.get("seed_prefix", "")))
@@ -252,18 +287,25 @@ class GameEditorPage(QWidget):
         self.cb_gb_mode.setCurrentText(str(d.get("goldberg_mode", "none")))
         self.cb_gb_var.setCurrentText(str(d.get("goldberg_variant", "experimental")))
         self.cb_eos.setCurrentText(str(d.get("eos_mode", "none")))
+        self.cb_galaxy.setCurrentText(str(d.get("galaxy_mode", "none")))
         srt_v = str(d.get("steam_runtime", "auto")).lower()
         self.cb_srt.setCurrentText(srt_v if self.cb_srt.findText(srt_v) >= 0 else "auto")
         self.ed_umu.setText(str(d.get("umu_gameid", "")))
         self.ed_verb.setText(str(d.get("proton_verb", "")))
         self.ed_args.setText(str(d.get("args", "")))
         self.cb_netns.setChecked(bool(d.get("netns", False)))
+        _nb = str(d.get("net_backend", "auto") or "auto").lower()
+        self.cb_net_backend.setCurrentText(_nb if _nb in ("auto", "netns", "pasta", "none") else "auto")
+        self.cb_backdrop.setChecked(bool(d.get("black_backdrop", False)))
+        self.sp_wait_win.setValue(core.safe_int(d.get("wait_for_window_sec", 0), 0, 0, 60))
+        self.ed_gptokeyb.setText(str(d.get("gptokeyb_profile", "") or ""))
         self.cb_iso_tmp.setChecked(bool(d.get("isolate_tmp", False)))
         self.cb_iso_dbus.setChecked(bool(d.get("isolate_dbus", False)))
         self.cb_exp_wl.setChecked(bool(d.get("expose_wayland", False)))
         self.cb_iso_dev.setChecked(bool(d.get("isolate_dev", False)))
         self.cb_no_ovl.setChecked(bool(d.get("no_overlay", False)))
-        self.ed_profs.setText(", ".join(str(x) for x in d.get("profiles", ["Player1", "Player2", "Player3", "Player4"])))
+        _pr = d.get("profiles") if isinstance(d.get("profiles"), list) else ["Player1", "Player2", "Player3", "Player4"]
+        self.ed_profs.setText(", ".join(str(x) for x in _pr))
         self.ed_exe.setText(str(d.get("exe", "")))
         self.ed_root.setText(str(d.get("gameroot", "")))
         self.ed_ro.setPlainText(chr(10).join(str(x) for x in d.get("host_ro_binds", [])))
@@ -312,6 +354,20 @@ class GameEditorPage(QWidget):
         new_d["vkbasalt"] = self.cb_vkbasalt.isChecked()
         new_d["grab_cursor"] = self.cb_grab.isChecked()
         new_d["pause_between_starts"] = self.sp_pause.value()
+        _lm_s = self.cb_layout_mode.currentText()
+        if _lm_s != "auto": new_d["layout_mode"] = _lm_s
+        else: new_d.pop("layout_mode", None)
+        if self.sp_divider.value() > 0: new_d["divider_px"] = self.sp_divider.value()
+        else: new_d.pop("divider_px", None)
+        if self.cb_hide_panels.isChecked(): new_d["hide_panels"] = True
+        else: new_d.pop("hide_panels", None)
+        if self.cb_cpu_aff.isChecked(): new_d["cpu_affinity"] = "auto"
+        else: new_d.pop("cpu_affinity", None)
+        if not self.cb_exit_chord.isChecked(): new_d["exit_chord"] = False
+        else: new_d.pop("exit_chord", None)
+        _aud = [x.strip() for x in self.ed_audio.text().split(",") if x.strip()]
+        if _aud: new_d["audio_sinks"] = _aud
+        else: new_d.pop("audio_sinks", None)
         new_d["native"] = self.cb_native.isChecked()
         new_d["proton"] = self.cb_proton.currentText().strip()
         new_d["seed_prefix"] = self.ed_seed.text().strip()
@@ -329,6 +385,9 @@ class GameEditorPage(QWidget):
         new_d["goldberg_mode"] = self.cb_gb_mode.currentText()
         new_d["goldberg_variant"] = self.cb_gb_var.currentText()
         new_d["eos_mode"] = self.cb_eos.currentText()
+        _gx = self.cb_galaxy.currentText()
+        if _gx != "none": new_d["galaxy_mode"] = _gx
+        else: new_d.pop("galaxy_mode", None)
         new_d["steam_runtime"] = self.cb_srt.currentText()
         umu_s = self.ed_umu.text().strip()
         if umu_s: new_d["umu_gameid"] = umu_s
@@ -338,13 +397,29 @@ class GameEditorPage(QWidget):
         else: new_d.pop("proton_verb", None)
         new_d["args"] = self.ed_args.text().strip()
         new_d["netns"] = self.cb_netns.isChecked()
+        _nb_s = self.cb_net_backend.currentText()
+        if _nb_s != "auto": new_d["net_backend"] = _nb_s
+        else: new_d.pop("net_backend", None)
+        if self.cb_backdrop.isChecked(): new_d["black_backdrop"] = True
+        else: new_d.pop("black_backdrop", None)
+        if self.sp_wait_win.value() > 0: new_d["wait_for_window_sec"] = self.sp_wait_win.value()
+        else: new_d.pop("wait_for_window_sec", None)
+        _gk = self.ed_gptokeyb.text().strip()
+        if _gk: new_d["gptokeyb_profile"] = _gk
+        else: new_d.pop("gptokeyb_profile", None)
         new_d["isolate_tmp"] = self.cb_iso_tmp.isChecked()
         new_d["isolate_dbus"] = self.cb_iso_dbus.isChecked()
         new_d["expose_wayland"] = self.cb_exp_wl.isChecked()
         new_d["isolate_dev"] = self.cb_iso_dev.isChecked()
         new_d["no_overlay"] = self.cb_no_ovl.isChecked()
         profs = [x.strip() for x in self.ed_profs.text().split(",") if x.strip()]
-        if profs: new_d["profiles"] = profs
+        if validate:
+            _cp, _perr = core.validate_profiles(profs)
+            if _cp is None:
+                QMessageBox.warning(self, "Invalid Profiles", _perr); return None
+            new_d["profiles"] = _cp
+        elif profs:
+            new_d["profiles"] = profs
         new_d["exe"] = self.ed_exe.text().strip()
         new_d["gameroot"] = self.ed_root.text().strip()
         ro = [x.strip() for x in self.ed_ro.toPlainText().splitlines() if x.strip()]
@@ -373,6 +448,13 @@ class GameEditorPage(QWidget):
             try:
                 new_d = json.loads(self.json_edit.toPlainText())
                 if not isinstance(new_d, dict): raise ValueError("Root JSON must be an object (dict).")
+                if "profiles" in new_d:
+                    if not isinstance(new_d["profiles"], list):
+                        raise ValueError("'profiles' must be a list of profile names.")
+                    _cp, _perr = core.validate_profiles(new_d["profiles"])
+                    if _cp is None:
+                        raise ValueError(_perr)
+                    new_d["profiles"] = _cp
             except Exception as e:
                 QMessageBox.warning(self, "Invalid JSON", str(e)); return
         else:

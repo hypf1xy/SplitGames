@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Per-player PipeWire/PulseAudio sink helper (physical, null, or L/R stereo split)."""
+import json, os, re, shutil, subprocess, sys
+
+rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+sdir = os.path.join(rt, "split-run")
+SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def valid_slug(s):
+    return bool(s and not s.startswith((".", "-")) and ".." not in s and SLUG_RE.match(s))
+
+
+def list_sinks():
+    if not shutil.which("pactl"):
+        return []
+    r = subprocess.run(["pactl", "-f", "json", "list", "sinks"], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        return []
+    try:
+        data = json.loads(r.stdout)
+        return [
+            {"name": str(s["name"]), "desc": str(s.get("description", s["name"]))}
+            for s in data
+            if isinstance(s, dict) and "name" in s
+        ]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return []
+
+
+def sink_exists(name):
+    return any(s["name"] == name for s in list_sinks())
+
+
+def _default_sink():
+    if not shutil.which("pactl"):
+        return ""
+    r = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True, check=False)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _record_module(slug, mid):
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    with open(os.path.join(sdir, f"audio-{slug}.modules"), "a", encoding="utf-8") as f:
+        f.write(str(mid) + "\n")
+
+
+def create_split_sink(slug, slot, mode="null", master=""):
+    if not valid_slug(slug) or not (1 <= slot <= 4):
+        raise ValueError(f"Invalid slug or slot: {slug!r}, {slot!r}")
+    if not shutil.which("pactl"):
+        return ""
+    mode = str(mode or "null").strip()
+    if mode not in ("null", "left", "right"):
+        return mode if sink_exists(mode) else ""
+    safe_slug = re.sub(r"[^A-Za-z0-9_]", "_", slug)
+    sname = f"split_{safe_slug}_p{slot}"
+    if sink_exists(sname):
+        return sname
+    desc = f"SplitGames_{safe_slug}_P{slot}"
+    if mode == "null":
+        tries = [
+            ["pactl", "load-module", "module-null-sink", f"sink_name={sname}", f"sink_properties=device.description={desc}"],
+        ]
+    else:
+        mst = master.strip() or _default_sink()
+        if not mst:
+            return ""
+        side = "front-left" if mode == "left" else "front-right"
+        desc = f"{desc}_{mode.upper()}"
+        tries = [
+            [
+                "pactl", "load-module", "module-remap-sink",
+                f"sink_name={sname}", f"master={mst}",
+                "channels=2", "channel_map=front-left,front-right",
+                f"master_channel_map={side},{side}", "remix=no",
+                f"sink_properties=device.description={desc}",
+            ],
+            [
+                "pactl", "load-module", "module-remap-sink",
+                f"sink_name={sname}", f"master={mst}",
+                "channels=1", "channel_map=mono",
+                f"master_channel_map={side}", "remix=yes",
+                f"sink_properties=device.description={desc}",
+            ],
+        ]
+    for args in tries:
+        r = subprocess.run(args, capture_output=True, text=True, check=False)
+        mid = r.stdout.strip()
+        if r.returncode == 0 and mid.isdigit():
+            _record_module(slug, mid)
+            return sname
+    return ""
+
+
+def cleanup_sinks(slug=None):
+    if slug is not None and not valid_slug(slug):
+        return
+    if not shutil.which("pactl") or not os.path.isdir(sdir):
+        return
+    files = (
+        [f"audio-{slug}.modules"]
+        if slug
+        else [x for x in os.listdir(sdir) if x.startswith("audio-") and x.endswith(".modules")]
+    )
+    for fn in files:
+        fp = os.path.join(sdir, fn)
+        if not os.path.isfile(fp) or os.path.islink(fp):
+            continue
+        for ln in open(fp, encoding="utf-8"):
+            mid = ln.strip()
+            if mid.isdigit():
+                subprocess.run(["pactl", "unload-module", mid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        try:
+            os.remove(fp)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "--list"
+    if cmd in ("-h", "--help"):
+        print("Usage: split-audio --list | --create <slug> <slot> [null|left|right|<sink>] [master] | --cleanup [slug]")
+    elif cmd == "--list":
+        print(json.dumps(list_sinks()))
+    elif cmd == "--cleanup":
+        cleanup_sinks(sys.argv[2] if len(sys.argv) > 2 else None)
+    elif cmd == "--create" and len(sys.argv) >= 4:
+        if not sys.argv[3].isdigit():
+            sys.exit(1)
+        print(create_split_sink(sys.argv[2], int(sys.argv[3]), sys.argv[4] if len(sys.argv) > 4 else "null", sys.argv[5] if len(sys.argv) > 5 else ""))
+    else:
+        sys.exit(1)
