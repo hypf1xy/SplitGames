@@ -25,7 +25,7 @@ GUI_CFG_PATH = os.path.join(HOME, ".config/split-gui/ui.json")
 BAGLAM_MD = os.path.join(HOME, "SplitScreen-Context.md")
 
 SKIP_COMM = {"lutris", "fish", "zsh", "konsole", "kwin_wayland", "systemd", "fuse-overlayfs", "fusermount3", "game-performance", "game-performanc", "systemd-inhibit", "powerprofilesctl", "powerprofilesct", "tlpctl"}
-SKIP_SCRIPTS = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui"}
+SKIP_SCRIPTS = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui", "split-audio", "split-chord", "split-handler.py"}
 
 def resolve_goldberg_root():
     eg = os.environ.get("SPLIT_GOLDBERG_DIR", "").strip()
@@ -316,7 +316,12 @@ def compute_layout(mons, players, vertical_2p=True, force_split=False, cfg=None)
     if not mons: mons = [(0, 0, 1920, 1080)]
     mx, my, mw, mh = mons[0]
     hw, hh = mw // 2, mh // 2
-    if players == 2 and len(mons) >= 2 and not force_split:
+    _pmons_raw = cfg.get("player_monitors")
+    _pmons: list[Any] = _pmons_raw if isinstance(_pmons_raw, list) else []
+    _lmode = str(cfg.get("layout_mode", "auto") or "auto").lower()
+    if len(_pmons) >= players and all(isinstance(m, int) and not isinstance(m, bool) and 0 <= m < len(mons) for m in _pmons[:players]):
+        raw = [(mons[m][0], mons[m][1], mons[m][2], mons[m][3]) for m in _pmons[:players]]
+    elif players == 2 and len(mons) >= 2 and not force_split:
         raw = [(mons[0][0], mons[0][1], mons[0][2], mons[0][3]), (mons[1][0], mons[1][1], mons[1][2], mons[1][3])]
     elif players == 1:
         raw = [(mx, my, mw, mh)]
@@ -324,10 +329,19 @@ def compute_layout(mons, players, vertical_2p=True, force_split=False, cfg=None)
         raw = [(mx, my, hw, mh), (mx + hw, my, mw - hw, mh)]
     elif players == 2:
         raw = [(mx, my, mw, hh), (mx, my + hh, mw, mh - hh)]
+    elif players == 3 and _lmode == "3x1":
+        tw = mw // 3
+        raw = [(mx, my, tw, mh), (mx + tw, my, tw, mh), (mx + tw * 2, my, mw - tw * 2, mh)]
+    elif players == 3 and _lmode == "1x3":
+        th = mh // 3
+        raw = [(mx, my, mw, th), (mx, my + th, mw, th), (mx, my + th * 2, mw, mh - th * 2)]
     elif players == 3:
         raw = [(mx, my + hh, hw, mh - hh), (mx + hw, my + hh, mw - hw, mh - hh), (mx, my, mw, hh)]
     else:
         raw = [(mx, my, hw, hh), (mx + hw, my, mw - hw, hh), (mx, my + hh, hw, mh - hh), (mx + hw, my + hh, mw - hw, mh - hh)]
+    _div = safe_int(cfg.get("divider_px", 0), 0, 0, 16)
+    if _div > 0 and players > 1 and not (players == 2 and len(mons) >= 2 and not force_split):
+        raw = [(x, y, max(1, ow - _div), max(1, oh - _div)) for (x, y, ow, oh) in raw]
     out = []
     for idx, (x, y, ow, oh) in enumerate(raw):
         iw, ih, stretch = ow, oh, False
@@ -427,6 +441,9 @@ def get_component_status():
         "gamescope": os.path.isfile("/usr/bin/gamescope"),
         "fuse-overlayfs": bool(shutil.which("fuse-overlayfs")),
         "bwrap": bool(shutil.which("bwrap")),
+        "pactl": bool(shutil.which("pactl")),
+        "uinput": os.access("/dev/uinput", os.W_OK),
+        "pasta": bool(shutil.which("pasta")),
         "br_snooping": ms,
     }
 
@@ -490,6 +507,52 @@ def get_relay_stats():
         return "No stats logged yet (written after a session or on SIGUSR1)."
     except Exception as e:
         return "Failed to read: " + str(e)
+
+def set_profile_steamid(prof_name, steamid):
+    cleaned, err = validate_profiles([prof_name])
+    if cleaned is None:
+        raise ValueError(err)
+    sid_s = str(steamid).strip()
+    if len(sid_s) != 17 or not sid_s.isdigit() or not sid_s.startswith("7656119"):
+        raise ValueError("SteamID64 must be 17 digits starting with 7656119.")
+    ini = os.path.join(PROFILES_DIR, cleaned[0], "steam/settings/configs.user.ini")
+    os.makedirs(os.path.dirname(ini), exist_ok=True)
+    lines = open(ini, encoding="utf-8-sig", errors="ignore").read().splitlines() if os.path.isfile(ini) else []
+    out, sec, saw_gen, set_id = [], "", False, False
+    for ln in lines:
+        st = ln.strip()
+        if st.startswith("[") and st.endswith("]"):
+            if sec == "[user::general]" and not set_id:
+                out.append(f"account_steamid={sid_s}")
+                set_id = True
+            sec = st.lower()
+            if sec == "[user::general]":
+                saw_gen = True
+            out.append(ln)
+            continue
+        if sec == "[user::general]" and not st.startswith(("#", ";")) and "=" in st:
+            if st.split("=", 1)[0].strip().lower() == "account_steamid":
+                if not set_id:
+                    out.append(f"account_steamid={sid_s}")
+                    set_id = True
+                continue
+        out.append(ln)
+    if sec == "[user::general]" and not set_id:
+        out.append(f"account_steamid={sid_s}")
+    if not saw_gen:
+        out = ["[user::general]", f"account_name={cleaned[0]}", f"account_steamid={sid_s}", ""] + out
+    fd, tmp = tempfile.mkstemp(prefix=".ini_", dir=os.path.dirname(ini))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            wf.write(NL.join(out) + NL)
+        os.replace(tmp, ini)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return ini
 
 def get_input_fingerprint():
     try:

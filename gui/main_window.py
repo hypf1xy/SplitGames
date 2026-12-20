@@ -4,7 +4,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame,
-    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+    QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 )
@@ -33,6 +33,8 @@ class MainWindow(QMainWindow):
         self._grid_cols = 0
         self._tray_notified = False
         self._syncing_toggles = False
+        self._assign_mode = False
+        self._assign_picked = []
         self.tray = None
         self.setWindowTitle("SplitGames")
         self.setWindowIcon(widgets.make_app_icon())
@@ -251,10 +253,12 @@ class MainWindow(QMainWindow):
         tb = QFrame(); tb.setObjectName("StatCard"); tb.setFixedHeight(54)
         tbl = QHBoxLayout(tb); tbl.setContentsMargins(12, 0, 12, 0); tbl.setSpacing(10)
         self.cb_pad_test = QCheckBox("Press to Identify (Live Test)"); self.cb_pad_test.toggled.connect(lambda _v: self._sync_gamepad_mon())
+        self.btn_assign_pads = QPushButton("Press to Assign P1->P4"); self.btn_assign_pads.clicked.connect(self._toggle_assign_pads)
         self.pad_test_lbl = QLabel("Test off. Enable and press a button to identify controllers."); self.pad_test_lbl.setObjectName("PillInfo"); self.pad_test_lbl.setFixedHeight(28)
-        tbl.addWidget(self.cb_pad_test); tbl.addWidget(self.pad_test_lbl, 1); v.addWidget(tb)
+        tbl.addWidget(self.cb_pad_test); tbl.addWidget(self.btn_assign_pads); tbl.addWidget(self.pad_test_lbl, 1); v.addWidget(tb)
         h2 = QHBoxLayout(); t2 = QLabel("Player Profiles"); t2.setObjectName("TitleLbl")
         h2.addWidget(t2); h2.addStretch(1)
+        btn_sid = QPushButton("Set SteamID64"); btn_sid.clicked.connect(self._set_selected_profile_steamid); h2.addWidget(btn_sid)
         btn_prof = QPushButton("Open Profile Folder"); btn_prof.clicked.connect(self._open_selected_profile); h2.addWidget(btn_prof); v.addLayout(h2)
         self.prof_table = QTableWidget(0, 4)
         self.prof_table.setHorizontalHeaderLabels(["Profile", "SteamID64", "Game Saves", "Folder"])
@@ -269,7 +273,7 @@ class MainWindow(QMainWindow):
         page = QWidget(); v = QVBoxLayout(page); v.setContentsMargins(18, 16, 18, 16); v.setSpacing(14)
         t = QLabel("System, Network & Maintenance"); t.setObjectName("TitleLbl"); v.addWidget(t)
         self.sys_grid = QGridLayout(); self.sys_grid.setSpacing(10); self.sys_cards = {}
-        keys = [( "net", "split-net.service"), ("relay", "split-lan-relay.service"), ("snooping", "br-split multicast_snooping"), ("ram", "Available RAM"), ("gb", "Goldberg / nucleus"), ("lin", "Goldberg releaselinux"), ("umu", "umu-run"), ("gs", "gamescope (/usr/bin)"), ("fuse", "fuse-overlayfs"), ("bwrap", "bubblewrap (bwrap)"), ("mounts", "Active Split Mounts"), ("mons", "Monitor Resolution")]
+        keys = [( "net", "split-net.service"), ("relay", "split-lan-relay.service"), ("snooping", "br-split multicast_snooping"), ("ram", "Available RAM"), ("gb", "Goldberg / nucleus"), ("lin", "Goldberg releaselinux"), ("umu", "umu-run"), ("gs", "gamescope (/usr/bin)"), ("fuse", "fuse-overlayfs"), ("bwrap", "bubblewrap (bwrap)"), ("pactl", "Audio Routing (pactl)"), ("uinput", "Virtual Pad (/dev/uinput)"), ("pasta", "Rootless Net (pasta)"), ("mounts", "Active Split Mounts"), ("mons", "Monitor Resolution")]
         for i, (k, lbl) in enumerate(keys):
             fr = QFrame(); fr.setObjectName("StatCard"); fr.setFixedHeight(70)
             fl = QVBoxLayout(fr); fl.setContentsMargins(12, 9, 12, 9); fl.setSpacing(3)
@@ -517,7 +521,7 @@ class MainWindow(QMainWindow):
         self._set_stat(self.sys_cards["relay"], s_rel, s_rel == "active")
         self._set_stat(self.sys_cards["snooping"], str(comp["br_snooping"]), str(comp["br_snooping"]) == "0", warn=True)
         self._set_stat(self.sys_cards["ram"], f"{avail:.1f} / {tot:.1f} GiB", avail >= 6.0, warn=(avail >= 3.5))
-        for ck, mk in (("gb", "Goldberg/nucleus"), ("lin", "releaselinux"), ("umu", "umu-run"), ("gs", "gamescope"), ("fuse", "fuse-overlayfs"), ("bwrap", "bwrap")):
+        for ck, mk in (("gb", "Goldberg/nucleus"), ("lin", "releaselinux"), ("umu", "umu-run"), ("gs", "gamescope"), ("fuse", "fuse-overlayfs"), ("bwrap", "bwrap"), ("pactl", "pactl"), ("uinput", "uinput"), ("pasta", "pasta")):
             self._set_stat(self.sys_cards[ck], "OK" if comp[mk] else "Missing", bool(comp[mk]))
         self.sys_cards["mounts"].setText(str(tot_m))
         self.sys_cards["mons"].setText(" + ".join(str(m[2]) + "x" + str(m[3]) for m in self.monitors))
@@ -738,7 +742,7 @@ class MainWindow(QMainWindow):
 
     def _sync_gamepad_mon(self):
         if self.smoke_mode or not hasattr(self, "gp_mon"): return
-        test_on = self.cb_pad_test.isChecked() and self.isVisible() and self.stack.currentIndex() == 3
+        test_on = (self.cb_pad_test.isChecked() or self._assign_mode) and self.isVisible() and self.stack.currentIndex() == 3
         nav_on = self.cb_pad_nav.isChecked() and self.isVisible() and self.isActiveWindow()
         paused = bool(self.sessions) or (time.monotonic() < self._launch_guard_until) or (self.stack.currentIndex() != 0)
         self.pad_nav_hint.setVisible(self.cb_pad_nav.isChecked())
@@ -756,10 +760,57 @@ class MainWindow(QMainWindow):
         if self.cb_pad_test.isChecked(): self._set_pill(self.pad_test_lbl, msg, "PillInfo")
         self._set_status("[Pad] " + msg)
 
+    def _toggle_assign_pads(self):
+        if len(self.pads) < 2:
+            QMessageBox.information(self, "Controllers", "Connect at least 2 controllers to assign order.")
+            return
+        self._assign_mode = not self._assign_mode
+        self._assign_picked = []
+        if self._assign_mode:
+            self.btn_assign_pads.setText("Cancel Assign")
+            self._set_pill(self.pad_test_lbl, "Press a button on Player 1 controller...", "PillWarn")
+        else:
+            self.btn_assign_pads.setText("Press to Assign P1->P4")
+            self._set_pill(self.pad_test_lbl, "Assignment cancelled.", "PillInfo")
+        self._sync_gamepad_mon()
+
+    def _set_selected_profile_steamid(self):
+        profs = core.get_profiles_info()
+        row = self.prof_table.currentRow()
+        if not (0 <= row < len(profs)):
+            QMessageBox.information(self, "Profiles", "Select a profile row first.")
+            return
+        pr = profs[row]
+        val, ok = QInputDialog.getText(
+            self, "Set SteamID64",
+            f"SteamID64 for {pr['name']} (17 digits, starts with 7656119):",
+            text=pr["steamid"] if pr["steamid"] != "-" else "",
+        )
+        if not ok or not val.strip():
+            return
+        try:
+            core.set_profile_steamid(pr["name"], val.strip())
+            self._refresh_profiles_table()
+            self._set_status(f"SteamID64 updated for {pr['name']}.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid SteamID64", str(exc))
+
     def _on_pad_event(self, ev_path, _kind, label):
         found = -1
         for i, pd in enumerate(self.pads):
             if pd.get("event") == ev_path: found = i; break
+        if self._assign_mode and found >= 0:
+            if found not in self._assign_picked:
+                self._assign_picked.append(found)
+                if len(self._assign_picked) >= len(self.pads):
+                    self._assign_mode = False
+                    self.btn_assign_pads.setText("Press to Assign P1->P4")
+                    order_str = ",".join(str(x) for x in self._assign_picked)
+                    self._assign_picked = []
+                    self._start_cli("Controller order", [os.path.join(core.BIN_DIR, "split-wrap"), "--set-order", order_str], on_done=lambda rc: self._after_pad_change(rc, 0))
+                    return
+                self._set_pill(self.pad_test_lbl, f"P{len(self._assign_picked)} assigned. Press a button on Player {len(self._assign_picked) + 1}...", "PillWarn")
+            return
         if found >= 0:
             self.pads_table.selectRow(found)
             nm = str(self.pads[found].get("name", ""))

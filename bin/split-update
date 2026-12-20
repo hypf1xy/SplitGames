@@ -50,7 +50,7 @@ def sha16(p):
             h.update(b)
     return h.hexdigest()[:16]
 
-scripts = ("split-run", "split-wrap", "split-tile", "split-stop", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui")
+scripts = ("split-run", "split-wrap", "split-tile", "split-stop", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui", "split-audio", "split-chord", "split-handler.py", "split-steam-shortcut")
 bad_scripts = []
 opt_missing = []
 for nm in scripts:

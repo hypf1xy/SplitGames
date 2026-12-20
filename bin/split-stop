@@ -17,7 +17,14 @@ if slug is not None:
 
 rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 sdir = os.path.join(rt, "split-run")
-tile_bin = os.path.expanduser("~/.local/bin/split-tile")
+_self_dir = os.path.dirname(os.path.abspath(__file__))
+def _bin_path(nm):
+    lp = os.path.expanduser(f"~/.local/bin/{nm}")
+    return lp if os.path.isfile(lp) else os.path.join(_self_dir, nm)
+
+tile_bin = _bin_path("split-tile")
+audio_bin = _bin_path("split-audio")
+handler_bin = _bin_path("split-handler.py")
 base_dir = os.path.expanduser("~/.local/share/split-screen")
 tmp_base = os.path.join(base_dir, "tmp")
 os.makedirs(tmp_base, exist_ok=True)
@@ -36,7 +43,7 @@ else:
 mnt_prefixes = tuple(dict.fromkeys([target_tmp.rstrip(os.sep) + os.sep, target_real.rstrip(os.sep) + os.sep]))
 debug = os.environ.get("SPLIT_DEBUG") == "1"
 skip_comm = {"lutris", "fish", "zsh", "konsole", "kwin_wayland", "systemd", "fuse-overlayfs", "fusermount3"}
-skip_scripts = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui"}
+skip_scripts = {"lutris", "split-run", "split-stop", "split-tile", "split-add", "split-register", "split-remove", "split-update", "split-upgrade", "split-gui", "split-audio", "split-chord", "split-handler.py"}
 phase1_skip = {"wineserver", "split-netexec", "bwrap", "srt-bwrap", "pv-adverb", "gamescope", "gamescopereaper", "sudo", "game-performance", "systemd-inhibit", "powerprofilesctl", "tlpctl", "game-performanc", "powerprofilesct"}
 
 def is_reaper_proc(pid, target_slug=None):
@@ -167,6 +174,7 @@ if ws_pids:
 
 other_live = has_other_live_split()
 if os.path.exists(tile_bin) and (not slug or not other_live):
+    subprocess.run([tile_bin, "--restore-panels"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run([tile_bin, "--unload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def get_mounts(only_fuse=True):
@@ -237,6 +245,33 @@ def belongs_to_slug(fp, target_slug):
     except Exception: pass
     return False
 
+if os.path.isdir(sdir) and os.path.isfile(handler_bin):
+    for _hfn in sorted(os.listdir(sdir)):
+        if not (_hfn.startswith("handler-ctx-") and _hfn.endswith(".json")):
+            continue
+        _hm = re.match(r"^handler-ctx-(.+)-([1-4])[.]json$", _hfn)
+        if not _hm:
+            continue
+        _hslug = _hm.group(1)
+        if slug and _hslug != slug:
+            continue
+        _hp = os.path.join(base_dir, "handlers", f"{_hslug}.json")
+        _gjp = os.path.join(base_dir, "games", f"{_hslug}.json")
+        _hctx_p = os.path.join(sdir, _hfn)
+        if os.path.isfile(_hp) and os.path.isfile(_gjp):
+            try:
+                _gd = json.load(open(_gjp, encoding="utf-8"))
+                _hc = [handler_bin, _hp, str(_gd.get("gameroot", "")), _hctx_p, "post"]
+                if _gd.get("allow_handler_hooks", False):
+                    _hc.append("--allow-hooks")
+                subprocess.run(_hc, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+if os.path.isfile(audio_bin):
+    _ac = [audio_bin, "--cleanup"] + ([slug] if slug else [])
+    subprocess.run(_ac, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
 if os.path.isdir(sdir):
     inst_re = re.compile(f"^(inst|env)-{re.escape(slug)}-[0-9]+[.]json$") if slug else None
     sess_re = re.compile(f"^{re.escape(slug)}[.](session|reaper[.]pid)$") if slug else None
@@ -253,8 +288,8 @@ if os.path.isdir(sdir):
         if fn.endswith(".log"): continue
         rm = False
         if not slug:
-            rm = fn in ("tile.js", "tile_state.json") or fn.startswith(("inst-", "env-", "coldclient-", "gspid-")) or fn.endswith((".session", ".reaper.pid"))
-        elif sess_re is not None and inst_re is not None and cold_re is not None and gspid_re is not None and (sess_re.match(fn) or inst_re.match(fn) or cold_re.match(fn) or gspid_re.match(fn)): rm = True
+            rm = fn in ("tile.js", "tile_state.json") or fn.startswith(("inst-", "env-", "coldclient-", "gspid-", "handler-ctx-")) or fn.endswith((".session", ".reaper.pid"))
+        elif sess_re is not None and inst_re is not None and cold_re is not None and gspid_re is not None and (sess_re.match(fn) or inst_re.match(fn) or cold_re.match(fn) or gspid_re.match(fn) or fn.startswith(f"handler-ctx-{slug}-")): rm = True
         elif fn in ("tile.js", "tile_state.json") and not other_live: rm = True
         elif (fn.startswith("inst-") or fn.startswith("env-")) and fn.endswith(".json") and belongs_to_slug(fp, slug): rm = True
         if rm:

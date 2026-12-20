@@ -72,6 +72,13 @@ class GameEditorPage(QWidget):
         self.cb_vkbasalt = QCheckBox("Enable vkBasalt (vkbasalt)")
         self.cb_grab = QCheckBox("Grab mouse cursor (grab_cursor)")
         self.sp_pause = QDoubleSpinBox(); self.sp_pause.setRange(0.0, 15.0); self.sp_pause.setSingleStep(0.25)
+        self.cb_layout_mode = QComboBox(); self.cb_layout_mode.addItems(["auto", "3x1", "1x3"])
+        self.sp_divider = QSpinBox(); self.sp_divider.setRange(0, 16)
+        self.cb_hide_panels = QCheckBox("Auto-hide KDE panels while playing (hide_panels)")
+        self.cb_cpu_aff = QCheckBox("Split CPU cores evenly per player (cpu_affinity=auto)")
+        self.cb_exit_chord = QCheckBox("Hold Start+Select (2s) to stop game (exit_chord)")
+        self.cb_exit_chord.setChecked(True)
+        self.ed_audio = QLineEdit(); self.ed_audio.setPlaceholderText("e.g. left, right  or  null, null  (empty = default)")
         fm.addRow("Game Name:", self.ed_name)
         fm.addRow("Default Players:", self.sp_players)
         fm.addRow("", self.cb_vert)
@@ -86,6 +93,12 @@ class GameEditorPage(QWidget):
         fm.addRow("", self.cb_vkbasalt)
         fm.addRow("", self.cb_grab)
         fm.addRow("Launch Delay (s):", self.sp_pause)
+        fm.addRow("3P Layout Mode:", self.cb_layout_mode)
+        fm.addRow("Divider Gap (px):", self.sp_divider)
+        fm.addRow("Per-Player Audio Sinks:", self.ed_audio)
+        fm.addRow("", self.cb_hide_panels)
+        fm.addRow("", self.cb_cpu_aff)
+        fm.addRow("", self.cb_exit_chord)
         return sc
 
     def _build_runner_tab(self):
@@ -244,6 +257,14 @@ class GameEditorPage(QWidget):
         self.cb_vkbasalt.setChecked(bool(d.get("vkbasalt", True)))
         self.cb_grab.setChecked(bool(d.get("grab_cursor", False)))
         self.sp_pause.setValue(core.safe_float(d.get("pause_between_starts"), 1.0, 0.0, 15.0))
+        _lm = str(d.get("layout_mode", "auto") or "auto").lower()
+        self.cb_layout_mode.setCurrentText(_lm if _lm in ("auto", "3x1", "1x3") else "auto")
+        self.sp_divider.setValue(core.safe_int(d.get("divider_px", 0), 0, 0, 16))
+        self.cb_hide_panels.setChecked(bool(d.get("hide_panels", False)))
+        self.cb_cpu_aff.setChecked(str(d.get("cpu_affinity", "")) == "auto")
+        self.cb_exit_chord.setChecked(bool(d.get("exit_chord", True)))
+        _as = d.get("audio_sinks") if isinstance(d.get("audio_sinks"), list) else []
+        self.ed_audio.setText(", ".join(str(x) for x in _as))
         self.cb_native.setChecked(bool(d.get("native", False)))
         self.cb_proton.setEditText(str(d.get("proton", "")))
         self.ed_seed.setText(str(d.get("seed_prefix", "")))
@@ -317,6 +338,20 @@ class GameEditorPage(QWidget):
         new_d["vkbasalt"] = self.cb_vkbasalt.isChecked()
         new_d["grab_cursor"] = self.cb_grab.isChecked()
         new_d["pause_between_starts"] = self.sp_pause.value()
+        _lm_s = self.cb_layout_mode.currentText()
+        if _lm_s != "auto": new_d["layout_mode"] = _lm_s
+        else: new_d.pop("layout_mode", None)
+        if self.sp_divider.value() > 0: new_d["divider_px"] = self.sp_divider.value()
+        else: new_d.pop("divider_px", None)
+        if self.cb_hide_panels.isChecked(): new_d["hide_panels"] = True
+        else: new_d.pop("hide_panels", None)
+        if self.cb_cpu_aff.isChecked(): new_d["cpu_affinity"] = "auto"
+        else: new_d.pop("cpu_affinity", None)
+        if not self.cb_exit_chord.isChecked(): new_d["exit_chord"] = False
+        else: new_d.pop("exit_chord", None)
+        _aud = [x.strip() for x in self.ed_audio.text().split(",") if x.strip()]
+        if _aud: new_d["audio_sinks"] = _aud
+        else: new_d.pop("audio_sinks", None)
         new_d["native"] = self.cb_native.isChecked()
         new_d["proton"] = self.cb_proton.currentText().strip()
         new_d["seed_prefix"] = self.ed_seed.text().strip()

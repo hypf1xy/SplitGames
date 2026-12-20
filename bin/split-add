@@ -666,7 +666,7 @@ def write_steam_settings(st, appid, api_dir, native=False, api_dll=None):
     else: open(os.path.join(st, "configs.app.ini"), "w").write(chr(10).join(["[app::dlcs]", "unlock_all=0"]) + chr(10))
     orig_ovl = os.path.join(orig_st, "configs.overlay.ini") if orig_st else ""
     if orig_ovl and os.path.isfile(orig_ovl): shutil.copy2(orig_ovl, os.path.join(st, "configs.overlay.ini"))
-    else: open(os.path.join(st, "configs.overlay.ini"), "w").write(chr(10).join(["[overlay::general]", "enable_experimental_overlay=0"]) + chr(10))
+    else: open(os.path.join(st, "configs.overlay.ini"), "w").write(chr(10).join(["[overlay::general]", "enable_experimental_overlay=0", "disable_achievement_progress=1"]) + chr(10))
 
 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
     print("Usage: split-add <lutris-slug|file> [--slug name] [--players 2] [--appid ID] [--runner wine|linux] [--proton name|path] [--steam-runtime auto|none|scout|soldier|sniper|4] [--goldberg dll|steamclient|none] [--gb-variant regular|experimental] [--eos auto|dll|none] [--eos-appid ID] [--600p] [--horizontal] [--no-overlay|--overlay] [--netns|--no-netns] [--isolate-dbus] [--expose-wayland] [--reset-ids] [--register|--no-register]")

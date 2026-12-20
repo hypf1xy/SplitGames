@@ -112,9 +112,17 @@ if "LD_LIBRARY_PATH" in os.environ:
 for _k in ("STEAM_RUNTIME", "PRESSURE_VESSEL_RUNTIME", "LD_PRELOAD", "MANGOHUD", "MANGOHUD_CONFIG", "MANGOHUD_DLSYM", "ENABLE_VKBASALT", "ENABLE_GAMESCOPE_WSI", "MESA_LOADER_DRIVER_OVERRIDE", "GALLIUM_DRIVER", "GAMEID"):
     os.environ.pop(_k, None)
 
-wrap_bin = os.path.expanduser("~/.local/bin/split-wrap")
-tile_bin = os.path.expanduser("~/.local/bin/split-tile")
-stop_bin = os.path.expanduser("~/.local/bin/split-stop")
+_self_dir = os.path.dirname(os.path.abspath(__file__))
+def _bin_path(nm):
+    lp = os.path.expanduser(f"~/.local/bin/{nm}")
+    return lp if os.path.isfile(lp) else os.path.join(_self_dir, nm)
+
+wrap_bin = _bin_path("split-wrap")
+tile_bin = _bin_path("split-tile")
+stop_bin = _bin_path("split-stop")
+audio_bin = _bin_path("split-audio")
+chord_bin = _bin_path("split-chord")
+handler_bin = _bin_path("split-handler.py")
 umu_bin = os.path.expanduser("~/.local/share/lutris/runtime/umu/umu-run")
 if not os.path.exists(umu_bin):
     umu_bin = shutil.which("umu-run") or "umu-run"
@@ -513,13 +521,27 @@ mw, mh = mons[0][2], mons[0][3]
 
 def inst_res(idx):
     hw, hh = mw // 2, mh // 2
-    if players == 1: ow, oh = mw, mh
+    _pmons = cfg.get("player_monitors") if isinstance(cfg.get("player_monitors"), list) else []
+    _lmode = str(cfg.get("layout_mode", "auto") or "auto").lower()
+    _div = max(0, min(16, int(cfg.get("divider_px", 0) or 0))) if str(cfg.get("divider_px", 0) or 0).isdigit() else 0
+    if idx < len(_pmons) and isinstance(_pmons[idx], int) and 0 <= _pmons[idx] < len(mons):
+        ow, oh = mons[_pmons[idx]][2], mons[_pmons[idx]][3]
+    elif players == 1: ow, oh = mw, mh
     elif players == 2 and len(mons) >= 2 and not force_split: ow, oh = mons[idx][2], mons[idx][3]
     elif players == 2 and vertical_2p: ow, oh = (hw if idx == 0 else mw - hw), mh
     elif players == 2: ow, oh = mw, (hh if idx == 0 else mh - hh)
+    elif players == 3 and _lmode == "3x1":
+        tw = mw // 3
+        ow, oh = (tw if idx < 2 else mw - tw * 2), mh
+    elif players == 3 and _lmode == "1x3":
+        th = mh // 3
+        ow, oh = mw, (th if idx < 2 else mh - th * 2)
     elif players == 3 and idx == 2: ow, oh = mw, hh
     elif players == 3: ow, oh = (hw if idx == 0 else mw - hw), mh - hh
     else: ow, oh = (hw if (idx % 2) == 0 else mw - hw), (hh if idx < 2 else mh - hh)
+    if _div > 0 and players > 1 and not (players == 2 and len(mons) >= 2 and not force_split):
+        ow = max(320, ow - _div)
+        oh = max(240, oh - _div)
     iw, ih, stretch = ow, oh, False
     wide = (ow * 10 >= oh * 25)
     if cfg.get("stretch_wide", False) and wide:
@@ -618,6 +640,7 @@ print(f"[split-run] {g_disp} | {players} player(s) | {mode_lbl} | Controllers: {
 warn_low_ram(players, native)
 
 cmds_to_launch = []
+assigned_pad_evs = []
 seed_pfx = cfg.get("seed_prefix", "")
 game_dir_cfg = os.path.join(base, "games", slug)
 shared_overlay = os.path.join(game_dir_cfg, "overlay")
@@ -637,6 +660,8 @@ try:
             pe, pj, pn = pads[pad_i]["event"], pads[pad_i]["js"], pads[pad_i]["name"]
             pad_sig = pads[pad_i].get("sig", "")
             pad_ev = pe
+            if pe and pe not in assigned_pad_evs:
+                assigned_pad_evs.append(pe)
             print(f"  P{slot} ({pname}) <- {pe} / {pj} ({pn})")
         else:
             print(f"  P{slot} ({pname}) <- unassigned")
@@ -790,7 +815,7 @@ try:
                             "SteamClient64Dll=C:" + bs + "Program Files (x86)" + bs + "Steam" + bs + "steamclient64.dll",
                             "[Injection]",
                             "ForceInjectSteamClient=0",
-                            "ForceInjectGameOverlayRenderer=0",
+                            "ForceInjectGameOverlayRenderer=" + ("1" if cfg.get("coldclient_overlay_stub", False) else "0"),
                             "IgnoreInjectionError=1",
                             "IgnoreLoaderArchDifference=0",
                             "[Persistence]",
@@ -834,6 +859,33 @@ try:
                         if p not in prev_pvro: prev_pvro.append(p)
                     env_d["PRESSURE_VESSEL_FILESYSTEMS_RO"] = ":".join(prev_pvro)
 
+        audio_sinks = cfg.get("audio_sinks")
+        if isinstance(audio_sinks, list) and i < len(audio_sinks) and audio_sinks[i]:
+            _a_spec = str(audio_sinks[i]).strip()
+            if _a_spec and os.path.isfile(audio_bin):
+                _a_master = str(cfg.get("audio_master", "") or "").strip()
+                _ar = subprocess.run([audio_bin, "--create", slug, str(slot), _a_spec, _a_master], capture_output=True, text=True, check=False)
+                _snk = _ar.stdout.strip()
+                if _ar.returncode == 0 and _snk:
+                    env_d["PULSE_SINK"] = _snk
+                    env_d["PIPEWIRE_NODE"] = _snk
+                    print(f"  P{slot} audio -> {_snk}")
+
+        _hpath = os.path.join(base, "handlers", f"{slug}.json")
+        if not no_ovl and os.path.isfile(_hpath) and os.path.isfile(handler_bin):
+            _hctx = {
+                "slug": slug, "slot": slot, "player": pname, "steamid": steamid,
+                "iw": iw, "ih": ih, "ow": ow, "oh": oh,
+                "upperdir": upperdir, "windata": windata, "linux_home": linux_home,
+            }
+            _hctx_fp = os.path.join(sdir, f"handler-ctx-{slug}-{slot}.json")
+            with open(_hctx_fp, "w", encoding="utf-8") as _hf:
+                json.dump(_hctx, _hf)
+            _hcmd = [handler_bin, _hpath, gameroot, _hctx_fp, "pre"]
+            if cfg.get("allow_handler_hooks", False):
+                _hcmd.append("--allow-hooks")
+            subprocess.run(_hcmd, check=True)
+
         inst_cfg = {
             "slot": slot, "pad_idx": pad_i, "pad_sig": pad_sig, "pad_event": pad_ev,
             "use_gamescope": use_gs, "native": native, "arch": cfg.get("arch", "x64"),
@@ -859,7 +911,17 @@ try:
             base_cmd = [wrap_bin, str(slot)] + (srt_prefix if (srt_prefix and not launch_exe.lower().endswith(".appimage")) else []) + [launch_exe] + launch_args
         else:
             base_cmd = [wrap_bin, str(slot), umu_bin, launch_exe] + launch_args
-        cmds_to_launch.append((slot, cwd_mnt, child_env, base_cmd))
+        _res_pref = []
+        _ncpu = os.cpu_count() or 0
+        if cfg.get("cpu_affinity") == "auto" and _ncpu >= players * 2 and shutil.which("taskset"):
+            _chunk = _ncpu // players
+            _c0 = i * _chunk
+            _c1 = (_ncpu - 1) if (i == players - 1) else (_c0 + _chunk - 1)
+            _res_pref += ["taskset", "-c", f"{_c0}-{_c1}"]
+        _nice_raw = cfg.get("nice", 0)
+        if isinstance(_nice_raw, int) and not isinstance(_nice_raw, bool) and 0 < _nice_raw <= 19 and shutil.which("nice"):
+            _res_pref += ["nice", "-n", str(_nice_raw)]
+        cmds_to_launch.append((slot, cwd_mnt, child_env, _res_pref + base_cmd))
 except Exception:
     subprocess.run([stop_bin, slug], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     raise
@@ -896,6 +958,16 @@ else:
     tile_cmd = [tile_bin, "--players", str(players), "--vertical" if vertical_2p else "--horizontal"]
     if force_split:
         tile_cmd.append("--split")
+    _t_lmode = str(cfg.get("layout_mode", "auto") or "auto").lower()
+    if _t_lmode in ("3x1", "1x3"):
+        tile_cmd += ["--layout-mode", _t_lmode]
+    _t_div = int(cfg.get("divider_px", 0) or 0) if str(cfg.get("divider_px", 0) or 0).isdigit() else 0
+    if _t_div > 0:
+        tile_cmd += ["--divider", str(min(16, _t_div))]
+    if isinstance(cfg.get("player_monitors"), list) and cfg["player_monitors"]:
+        tile_cmd += ["--player-monitors", ",".join(str(x) for x in cfg["player_monitors"] if isinstance(x, int))]
+    if cfg.get("hide_panels", False):
+        tile_cmd.append("--hide-panels")
     if use_gs and gs_pids:
         tile_cmd += ["--pids", ",".join(gs_pids)]
     if not use_gs:
@@ -905,6 +977,14 @@ else:
     subprocess.run(tile_cmd)
 try: fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN); lock_f.close()
 except Exception: pass
+
+if cfg.get("exit_chord", True) and assigned_pad_evs and os.path.isfile(chord_bin):
+    try:
+        _cs = float(cfg.get("exit_chord_sec", 2.0))
+    except (TypeError, ValueError):
+        _cs = 2.0
+    _ch_cmd = [chord_bin, slug, sid, str(_cs)] + assigned_pad_evs
+    subprocess.Popen(_ch_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 if wait_mode:
     def on_sig(signum, frame):
