@@ -9,7 +9,7 @@ Run 1–4 player local split-screen co-op on one Linux PC from a single game ins
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20KWin%20%C2%B7%20Hyprland%20%C2%B7%20niri-informational)
 
-[Quick start](#quick-start) · [What it includes](#what-it-includes) · [Screen layouts](#screen-layouts) · [CLI reference](#cli-reference) · [Virtual LAN](#optional-virtual-lan-netns) · [Troubleshooting](#troubleshooting)
+[Quick start](#quick-start) · [Screenshots](#in-game-screenshots) · [What it includes](#what-it-includes) · [Screen layouts](#screen-layouts) · [CLI reference](#cli-reference) · [Virtual LAN](#optional-virtual-lan-netns) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -21,6 +21,20 @@ Run 1–4 player local split-screen co-op on one Linux PC from a single game ins
 <p align="center">
   <img src="docs/split-gui.png" alt="SplitGames Rust and CXX-Qt launcher showing the game library, screen layout preview, and launch controls" width="900">
 </p>
+
+## In-game screenshots
+
+Two-player horizontal split-screen sessions captured on KDE Plasma 6 Wayland (1920x1080).
+
+<p align="center">
+  <img src="docs/screenshots/bo2.jpg" alt="Call of Duty: Black Ops II running in 2-player top and bottom split-screen" width="820"><br>
+  <sub>Call of Duty: Black Ops II (2 players, horizontal split, Plutonium LAN)</sub>
+</p>
+
+| Dead Island 2 | Minecraft |
+| :---: | :---: |
+| <img src="docs/screenshots/di2.jpg" alt="Dead Island 2 running in 2-player horizontal split-screen with virtual LAN" width="400"> | <img src="docs/screenshots/mc.jpg" alt="Minecraft running in 2-player horizontal split-screen" width="400"> |
+| 2 players, horizontal split (virtual LAN / EOS) | 2 players, horizontal split (native Linux) |
 
 ## How it works
 
