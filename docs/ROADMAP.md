@@ -14,7 +14,7 @@ Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
   - `cargo clippy -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net --all-targets -- -D warnings`: clean
   - `cargo test -p split-core --lib`: 47/47 passed
   - `cargo test -p split-net`: 8/8 passed (`split-lan-relay`: 5, `split-netexec`: 3)
-  - `qmllint` (11 QML files): 0 real warnings (the 11 `qml/*.qml ... does not exist` lines come from relative paths in `cxx-qt-build`'s generated `qmldir` and are harmless)
+  - `qmllint` (25 QML files): 0 real warnings. The `does not exist` and `not declared as singleton in qmldir` lines from `cxx-qt-build`'s generated `qmldir` are filtered out in CI.
   - `cargo audit`: 0 vulnerabilities across 459 crates (1663 advisories); `.cargo/audit.toml` temporarily ignores `RUSTSEC-2026-0370/0371/0372` (`ksni 0.3.9` pulling `zbus 5` crates merged into `zbus 6.0`; upstream port is `iovxw/ksni#48`)
 - Root service: `split-lan-relay.service` active under `Type=notify` + `hardening.conf` (`1.4M` RSS, `3M` peak vs Python `15.8M` peak + `7.7M` swap; `systemd-analyze security`: `4.0 OK`)
 - Live games verified with screenshots in `docs/screenshots/`: Black Ops II (2P horizontal), Dead Island 2 (2P horizontal, EOS virtual LAN), Minecraft (2P horizontal, native)
@@ -25,7 +25,7 @@ Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
 
 | Feature | SplitGames v3.0.0 | PartyDeck v0.8.7-f | CouchPlay v0.6.x / v0.7.1 (pre) |
 | --- | --- | --- | --- |
-| Stack | Rust + CXX-Qt 0.10 (Kirigami) + TUI | Rust + egui | C++ + Kirigami |
+| Stack | Rust + CXX-Qt 0.10 (`Basic` QML) + TUI | Rust + egui | C++ + Kirigami |
 | Virtual LAN (EOS + Goldberg) | Built-in cBPF raw UDP relay (1.4M RSS) | Limited / none | Host network |
 | Root needed | Optional `netns` only | No (rootless) | No (rootless sandbox) |
 | Pad isolation | `/dev/null` bind-masking | Whitelist (own device only) | Isolated per-player controllers |
@@ -39,10 +39,10 @@ Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
    - Add `assets/icons/split-gui.svg` plus `64x64`, `128x128`, `256x256` PNGs and document install path in `README.md`.
 2. **[x] Close CI gaps (`.github/workflows/ci.yml`)**
    - Add `shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag` (regressed from v2.0.1 CI).
-   - Add `split-gui` build + `qmllint` + `QT_QPA_PLATFORM=offscreen` `--smoke` job (container with Qt 6 + Kirigami dev packages).
+   - Add `split-gui` clippy, build, `qmllint`, and `QT_QPA_PLATFORM=offscreen` `--smoke` checks (Qt 6 dev packages only; no Kirigami).
 3. **[x] GitHub metadata and community files**
-   - Replace stale `pyside6` topic with `rust`, `qt6`, `cxx-qt`, `kirigami`:
-     `gh repo edit hypf1xy/SplitGames --remove-topic pyside6 --add-topic rust --add-topic qt6 --add-topic cxx-qt --add-topic kirigami`
+   - Replace the old `pyside6` and `kirigami` topics with `rust`, `qt6`, and `cxx-qt`:
+     `gh repo edit hypf1xy/SplitGames --remove-topic pyside6 --remove-topic kirigami --add-topic rust --add-topic qt6 --add-topic cxx-qt`
    - Add `.github/dependabot.yml` (weekly Cargo + GitHub Actions).
    - Add `.github/ISSUE_TEMPLATE/{bug_report,game_compatibility}.yml` and `CONTRIBUTING.md`.
    - Consider renaming default branch `v3-rust` -> `main` (optional; keep `legacy-python` untouched).

@@ -1,51 +1,14 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="SplitGames">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1e293b"/>
-      <stop offset="100%" stop-color="#0b1220"/>
-    </linearGradient>
-    <linearGradient id="paneL" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#06b6d4"/>
-      <stop offset="100%" stop-color="#0e7490"/>
-    </linearGradient>
-    <linearGradient id="paneR" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#4338ca"/>
-    </linearGradient>
-    <clipPath id="screenClip">
-      <rect x="28" y="42" width="200" height="172" rx="28"/>
+    <clipPath id="squircle">
+      <rect x="4" y="4" width="56" height="56" rx="14" ry="14"/>
     </clipPath>
   </defs>
-
-  <!-- Outer squircle -->
-  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bg)" stroke="#334155" stroke-width="4"/>
-
-  <!-- Split viewports -->
-  <g clip-path="url(#screenClip)">
-    <rect x="28" y="42" width="97" height="172" fill="url(#paneL)"/>
-    <rect x="131" y="42" width="97" height="172" fill="url(#paneR)"/>
-
-    <!-- Subtle top window bars -->
-    <rect x="44" y="60" width="44" height="6" rx="3" fill="#ffffff" fill-opacity="0.30"/>
-    <rect x="147" y="60" width="44" height="6" rx="3" fill="#ffffff" fill-opacity="0.30"/>
-
-    <!-- Player 1 minimal gamepad -->
-    <rect x="44" y="106" width="65" height="44" rx="14" fill="#0f172a" fill-opacity="0.32"/>
-    <rect x="53" y="124.5" width="18" height="7" rx="2" fill="#f8fafc"/>
-    <rect x="58.5" y="119" width="7" height="18" rx="2" fill="#f8fafc"/>
-    <circle cx="93" cy="122" r="4.2" fill="#f8fafc"/>
-    <circle cx="86" cy="131" r="4.2" fill="#f8fafc"/>
-
-    <!-- Player 2 minimal gamepad -->
-    <rect x="147" y="106" width="65" height="44" rx="14" fill="#0f172a" fill-opacity="0.32"/>
-    <rect x="156" y="124.5" width="18" height="7" rx="2" fill="#f8fafc"/>
-    <rect x="161.5" y="119" width="7" height="18" rx="2" fill="#f8fafc"/>
-    <circle cx="196" cy="122" r="4.2" fill="#f8fafc"/>
-    <circle cx="189" cy="131" r="4.2" fill="#f8fafc"/>
+  <g clip-path="url(#squircle)">
+    <polygon points="0,0 64,0 0,64" fill="#F0F1F4"/>
+    <polygon points="64,0 64,64 0,64" fill="#EBC3A6"/>
+    <line x1="0" y1="32" x2="64" y2="32" stroke="#111214" stroke-width="3.2"/>
+    <line x1="32" y1="0" x2="32" y2="32" stroke="#111214" stroke-width="3.2"/>
+    <line x1="0" y1="64" x2="64" y2="0" stroke="#111214" stroke-width="3.2"/>
   </g>
-
-  <!-- Crisp split divider -->
-  <rect x="122" y="28" width="12" height="200" rx="6" fill="#38bdf8" fill-opacity="0.22"/>
-  <rect x="125.5" y="28" width="5" height="200" rx="2.5" fill="#f8fafc"/>
 </svg>

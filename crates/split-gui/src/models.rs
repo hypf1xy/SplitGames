@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameRow {
     pub slug: String,
     pub name: String,
@@ -24,7 +24,7 @@ pub struct GameRow {
     pub pids: i32,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PadRow {
     pub name: String,
     pub event: String,
@@ -33,7 +33,7 @@ pub struct PadRow {
     pub uniq: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProfileRow {
     pub name: String,
     pub steamid: String,
@@ -188,6 +188,9 @@ pub mod qobject {
 
         include!("cxx-qt-lib/qvariant.h");
         type QVariant = cxx_qt_lib::QVariant;
+
+        include!("cxx-qt-lib/qvector.h");
+        type QVector_i32 = cxx_qt_lib::QVector<i32>;
     }
 
     unsafe extern "RustQt" {
@@ -205,6 +208,24 @@ pub mod qobject {
         #[inherit]
         #[cxx_name = "endResetModel"]
         fn end_reset_model(self: Pin<&mut GameListModel>);
+
+        #[inherit]
+        fn index(
+            self: &GameListModel,
+            row: i32,
+            column: i32,
+            parent: &QModelIndex,
+        ) -> QModelIndex;
+
+        #[inherit]
+        #[qsignal]
+        #[cxx_name = "dataChanged"]
+        fn data_changed(
+            self: Pin<&mut GameListModel>,
+            top_left: &QModelIndex,
+            bottom_right: &QModelIndex,
+            roles: &QVector_i32,
+        );
 
         #[cxx_override]
         #[cxx_name = "rowCount"]
@@ -264,6 +285,10 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "detailTextAt"]
         fn detail_text_at(self: &GameListModel, row: i32) -> QString;
+
+        #[qinvokable]
+        #[cxx_name = "artUrlAt"]
+        fn art_url_at(self: &GameListModel, row: i32) -> QString;
 
         // ---- PadListModel ----
         #[qobject]
@@ -339,7 +364,7 @@ pub mod qobject {
     }
 }
 
-use qobject::{QByteArray, QHash_i32_QByteArray, QModelIndex, QString, QVariant};
+use qobject::{QByteArray, QHash_i32_QByteArray, QModelIndex, QString, QVariant, QVector_i32};
 
 const GAME_ROLE_SLUG: i32 = 257;
 const GAME_ROLE_NAME: i32 = 258;
@@ -446,11 +471,63 @@ impl qobject::GameListModel {
 
     pub fn sync_from_store(mut self: Pin<&mut Self>) {
         let next = read_games();
+        let filter = self.rust().filter_lower.clone();
+        let next_vis: Vec<usize> = if filter.is_empty() {
+            (0..next.len()).collect()
+        } else {
+            next.iter()
+                .enumerate()
+                .filter(|(_, g)| {
+                    g.name.to_ascii_lowercase().contains(filter.as_str())
+                        || g.slug.to_ascii_lowercase().contains(filter.as_str())
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+
+        let same_shape = self.rust().visible.len() == next_vis.len()
+            && self
+                .rust()
+                .visible
+                .iter()
+                .zip(next_vis.iter())
+                .all(|(&oi, &ni)| {
+                    self.rust().all_rows.get(oi).map(|g| g.slug.as_str())
+                        == next.get(ni).map(|g| g.slug.as_str())
+                });
+
+        if same_shape {
+            let changed_rows: Vec<i32> = self
+                .rust()
+                .visible
+                .iter()
+                .zip(next_vis.iter())
+                .enumerate()
+                .filter_map(|(vis_idx, (&oi, &ni))| {
+                    (self.rust().all_rows.get(oi) != next.get(ni)).then_some(vis_idx as i32)
+                })
+                .collect();
+            {
+                let mut r = self.as_mut().rust_mut();
+                r.all_rows = next;
+                r.visible = next_vis;
+            }
+            if !changed_rows.is_empty() {
+                let root = QModelIndex::default();
+                let roles = QVector_i32::default();
+                for row in changed_rows {
+                    let idx = self.as_ref().index(row, 0, &root);
+                    self.as_mut().data_changed(&idx, &idx, &roles);
+                }
+            }
+            return;
+        }
+
         self.as_mut().begin_reset_model();
         let new_count = {
             let mut r = self.as_mut().rust_mut();
             r.all_rows = next;
-            r.rebuild_visible();
+            r.visible = next_vis;
             r.visible.len() as i32
         };
         self.as_mut().set_count(new_count);
@@ -528,6 +605,10 @@ impl qobject::GameListModel {
         self.rust().row_ref(row).is_some_and(|g| g.netns)
     }
 
+    pub fn art_url_at(&self, row: i32) -> QString {
+        self.rust().row_ref(row).map(|g| QString::from(g.art_url.as_str())).unwrap_or_default()
+    }
+
     pub fn detail_text_at(&self, row: i32) -> QString {
         let Some(g) = self.rust().row_ref(row) else {
             return QString::from("-");
@@ -589,6 +670,9 @@ impl qobject::PadListModel {
 
     pub fn sync_from_store(mut self: Pin<&mut Self>) {
         let next = read_pads();
+        if *self.rust().rows == *next {
+            return;
+        }
         self.as_mut().begin_reset_model();
         let new_count = {
             let mut r = self.as_mut().rust_mut();
@@ -641,6 +725,9 @@ impl qobject::ProfileListModel {
 
     pub fn sync_from_store(mut self: Pin<&mut Self>) {
         let next = read_profiles();
+        if *self.rust().rows == *next {
+            return;
+        }
         self.as_mut().begin_reset_model();
         let new_count = {
             let mut r = self.as_mut().rust_mut();

@@ -1,6 +1,7 @@
 import QtQuick
-import QtQuick.Controls as Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Layouts
+import io.splitgames.ui
 
 Rectangle {
     id: drawer
@@ -8,9 +9,9 @@ Rectangle {
     required property var pal
     property bool opened: false
 
-    color: "#0e1015"
+    color: Theme.surface
     visible: opened
-    implicitHeight: opened ? 168 : 0
+    implicitHeight: opened ? 182 : 0
 
     readonly property var sources: {
         try { const a = JSON.parse(drawer.backend.logSourcesJson || "[]"); return Array.isArray(a) ? a : [] }
@@ -26,56 +27,62 @@ Rectangle {
     function selectIndex(idx) {
         if (idx >= 0 && idx < sources.length) srcCombo.currentIndex = idx
     }
-
     function pollIfOpen() {
-        if (opened && activePath !== "__gui__") {
-            drawer.backend.tailLog(activePath)
-        }
+        if (opened && activePath !== "__gui__") drawer.backend.tailLog(activePath)
     }
 
     onOpenedChanged: pollIfOpen()
     onActivePathChanged: pollIfOpen()
     onShownTextChanged: {
-        if (logScroll.Controls.ScrollBar.vertical) {
-            logScroll.Controls.ScrollBar.vertical.position = Math.max(0, 1 - logScroll.Controls.ScrollBar.vertical.size)
+        if (logScroll.Basic.ScrollBar.vertical) {
+            logScroll.Basic.ScrollBar.vertical.position = Math.max(0, 1 - logScroll.Basic.ScrollBar.vertical.size)
         }
     }
 
-    Rectangle { anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right; height: 1; color: drawer.pal.border }
+    Rectangle { anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right; height: 1; color: Theme.border }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 8
-        spacing: 5
+        anchors.margins: 10
+        spacing: 6
 
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
-            Controls.Label { text: "Source:"; color: drawer.pal.txt; font.pixelSize: 12 }
-            Controls.ComboBox {
+            Text { text: I18n.t("nav.logs") + ":"; color: Theme.textMuted; font.pixelSize: Theme.fontSm }
+            SgComboBox {
                 id: srcCombo
-                Layout.preferredWidth: 240
+                Layout.preferredWidth: Math.min(260, Math.max(140, drawer.width * 0.35))
+                implicitHeight: 30
                 model: drawer.sources.map(s => s.label)
             }
             Item { Layout.fillWidth: true }
-            Controls.Button { text: "Copy Log"; onClicked: drawer.backend.copyText(drawer.shownText, "Log copied to clipboard.") }
-            Controls.Button { text: "Clear"; onClicked: drawer.backend.clearGuiLog() }
+            SgButton { implicitHeight: 30; iconName: "copy"; text: drawer.width >= 600 ? I18n.t("common.copy") : ""; tipText: I18n.t("common.copy"); onClicked: drawer.backend.copyText(drawer.shownText, "Log copied.") }
+            SgButton { implicitHeight: 30; text: I18n.t("common.clear"); onClicked: drawer.backend.clearGuiLog() }
+            SgButton { implicitHeight: 30; variant: "ghost"; iconName: "close"; tipText: I18n.t("common.close"); onClicked: drawer.opened = false }
         }
 
-        Controls.ScrollView {
+        Basic.ScrollView {
             id: logScroll
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
+            Basic.ScrollBar.vertical.policy: Basic.ScrollBar.AsNeeded; Basic.ScrollBar.horizontal.policy: Basic.ScrollBar.AlwaysOff
+                Binding { target: logScroll.contentItem; property: "boundsBehavior"; value: Flickable.StopAtBounds; when: logScroll.contentItem !== null && logScroll.contentItem.hasOwnProperty("boundsBehavior") }
 
-            Controls.TextArea {
+            Basic.TextArea {
                 readOnly: true
                 text: drawer.shownText
-                font.family: "monospace"
-                font.pixelSize: 11
-                color: "#d6dce9"
-                wrapMode: Controls.TextArea.NoWrap
-                background: Rectangle { color: "#0d0f14"; radius: 6; border.width: 1; border.color: drawer.pal.border }
+                font.family: Theme.monoFamily
+                font.pixelSize: Theme.fontXs
+                color: Theme.text
+                wrapMode: Basic.TextArea.NoWrap
+                background: Rectangle {
+                    color: Theme.bg
+                    radius: Theme.radiusMd
+                    border.width: 1
+                    border.color: Theme.border
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls as Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Dialogs as Dialogs
 import QtQuick.Layouts
 import io.splitgames.ui
@@ -9,6 +10,7 @@ Item {
     required property var backend
     required property var pal
     required property var rootWin
+    required property GameListModel gameModel
 
     property string slug: ""
     property var rawObj: ({})
@@ -17,31 +19,69 @@ Item {
     property string loadedSnap: ""
     property string msgTitle: ""
     property string msgBody: ""
+    property bool msgOfferAdd: false
     property string pickTarget: ""
     property int tabIdx: 0
 
-    required property GameListModel gameModel
-    readonly property var runnersList: {
-        try { const a = JSON.parse(backend.runnersJson || "[]"); return Array.isArray(a) ? a : [] }
-        catch (e) { return [] }
-    }
-    readonly property var sinksList: {
-        try { const a = JSON.parse(backend.audioSinksJson || "[]"); return Array.isArray(a) ? a : [] }
-        catch (e) { return [] }
-    }
-    readonly property var kbmList: {
-        try { const a = JSON.parse(backend.kbmDevicesJson || "[]"); return Array.isArray(a) ? a : [] }
-        catch (e) { return [] }
-    }
-    readonly property bool isRunning: {
-        void ed.gameModel.count
-        return ed.gameModel.isRunningSlug(slug)
+    readonly property bool wideNav: ed.width >= 860
+    readonly property var runnersList: { try { const a = JSON.parse(backend.runnersJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
+    readonly property var sinksList: { try { const a = JSON.parse(backend.audioSinksJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
+    readonly property var kbmList: { try { const a = JSON.parse(backend.kbmDevicesJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
+    readonly property bool isRunning: { void ed.gameModel.count; return ed.gameModel.isRunningSlug(slug) }
+    readonly property var navItems: [
+        { idx: 0, label: I18n.tr("Display & Perf", "Ekran ve Perf") },
+        { idx: 1, label: I18n.tr("Runner & Emu", "Runner ve Emu") },
+        { idx: 2, label: I18n.tr("Isolation & Paths", "İzolasyon ve Yollar") },
+        { idx: 3, label: I18n.tr("Input (KBM)", "Giriş (KBM)") },
+        { idx: 4, label: I18n.tr("Identity & DLC", "Kimlik ve DLC") },
+        { idx: 5, label: I18n.tr("Environment", "Ortam (Env)") },
+        { idx: 6, label: I18n.tr("Raw JSON", "Ham JSON") }
+    ]
+
+    function showMsg(t, b, offerAdd) { msgTitle = t; msgBody = b; msgOfferAdd = !!offerAdd; infoDialog.open() }
+    function setCombo(cb, val, fb) { const idx = cb.find(val); cb.currentIndex = idx >= 0 ? idx : Math.max(0, cb.find(fb)) }
+
+    function applyPicked(kind, fp) {
+        if (!fp) return
+        if (kind === "proton") cbProton.editText = fp
+        else if (kind === "seed") edSeed.text = fp
+        else if (kind === "gb_win") edGbWin.text = fp
+        else if (kind === "gb_lin") edGbLin.text = fp
+        else if (kind === "gse_app") edGseApp.text = fp
+        else if (kind === "root") edRoot.text = fp
+        else if (kind === "gptokeyb") edGptokeyb.text = fp
+        else if (kind === "exe") {
+            const res = JSON.parse(backend.exeRelativeToRoot(backend.pathToUrl(fp), edRoot.text) || "{}")
+            if (res.err) ed.showMsg(I18n.tr("Outside Game Root", "Klasör Dışında"), res.err)
+            else { edRoot.text = res.root; edExe.text = res.exe }
+        } else if (kind === "scan") {
+            edRoot.text = fp
+            ed.applyScanResult(backend.scanGameDir(fp))
+        } else if (kind === "export_recipe") {
+            rootWin.openGuiLog()
+            backend.runToolAction("Export recipe: " + ed.slug, ["split-recipe", "--export", ed.slug, fp])
+        }
     }
 
-    function showMsg(t, b) { msgTitle = t; msgBody = b; infoDialog.open() }
-    function setCombo(cb, val, fb) {
-        const idx = cb.find(val)
-        cb.currentIndex = idx >= 0 ? idx : Math.max(0, cb.find(fb))
+    function openPicker(kind, mode, startUrl, filter) {
+        pickTarget = kind
+        backend.pickNative("ed_" + kind, mode, kind, startUrl || backend.homeUrl, filter || "")
+    }
+
+    Connections {
+        target: ed.backend
+        function onNativePicked(tok, fp) {
+            if (tok.indexOf("ed_") === 0) ed.applyPicked(tok.substring(3), fp)
+        }
+        function onNativePickerFallback(tok) {
+            if (tok.indexOf("ed_") !== 0) return
+            const k = tok.substring(3)
+            ed.pickTarget = k
+            if (k === "scan") { scanDirDlg.currentFolder = edRoot.text ? backend.pathToUrl(edRoot.text) : backend.homeUrl; scanDirDlg.open() }
+            else if (k === "export_recipe") { exportRecipeDlg.currentFolder = backend.homeUrl; exportRecipeDlg.open() }
+            else if (k === "gptokeyb" || k === "exe") { fileDlg.currentFolder = (k === "exe" && edRoot.text) ? backend.pathToUrl(edRoot.text) : backend.homeUrl; fileDlg.open() }
+            else { dirDlg.currentFolder = k === "proton" ? backend.runnersUrl : ((k === "gb_win" || k === "gb_lin") ? backend.goldbergUrl : backend.homeUrl); dirDlg.open() }
+        }
     }
 
     function loadGame(targetSlug) {
@@ -49,284 +89,161 @@ Item {
         let d = {}
         try { d = JSON.parse(backend.loadGameJson(targetSlug) || "{}") } catch (e) { showMsg("JSON Error", String(e)); return }
         if (!d || typeof d !== "object" || Array.isArray(d)) { showMsg("JSON Error", "Root JSON must be an object."); return }
-        loading = true
-        slug = targetSlug
-        rawObj = d
-        const gIdx = ed.gameModel.indexOfSlug(targetSlug)
-        if (gIdx >= 0) gameCombo.currentIndex = gIdx
+        loading = true; slug = targetSlug; rawObj = d
+        const gIdx = ed.gameModel.indexOfSlug(targetSlug); if (gIdx >= 0) gameCombo.currentIndex = gIdx
         edName.text = String(d.name !== undefined ? d.name : targetSlug)
         spPlayers.value = Math.min(4, Math.max(1, parseInt(d.players ?? 2) || 2))
         cbVert.checked = d.vertical_2p !== undefined ? !!d.vertical_2p : true
-        cbSingle.checked = !!d.single_monitor_split
-        cb169.checked = !!d.force_16_9
+        cbSingle.checked = !!d.single_monitor_split; cb169.checked = !!d.force_16_9
         spRw.value = Math.min(7680, Math.max(320, parseInt(d.render_w ?? 1280) || 1280))
         spRh.value = Math.min(4320, Math.max(240, parseInt(d.render_h ?? 720) || 720))
-        setCombo(cbScaler, String(d.scaler || ""), "")
-        cbStretchWide.checked = !!d.stretch_wide
-        cb600p.checked = !!d.lowres_600p
+        setCombo(cbScaler, String(d.scaler || ""), ""); cbStretchWide.checked = !!d.stretch_wide; cb600p.checked = !!d.lowres_600p
         spFps.value = Math.min(360, Math.max(0, parseInt(d.fps_limit ?? 60) || 0))
         spAf.value = Math.min(16, Math.max(0, parseInt(d.mangohud_af ?? 16) || 0))
-        cbVkbasalt.checked = d.vkbasalt !== undefined ? !!d.vkbasalt : true
-        cbGrab.checked = !!d.grab_cursor
+        cbVkbasalt.checked = d.vkbasalt !== undefined ? !!d.vkbasalt : true; cbGrab.checked = !!d.grab_cursor
         spPause.value = Math.min(1500, Math.max(0, Math.round((Number(d.pause_between_starts ?? 1.0) || 0) * 100)))
         setCombo(cbLayoutMode, String(d.layout_mode || "auto").toLowerCase(), "auto")
         spDivider.value = Math.min(16, Math.max(0, parseInt(d.divider_px ?? 0) || 0))
-        edBcolor.text = String(d.border_color || "")
-        edPmons.text = Array.isArray(d.player_monitors) ? d.player_monitors.join(", ") : ""
-        cbHidePanels.checked = !!d.hide_panels
-        cbCpuAff.checked = String(d.cpu_affinity || "") === "auto"
+        edBcolor.text = String(d.border_color || ""); edPmons.text = Array.isArray(d.player_monitors) ? d.player_monitors.join(", ") : ""
+        cbHidePanels.checked = !!d.hide_panels; cbCpuAff.checked = String(d.cpu_affinity || "") === "auto"
         spNice.value = Math.min(19, Math.max(0, parseInt(d.nice ?? 0) || 0))
         cbExitChord.checked = d.exit_chord !== undefined ? !!d.exit_chord : true
         spChordSec.value = Math.min(1000, Math.max(80, Math.round((Number(d.exit_chord_sec ?? 2.0) || 2.0) * 100)))
-        edAudio.text = Array.isArray(d.audio_sinks) ? d.audio_sinks.join(", ") : ""
-        cbAudioMaster.editText = String(d.audio_master || "")
-
-        cbNative.checked = !!d.native
-        setCombo(cbArch, String(d.arch || "x64"), "x64")
-        cbProton.editText = String(d.proton || "")
-        edSeed.text = String(d.seed_prefix || "")
-        cbWow64.checked = d.wow64 !== undefined ? !!d.wow64 : true
-        cbSony.checked = d.sony_xinput !== undefined ? !!d.sony_xinput : true
+        edAudio.text = Array.isArray(d.audio_sinks) ? d.audio_sinks.join(", ") : ""; cbAudioMaster.editText = String(d.audio_master || "")
+        cbNative.checked = !!d.native; setCombo(cbArch, String(d.arch || "x64"), "x64")
+        cbProton.editText = String(d.proton || ""); edSeed.text = String(d.seed_prefix || "")
+        cbWow64.checked = d.wow64 !== undefined ? !!d.wow64 : true; cbSony.checked = d.sony_xinput !== undefined ? !!d.sony_xinput : true
         setCombo(cbHidraw, d.hidraw === true ? "true" : (d.hidraw === false ? "false" : "auto"), "auto")
-        cbAllowSteamIn.checked = !!d.allow_steam_input
-        edAppid.text = (d.steam_appid === null || d.steam_appid === undefined) ? "" : String(d.steam_appid)
-        setCombo(cbGbMode, String(d.goldberg_mode || "none"), "none")
-        setCombo(cbGbVar, String(d.goldberg_variant || "experimental"), "experimental")
-        edGbWin.text = String(d.goldberg_win_dir || "")
-        edGbLin.text = String(d.goldberg_linux_dir || "")
-        edGseApp.text = String(d.gse_app_path || "")
-        cbCcStub.checked = !!d.coldclient_overlay_stub
-        setCombo(cbEos, String(d.eos_mode || "none"), "none")
-        setCombo(cbGalaxy, String(d.galaxy_mode || "none"), "none")
-        setCombo(cbSrt, String(d.steam_runtime || "auto").toLowerCase(), "auto")
-        edUmu.text = String(d.umu_gameid || "")
-        edVerb.text = String(d.proton_verb || "")
-        edArgs.text = String(d.args || "")
-
-        cbNetns.checked = !!d.netns
-        setCombo(cbNetBackend, String(d.net_backend || "auto").toLowerCase(), "auto")
-        setCombo(cbWm, String(d.wm_backend || "auto").toLowerCase(), "auto")
-        cbBackdrop.checked = !!d.black_backdrop
-        spWaitWin.value = Math.min(60, Math.max(0, parseInt(d.wait_for_window_sec ?? 0) || 0))
-        edGptokeyb.text = String(d.gptokeyb_profile || "")
-        cbIsoTmp.checked = !!d.isolate_tmp
-        cbIsoDbus.checked = !!d.isolate_dbus
-        cbExpWl.checked = !!d.expose_wayland
-        cbIsoDev.checked = !!d.isolate_dev
-        cbNoOvl.checked = !!d.no_overlay
-        cbRwRoot.checked = !!d.rw_gameroot
-        cbHooks.checked = !!d.allow_handler_hooks
-        cbNoReg.checked = !!d.no_register
+        cbAllowSteamIn.checked = !!d.allow_steam_input; edAppid.text = (d.steam_appid === null || d.steam_appid === undefined) ? "" : String(d.steam_appid)
+        setCombo(cbGbMode, String(d.goldberg_mode || "none"), "none"); setCombo(cbGbVar, String(d.goldberg_variant || "experimental"), "experimental")
+        edGbWin.text = String(d.goldberg_win_dir || ""); edGbLin.text = String(d.goldberg_linux_dir || ""); edGseApp.text = String(d.gse_app_path || "")
+        cbCcStub.checked = !!d.coldclient_overlay_stub; setCombo(cbEos, String(d.eos_mode || "none"), "none"); setCombo(cbGalaxy, String(d.galaxy_mode || "none"), "none")
+        setCombo(cbSrt, String(d.steam_runtime || "auto").toLowerCase(), "auto"); edUmu.text = String(d.umu_gameid || "")
+        edVerb.text = String(d.proton_verb || ""); edArgs.text = String(d.args || "")
+        cbNetns.checked = !!d.netns; setCombo(cbNetBackend, String(d.net_backend || "auto").toLowerCase(), "auto")
+        setCombo(cbWm, String(d.wm_backend || "auto").toLowerCase(), "auto"); cbBackdrop.checked = !!d.black_backdrop
+        spWaitWin.value = Math.min(60, Math.max(0, parseInt(d.wait_for_window_sec ?? 0) || 0)); edGptokeyb.text = String(d.gptokeyb_profile || "")
+        cbIsoTmp.checked = !!d.isolate_tmp; cbIsoDbus.checked = !!d.isolate_dbus; cbExpWl.checked = !!d.expose_wayland; cbIsoDev.checked = !!d.isolate_dev
+        cbNoOvl.checked = !!d.no_overlay; cbRwRoot.checked = !!d.rw_gameroot; cbHooks.checked = !!d.allow_handler_hooks; cbNoReg.checked = !!d.no_register
         edProfs.text = Array.isArray(d.profiles) ? d.profiles.join(", ") : "Player1, Player2, Player3, Player4"
         edPads.text = Array.isArray(d.pads) ? d.pads.join(", ") : (typeof d.pads === "string" ? d.pads : "")
-        edExe.text = String(d.exe || "")
-        edRoot.text = String(d.gameroot || "")
-        edRo.text = Array.isArray(d.host_ro_binds) ? d.host_ro_binds.join("\n") : ""
-        edRw.text = Array.isArray(d.host_binds) ? d.host_binds.join("\n") : ""
-
-        const pk = Array.isArray(d.player_kbd_events) ? d.player_kbd_events : []
-        const pm = Array.isArray(d.player_mouse_events) ? d.player_mouse_events : []
+        edExe.text = String(d.exe || ""); edRoot.text = String(d.gameroot || "")
+        edRo.text = Array.isArray(d.host_ro_binds) ? d.host_ro_binds.join("\n") : ""; edRw.text = Array.isArray(d.host_binds) ? d.host_binds.join("\n") : ""
+        const pk = Array.isArray(d.player_kbd_events) ? d.player_kbd_events : [], pm = Array.isArray(d.player_mouse_events) ? d.player_mouse_events : []
         edKbd0.text = (pk[0] || []).join(", "); edMouse0.text = (pm[0] || []).join(", ")
         edKbd1.text = (pk[1] || []).join(", "); edMouse1.text = (pm[1] || []).join(", ")
         edKbd2.text = (pk[2] || []).join(", "); edMouse2.text = (pm[2] || []).join(", ")
         edKbd3.text = (pk[3] || []).join(", "); edMouse3.text = (pm[3] || []).join(", ")
-        edKbdLegacy.text = Array.isArray(d.kbd_events) ? d.kbd_events.join(", ") : ""
-        edMouseLegacy.text = Array.isArray(d.mouse_events) ? d.mouse_events.join(", ") : ""
-
+        edKbdLegacy.text = Array.isArray(d.kbd_events) ? d.kbd_events.join(", ") : ""; edMouseLegacy.text = Array.isArray(d.mouse_events) ? d.mouse_events.join(", ") : ""
         envModel.clear()
-        if (d.env && typeof d.env === "object") {
-            const keys = Object.keys(d.env)
-            for (let i = 0; i < keys.length; i++) envModel.append({ envKey: keys[i], envVal: String(d.env[keys[i]] ?? "") })
-        }
-        jsonEdit.text = JSON.stringify(d, null, 2)
-        jsonDirty = false
-        loading = false
-        loadedSnap = JSON.stringify(collectDict(false))
-        loadEmuCfg()
+        if (d.env && typeof d.env === "object") { const keys = Object.keys(d.env); for (let i = 0; i < keys.length; i++) envModel.append({ envKey: keys[i], envVal: String(d.env[keys[i]] ?? "") }) }
+        jsonEdit.text = JSON.stringify(d, null, 2); jsonDirty = false; loading = false; loadedSnap = JSON.stringify(collectDict(false)); loadEmuCfg()
     }
-
     function loadEmuCfg() {
         if (!slug) return
-        let d = {}
-        try { d = JSON.parse(backend.loadEmuCfgJson(slug) || "{}") } catch (e) { return }
+        let d = {}; try { d = JSON.parse(backend.loadEmuCfgJson(slug) || "{}") } catch (e) { return }
         const eos = d.eos || {}
         if (eos["1"] && eos["1"].EOSEmu) {
             const e1 = eos["1"].EOSEmu
-            cbEosDlcs.checked = !!(e1.Ecom && e1.Ecom.UnlockDlcs)
-            cbEosVoice.checked = !!(e1.User && e1.User.EnableVoiceChat)
-            edEosLang.text = String((e1.User && e1.User.Language) || "")
-            edEosAppid.text = String((e1.Application && e1.Application.AppId) || "")
+            cbEosDlcs.checked = !!(e1.Ecom && e1.Ecom.UnlockDlcs); cbEosVoice.checked = !!(e1.User && e1.User.EnableVoiceChat)
+            edEosLang.text = String((e1.User && e1.User.Language) || ""); edEosAppid.text = String((e1.Application && e1.Application.AppId) || "")
         }
         const ef = [edEpic0, edEpic1, edEpic2, edEpic3], pf = [edPuid0, edPuid1, edPuid2, edPuid3], gf = [edGid0, edGid1, edGid2, edGid3]
         for (let sl = 0; sl < 4; sl++) {
             const eu = (eos[String(sl + 1)] && eos[String(sl + 1)].EOSEmu && eos[String(sl + 1)].EOSEmu.User) || {}
-            ef[sl].text = String(eu.EpicId || ""); pf[sl].text = String(eu.ProductUserId || "")
-            gf[sl].text = String(((d.galaxy && d.galaxy[String(sl + 1)]) || {}).galaxyid || "")
+            ef[sl].text = String(eu.EpicId || ""); pf[sl].text = String(eu.ProductUserId || ""); gf[sl].text = String(((d.galaxy && d.galaxy[String(sl + 1)]) || {}).galaxyid || "")
         }
-        const gal1 = (d.galaxy && d.galaxy["1"]) || {}
-        edGalLang.text = String(gal1.language || ""); edGalPid.text = String(gal1.productid || ""); cbGalOvl.checked = !!gal1.enable_overlay
+        const gal1 = (d.galaxy && d.galaxy["1"]) || {}; edGalLang.text = String(gal1.language || ""); edGalPid.text = String(gal1.productid || ""); cbGalOvl.checked = !!gal1.enable_overlay
         const gb = d.goldberg || {}, mc = (gb.main && gb.main["main::connectivity"]) || {}
-        cbGbOffline.checked = String(mc.offline || "0") === "1"
-        spGbPort.value = Math.min(65535, Math.max(1024, parseInt(mc.listen_port || 47584) || 47584))
+        cbGbOffline.checked = String(mc.offline || "0") === "1"; spGbPort.value = Math.min(65535, Math.max(1024, parseInt(mc.listen_port || 47584) || 47584))
         cbGbUnlock.checked = String((gb.app && gb.app["app::dlcs"] && gb.app["app::dlcs"].unlock_all) || "0") === "1"
         edGbLang.text = String((gb.user && gb.user["user::general"] && gb.user["user::general"].language) || "")
     }
-
     function applyEmuCfg() {
         if (!slug) return
         const payload = {
-            eos_mode: cbEos.currentText, eos_dlcs: cbEosDlcs.checked, eos_voice: cbEosVoice.checked,
-            eos_lang: edEosLang.text.trim(), eos_appid: edEosAppid.text.trim(),
+            eos_mode: cbEos.currentText, eos_dlcs: cbEosDlcs.checked, eos_voice: cbEosVoice.checked, eos_lang: edEosLang.text.trim(), eos_appid: edEosAppid.text.trim(),
             galaxy_mode: cbGalaxy.currentText, gal_lang: edGalLang.text.trim(), gal_pid: edGalPid.text.trim(), gal_ovl: cbGalOvl.checked,
-            gb_mode: cbGbMode.currentText, gb_unlock: cbGbUnlock.checked, gb_offline: cbGbOffline.checked,
-            gb_port: spGbPort.value, gb_lang: edGbLang.text.trim(),
-            slots: [
-                { epic: edEpic0.text.trim(), puid: edPuid0.text.trim(), gid: edGid0.text.trim() },
-                { epic: edEpic1.text.trim(), puid: edPuid1.text.trim(), gid: edGid1.text.trim() },
-                { epic: edEpic2.text.trim(), puid: edPuid2.text.trim(), gid: edGid2.text.trim() },
-                { epic: edEpic3.text.trim(), puid: edPuid3.text.trim(), gid: edGid3.text.trim() }
-            ]
+            gb_mode: cbGbMode.currentText, gb_unlock: cbGbUnlock.checked, gb_offline: cbGbOffline.checked, gb_port: spGbPort.value, gb_lang: edGbLang.text.trim(),
+            slots: [{ epic: edEpic0.text.trim(), puid: edPuid0.text.trim(), gid: edGid0.text.trim() }, { epic: edEpic1.text.trim(), puid: edPuid1.text.trim(), gid: edGid1.text.trim() }, { epic: edEpic2.text.trim(), puid: edPuid2.text.trim(), gid: edGid2.text.trim() }, { epic: edEpic3.text.trim(), puid: edPuid3.text.trim(), gid: edGid3.text.trim() }]
         }
         const err = backend.applyEmuCfg(slug, JSON.stringify(payload))
-        if (err && err.length > 0) showMsg("Error", err)
-        else showMsg("Applied", "Overlay settings updated.")
+        if (err && err.length > 0) showMsg(I18n.t("common.error"), err); else showMsg(I18n.t("common.ok"), I18n.tr("Overlay settings updated.", "Katman ayarları güncellendi."))
     }
-
     function parseInts(raw, minVal, label, validate) {
         const toks = raw.split(",").map(s => s.trim()).filter(Boolean), out = []
         for (let i = 0; i < toks.length; i++) {
-            if (!/^-?[0-9]+$/.test(toks[i])) { if (validate) showMsg("Invalid Value", label + ": invalid int '" + toks[i] + "'."); return null }
-            const v = parseInt(toks[i], 10)
-            if (v < minVal) { if (validate) showMsg("Invalid Value", label + ": must be >= " + minVal + "."); return null }
+            if (!/^-?[0-9]+$/.test(toks[i])) { if (validate) showMsg("Error", label + ": '" + toks[i] + "'"); return null }
+            const v = parseInt(toks[i], 10); if (v < minVal) { if (validate) showMsg("Error", label + " >= " + minVal); return null }
             out.push(v)
         }
         return out
     }
-
     function collectDict(validate) {
         const d = JSON.parse(JSON.stringify(rawObj || {}))
-        const opt = (k, val, em) => {
-            const isE = Array.isArray(val) ? val.length === 0 : (val === em || val === "" || val === null || val === undefined)
-            if (!isE) d[k] = val; else delete d[k]
-        }
-        d.name = edName.text.trim() || slug; d.players = spPlayers.value; d.vertical_2p = cbVert.checked
-        d.single_monitor_split = cbSingle.checked; d.force_16_9 = cb169.checked; d.render_w = spRw.value; d.render_h = spRh.value
-        d.stretch_wide = cbStretchWide.checked; d.lowres_600p = cb600p.checked; d.fps_limit = spFps.value; d.mangohud_af = spAf.value
-        d.vkbasalt = cbVkbasalt.checked; d.grab_cursor = cbGrab.checked; d.pause_between_starts = spPause.value / 100.0
+        const opt = (k, val, em) => { const isE = Array.isArray(val) ? val.length === 0 : (val === em || val === "" || val === null || val === undefined); if (!isE) d[k] = val; else delete d[k] }
+        d.name = edName.text.trim() || slug; d.players = spPlayers.value; d.vertical_2p = cbVert.checked; d.single_monitor_split = cbSingle.checked; d.force_16_9 = cb169.checked
+        d.render_w = spRw.value; d.render_h = spRh.value; d.stretch_wide = cbStretchWide.checked; d.lowres_600p = cb600p.checked; d.fps_limit = spFps.value
+        d.mangohud_af = spAf.value; d.vkbasalt = cbVkbasalt.checked; d.grab_cursor = cbGrab.checked; d.pause_between_starts = spPause.value / 100.0
         d.native = cbNative.checked; d.arch = cbArch.currentText || "x64"; d.proton = cbProton.editText.trim(); d.seed_prefix = edSeed.text.trim()
         d.wow64 = cbWow64.checked; d.sony_xinput = cbSony.checked; d.goldberg_mode = cbGbMode.currentText; d.goldberg_variant = cbGbVar.currentText
         d.eos_mode = cbEos.currentText; d.steam_runtime = cbSrt.currentText; d.args = edArgs.text.trim(); d.netns = cbNetns.checked
-        d.isolate_tmp = cbIsoTmp.checked; d.isolate_dbus = cbIsoDbus.checked; d.expose_wayland = cbExpWl.checked
-        d.isolate_dev = cbIsoDev.checked; d.no_overlay = cbNoOvl.checked; d.exe = edExe.text.trim(); d.gameroot = edRoot.text.trim()
-
+        d.isolate_tmp = cbIsoTmp.checked; d.isolate_dbus = cbIsoDbus.checked; d.expose_wayland = cbExpWl.checked; d.isolate_dev = cbIsoDev.checked
+        d.no_overlay = cbNoOvl.checked; d.exe = edExe.text.trim(); d.gameroot = edRoot.text.trim()
         const pmons = parseInts(edPmons.text, 0, "player_monitors", validate); if (pmons === null) return null
         const pads = parseInts(edPads.text, -1, "pads", validate); if (pads === null) return null
         opt("scaler", cbScaler.currentText, ""); opt("layout_mode", cbLayoutMode.currentText, "auto"); opt("divider_px", spDivider.value, 0)
         opt("border_color", edBcolor.text.trim(), ""); opt("player_monitors", pmons, []); opt("hide_panels", cbHidePanels.checked, false)
         opt("cpu_affinity", cbCpuAff.checked ? "auto" : "", ""); opt("nice", spNice.value, 0)
         opt("exit_chord_sec", Math.abs(spChordSec.value - 200) >= 1 ? (spChordSec.value / 100.0) : null, null)
-        opt("audio_sinks", edAudio.text.split(",").map(s => s.trim()).filter(Boolean), [])
-        opt("audio_master", cbAudioMaster.editText.trim(), ""); opt("allow_steam_input", cbAllowSteamIn.checked, false)
-        opt("goldberg_win_dir", edGbWin.text.trim(), ""); opt("goldberg_linux_dir", edGbLin.text.trim(), "")
-        opt("gse_app_path", edGseApp.text.trim(), ""); opt("coldclient_overlay_stub", cbCcStub.checked, false)
-        opt("galaxy_mode", cbGalaxy.currentText, "none"); opt("umu_gameid", edUmu.text.trim(), ""); opt("proton_verb", edVerb.text.trim(), "")
-        opt("net_backend", cbNetBackend.currentText, "auto"); opt("wm_backend", cbWm.currentText, "auto"); opt("black_backdrop", cbBackdrop.checked, false)
-        opt("wait_for_window_sec", spWaitWin.value, 0); opt("gptokeyb_profile", edGptokeyb.text.trim(), "")
-        opt("rw_gameroot", cbRwRoot.checked, false); opt("allow_handler_hooks", cbHooks.checked, false); opt("no_register", cbNoReg.checked, false)
-        opt("pads", pads, []); opt("host_ro_binds", edRo.text.split("\n").map(s => s.trim()).filter(Boolean), [])
-        opt("host_binds", edRw.text.split("\n").map(s => s.trim()).filter(Boolean), [])
+        opt("audio_sinks", edAudio.text.split(",").map(s => s.trim()).filter(Boolean), []); opt("audio_master", cbAudioMaster.editText.trim(), "")
+        opt("allow_steam_input", cbAllowSteamIn.checked, false); opt("goldberg_win_dir", edGbWin.text.trim(), ""); opt("goldberg_linux_dir", edGbLin.text.trim(), "")
+        opt("gse_app_path", edGseApp.text.trim(), ""); opt("coldclient_overlay_stub", cbCcStub.checked, false); opt("galaxy_mode", cbGalaxy.currentText, "none")
+        opt("umu_gameid", edUmu.text.trim(), ""); opt("proton_verb", edVerb.text.trim(), ""); opt("net_backend", cbNetBackend.currentText, "auto")
+        opt("wm_backend", cbWm.currentText, "auto"); opt("black_backdrop", cbBackdrop.checked, false); opt("wait_for_window_sec", spWaitWin.value, 0)
+        opt("gptokeyb_profile", edGptokeyb.text.trim(), ""); opt("rw_gameroot", cbRwRoot.checked, false); opt("allow_handler_hooks", cbHooks.checked, false)
+        opt("no_register", cbNoReg.checked, false); opt("pads", pads, [])
+        opt("host_ro_binds", edRo.text.split("\n").map(s => s.trim()).filter(Boolean), []); opt("host_binds", edRw.text.split("\n").map(s => s.trim()).filter(Boolean), [])
         if (!cbExitChord.checked) d.exit_chord = false; else delete d.exit_chord
         if (cbHidraw.currentText === "true") d.hidraw = true; else if (cbHidraw.currentText === "false") d.hidraw = false; else delete d.hidraw
         const ap = edAppid.text.trim()
-        if (ap && !/^[0-9]+$/.test(ap)) { if (validate) { showMsg("Error", "Steam AppID must be numeric."); return null } d.steam_appid = ap }
-        else d.steam_appid = ap ? parseInt(ap, 10) : null
-        const profs = edProfs.text.split(",").map(s => s.trim()).filter(Boolean)
-        if (profs.length > 0) d.profiles = profs; else delete d.profiles
-        const bMat = (rows) => {
-            const mat = []; let last = -1
-            for (let i = 0; i < 4; i++) { const t = rows[i].split(",").map(s => s.trim()).filter(Boolean); mat.push(t); if (t.length > 0) last = i }
-            return last >= 0 ? mat.slice(0, last + 1) : null
-        }
+        if (ap && !/^[0-9]+$/.test(ap)) { if (validate) { showMsg("Error", "Steam AppID must be numeric."); return null } d.steam_appid = ap } else d.steam_appid = ap ? parseInt(ap, 10) : null
+        const profs = edProfs.text.split(",").map(s => s.trim()).filter(Boolean); if (profs.length > 0) d.profiles = profs; else delete d.profiles
+        const bMat = (rows) => { const mat = []; let last = -1; for (let i = 0; i < 4; i++) { const t = rows[i].split(",").map(s => s.trim()).filter(Boolean); mat.push(t); if (t.length > 0) last = i } return last >= 0 ? mat.slice(0, last + 1) : null }
         const pkm = bMat([edKbd0.text, edKbd1.text, edKbd2.text, edKbd3.text]); if (pkm) d.player_kbd_events = pkm; else delete d.player_kbd_events
         const pmm = bMat([edMouse0.text, edMouse1.text, edMouse2.text, edMouse3.text]); if (pmm) d.player_mouse_events = pmm; else delete d.player_mouse_events
-        opt("kbd_events", edKbdLegacy.text.split(",").map(s => s.trim()).filter(Boolean), [])
-        opt("mouse_events", edMouseLegacy.text.split(",").map(s => s.trim()).filter(Boolean), [])
-        const eo = {}
-        for (let r = 0; r < envModel.count; r++) { const it = envModel.get(r); const k = String(it.envKey || "").trim(); if (k) eo[k] = String(it.envVal || "") }
-        d.env = eo
-        return d
+        opt("kbd_events", edKbdLegacy.text.split(",").map(s => s.trim()).filter(Boolean), []); opt("mouse_events", edMouseLegacy.text.split(",").map(s => s.trim()).filter(Boolean), [])
+        const eo = {}; for (let r = 0; r < envModel.count; r++) { const it = envModel.get(r); const k = String(it.envKey || "").trim(); if (k) eo[k] = String(it.envVal || "") }
+        d.env = eo; return d
     }
-
-    function hasUnsavedChanges() {
-        if (!slug) return false
-        if (jsonDirty) return true
-        const cur = collectDict(false)
-        return cur ? JSON.stringify(cur) !== loadedSnap : false
-    }
-
+    function hasUnsavedChanges() { if (!slug) return false; if (jsonDirty) return true; const cur = collectDict(false); return cur ? JSON.stringify(cur) !== loadedSnap : false }
     function saveCurrent() {
         if (!slug) return
-        let payload = ""
-        if (tabIdx === 6 && jsonDirty) payload = jsonEdit.text
-        else { const d = collectDict(true); if (!d) return; payload = JSON.stringify(d) }
-        let res = {}
-        try { res = JSON.parse(backend.saveGameJson(slug, payload) || "{}") } catch (e) { showMsg("Save Error", String(e)); return }
+        let payload = ""; if (tabIdx === 6 && jsonDirty) payload = jsonEdit.text; else { const d = collectDict(true); if (!d) return; payload = JSON.stringify(d) }
+        let res = {}; try { res = JSON.parse(backend.saveGameJson(slug, payload) || "{}") } catch (e) { showMsg("Save Error", String(e)); return }
         if (res.err) { showMsg("Save Error", res.err); return }
         loadGame(slug)
-        if (res.need_add) showMsg("Extra Step", "Run split-add " + slug + " to update overlay DLLs.")
+        if (res.need_add) showMsg(I18n.tr("DLL Update Needed", "DLL Güncellemesi Gerekli"), I18n.tr("Emulator settings changed. Run split-add to update overlay DLLs.", "Emülatör ayarları değişti. Katman DLL'lerini güncellemek için split-add çalıştırın."), true)
     }
-
-    function openPicker(kind, isDir, startUrl) {
-        pickTarget = kind
-        if (isDir) { dirDlg.currentFolder = startUrl || backend.homeUrl; dirDlg.open() }
-        else { fileDlg.currentFolder = startUrl || backend.homeUrl; fileDlg.open() }
-    }
-
     function applyScanResult(rawJson) {
-        let res = {}
-        try { res = JSON.parse(rawJson || "{}") } catch (e) { showMsg("Scan Error", String(e)); return }
-        if (!res.ok || !res.profile || !res.profile.draft) {
-            showMsg("Scan Failed", String(res.error || "Unknown scanner error."))
-            return
-        }
-        const draft = res.profile.draft
-        const signals = Array.isArray(res.profile.signals) ? res.profile.signals : []
-        const warnings = Array.isArray(res.profile.warnings) ? res.profile.warnings : []
-        const valWarnings = Array.isArray(res.validation_warnings) ? res.validation_warnings : []
-        const backends = Array.isArray(draft.backends) ? draft.backends : []
-
+        let res = {}; try { res = JSON.parse(rawJson || "{}") } catch (e) { showMsg("Scan Error", String(e)); return }
+        if (!res.ok || !res.profile || !res.profile.draft) { showMsg("Scan Failed", String(res.error || "Unknown error.")); return }
+        const draft = res.profile.draft, signals = Array.isArray(res.profile.signals) ? res.profile.signals : []
+        const warns = (Array.isArray(res.profile.warnings) ? res.profile.warnings : []).concat(Array.isArray(res.validation_warnings) ? res.validation_warnings : [])
+        const backs = Array.isArray(draft.backends) ? draft.backends.map(b => b && b.kind).filter(Boolean) : []
         if (draft.name) edName.text = String(draft.name)
         if (draft.executable) {
-            const rel = backend.exeRelativeToRoot(backend.pathToUrl(String(draft.executable)), edRoot.text)
-            try {
-                const rr = JSON.parse(rel || "{}")
-                if (!rr.err && rr.root && rr.exe) { edRoot.text = rr.root; edExe.text = rr.exe }
-                else edExe.text = String(draft.executable)
-            } catch (e) { edExe.text = String(draft.executable) }
+            try { const rr = JSON.parse(backend.exeRelativeToRoot(backend.pathToUrl(String(draft.executable)), edRoot.text) || "{}"); if (!rr.err && rr.root && rr.exe) { edRoot.text = rr.root; edExe.text = rr.exe } else edExe.text = String(draft.executable) } catch (e) { edExe.text = String(draft.executable) }
         }
-        if (draft.arch === "x64" || draft.arch === "x86") ed.setCombo(cbArch, draft.arch, "x64")
+        if (draft.arch === "x64" || draft.arch === "x86") setCombo(cbArch, draft.arch, "x64")
         cbNative.checked = (draft.engine === "native_linux")
-
-        const backendKinds = []
-        for (let i = 0; i < backends.length; i++) {
-            const k = backends[i] && backends[i].kind ? String(backends[i].kind) : ""
-            if (k && backendKinds.indexOf(k) < 0) backendKinds.push(k)
-        }
-        if (backendKinds.indexOf("steam_lan") >= 0 && cbGbMode.currentText === "none") ed.setCombo(cbGbMode, "dll", "none")
-        if (backendKinds.indexOf("eos_lan") >= 0) ed.setCombo(cbEos, "dll", "none")
-        if (backendKinds.indexOf("galaxy_lan") >= 0) ed.setCombo(cbGalaxy, "dll", "none")
-
-        let summary = "Engine: " + String(draft.engine || "unknown")
-            + "\nArch: " + String(draft.arch || "unknown")
-            + "\nExecutable: " + edExe.text
-            + "\nBackends: " + (backendKinds.length > 0 ? backendKinds.join(", ") : "none")
-            + "\nSignals: " + signals.length
-            + "\n\nReview changes and click Save to persist."
-        const allWarns = warnings.concat(valWarnings)
-        if (allWarns.length > 0) summary += "\n\nWarnings:\n- " + allWarns.join("\n- ")
-        showMsg("Folder Scan Complete", summary)
+        if (backs.indexOf("steam_lan") >= 0 && cbGbMode.currentText === "none") setCombo(cbGbMode, "dll", "none")
+        if (backs.indexOf("eos_lan") >= 0) setCombo(cbEos, "dll", "none")
+        if (backs.indexOf("galaxy_lan") >= 0) setCombo(cbGalaxy, "dll", "none")
+        let summary = "Engine: " + String(draft.engine || "unknown") + "\nArch: " + String(draft.arch || "unknown") + "\nExe: " + edExe.text + "\nBackends: " + (backs.join(", ") || "none") + "\nSignals: " + signals.length
+        if (warns.length > 0) summary += "\n\nWarnings:\n- " + warns.join("\n- ")
+        showMsg(I18n.tr("Scan Complete", "Tarama Tamamlandı"), summary)
     }
-
     function runSlugAct(label, tool, extraArgs) {
         if (!slug) return
         const args = (tool === "split-stream") ? [tool, extraArgs[0], slug, extraArgs[1]] : [tool, slug].concat(extraArgs)
@@ -336,361 +253,291 @@ Item {
     ListModel { id: envModel }
 
     ColumnLayout {
-        anchors.fill: parent; anchors.margins: 16; spacing: 10
+        anchors.fill: parent; spacing: 0
+
+        // Matching 62px header
+        Rectangle {
+            Layout.fillWidth: true; Layout.preferredHeight: 62; color: "transparent"
+            RowLayout {
+                anchors.fill: parent; anchors.leftMargin: 20; anchors.rightMargin: 24; spacing: 8
+                SgButton { variant: "ghost"; iconName: "library"; tipText: I18n.t("nav.library"); onClicked: ed.rootWin.switchPage(0) }
+                SgComboBox { id: gameCombo; Layout.preferredWidth: Math.min(260, Math.max(140, ed.width * 0.25)); model: ed.gameModel; textRole: "displayLabel"; onActivated: (idx) => { const sg = ed.gameModel.slugAt(idx); if (sg && sg !== ed.slug) ed.loadGame(sg) } }
+                Item { Layout.fillWidth: true }
+                SgButton { iconName: "scan"; text: ed.width >= 900 ? I18n.t("common.scan_folder") : ""; tipText: I18n.t("common.scan_folder"); enabled: ed.slug.length > 0; onClicked: ed.openPicker("scan", "dir", edRoot.text ? backend.pathToUrl(edRoot.text) : backend.homeUrl, "") }
+                SgButton { iconName: "refresh"; text: ed.width >= 1020 ? I18n.t("common.reload") : ""; tipText: I18n.t("common.reload"); onClicked: ed.loadGame(ed.slug) }
+                SgButton {
+                    text: I18n.tr("Actions ▾", "İşlemler ▾"); onClicked: actionsMenu.open()
+                    Basic.Menu {
+                        id: actionsMenu; y: parent.height
+                        background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusMd }
+                        Basic.MenuItem { text: "Refresh Shortcut"; onTriggered: ed.runSlugAct("split-register", "split-register", []) }
+                        Basic.MenuItem { text: "Add Steam Shortcut"; onTriggered: ed.runSlugAct("split-steam-shortcut", "split-steam-shortcut", []) }
+                        Basic.MenuItem { text: "Upgrade Game"; onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--no-context"]) }
+                        Basic.MenuItem { text: "Upgrade (--force)"; onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--force", "--no-context"]) }
+                        Basic.MenuItem { text: "Run Checks"; onTriggered: ed.runSlugAct("split-update", "split-update", []) }
+                        Basic.MenuItem { text: "Prepare Stream P1"; onTriggered: ed.runSlugAct("split-stream", "split-stream", ["--prepare", "1"]) }
+                        Basic.MenuItem { text: "Export Recipe ZIP…"; onTriggered: { if (ed.slug) ed.openPicker("export_recipe", "save", backend.homeUrl, "ZIP (*.zip)") } }
+                    }
+                }
+                SgButton { variant: "primary"; text: I18n.t("common.save"); enabled: ed.slug.length > 0; onClicked: ed.saveCurrent() }
+            }
+            Rectangle { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; height: 1; color: Theme.border }
+        }
+
+        // Narrow horizontal nav pills
+        Flow {
+            visible: !ed.wideNav; Layout.fillWidth: true; Layout.leftMargin: 18; Layout.rightMargin: 18; Layout.topMargin: 10; spacing: 6
+            Repeater {
+                model: ed.navItems
+                delegate: SgButton { required property var modelData; implicitHeight: 28; variant: ed.tabIdx === modelData.idx ? "secondary" : "ghost"; checked: ed.tabIdx === modelData.idx; text: modelData.label; onClicked: ed.tabIdx = modelData.idx }
+            }
+        }
+
         RowLayout {
-            Layout.fillWidth: true; spacing: 8
-            Text { text: "Game Settings:"; color: "#f2f4fa"; font.pixelSize: 17; font.bold: true }
-            Controls.ComboBox {
-                id: gameCombo; Layout.preferredWidth: 260
-                model: ed.gameModel; textRole: "displayLabel"
-                onActivated: (idx) => { const sg = ed.gameModel.slugAt(idx); if (sg && sg !== ed.slug) ed.loadGame(sg) }
-            }
-            Item { Layout.fillWidth: true }
-            Controls.Button { text: "Scan Folder"; enabled: ed.slug.length > 0; onClicked: { scanDirDlg.currentFolder = edRoot.text ? backend.pathToUrl(edRoot.text) : backend.homeUrl; scanDirDlg.open() } }
-            Controls.Button { text: "Reload"; onClicked: ed.loadGame(ed.slug) }
-            Controls.Button {
-                text: "Actions ▾"; onClicked: actionsMenu.open()
-                Controls.Menu {
-                    id: actionsMenu; y: parent.height
-                    Controls.MenuItem { text: "Refresh Shortcut (split-register)"; onTriggered: ed.runSlugAct("split-register", "split-register", []) }
-                    Controls.MenuItem { text: "Refresh Shortcut (--no-desktop)"; onTriggered: ed.runSlugAct("split-register", "split-register", ["--no-desktop"]) }
-                    Controls.MenuItem { text: "Add Steam Shortcut"; onTriggered: ed.runSlugAct("split-steam-shortcut", "split-steam-shortcut", []) }
-                    Controls.MenuItem { text: "Add Steam Shortcut (--force)"; onTriggered: ed.runSlugAct("split-steam-shortcut", "split-steam-shortcut", ["--force"]) }
-                    Controls.MenuItem { text: "Upgrade Game"; onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--no-context"]) }
-                    Controls.MenuItem { text: "Upgrade Game (--force)"; onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--force", "--no-context"]) }
-                    Controls.MenuItem { text: "Run Checks (split-update)"; onTriggered: ed.runSlugAct("split-update", "split-update", []) }
-                    Controls.MenuItem { text: "Prepare Stream P1"; onTriggered: ed.runSlugAct("split-stream", "split-stream", ["--prepare", "1"]) }
-                    Controls.MenuSeparator {}
-                    Controls.MenuItem { text: "Export Portable Recipe ZIP..."; onTriggered: { if (ed.slug) { exportRecipeDlg.currentFolder = backend.homeUrl; exportRecipeDlg.open() } } }
-                }
-            }
-            Controls.Button { text: "Save"; highlighted: true; enabled: ed.slug.length > 0; onClicked: ed.saveCurrent() }
-        }
+            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 0
 
-        Rectangle {
-            visible: ed.isRunning; Layout.fillWidth: true; Layout.preferredHeight: 28; radius: 10
-            color: "#382c12"; border.width: 1; border.color: "#594419"
-            Text { anchors.centerIn: parent; text: "Warning: Game is running. Changes apply next launch."; color: "#fbbf24"; font.pixelSize: 11; font.bold: true }
-        }
-
-        Controls.TabBar {
-            Layout.fillWidth: true; currentIndex: ed.tabIdx; onCurrentIndexChanged: ed.tabIdx = currentIndex
-            Controls.TabButton { text: "Display & Perf" }
-            Controls.TabButton { text: "Runner & Emu" }
-            Controls.TabButton { text: "Isolation & Paths" }
-            Controls.TabButton { text: "Input (KBM)" }
-            Controls.TabButton { text: "Identity & DLC" }
-            Controls.TabButton { text: "Env" }
-            Controls.TabButton { text: "Raw JSON" }
-        }
-
-        Rectangle {
-            Layout.fillWidth: true; Layout.fillHeight: true; radius: 8
-            color: pal.side; border.width: 1; border.color: pal.border; clip: true
-
-            StackLayout {
-                anchors.fill: parent; currentIndex: ed.tabIdx
-
-                // 0: Display & Perf
-                Controls.ScrollView {
-                    contentWidth: availableWidth; clip: true
-                    GridLayout {
-                        width: parent.width - 32; x: 16; y: 14; columns: 2; columnSpacing: 14; rowSpacing: 8
-                        Controls.Label { text: "Game Name:" }
-Controls.TextField { id: edName; Layout.fillWidth: true }
-                        Controls.Label { text: "Default Players:" }
-Controls.SpinBox { id: spPlayers; from: 1; to: 4 }
-                        Item {}
-Controls.CheckBox { id: cbVert; text: "Split 2P side-by-side (vertical_2p)" }
-                        Item {}
-Controls.CheckBox { id: cbSingle; text: "Force single-monitor split (single_monitor_split)" }
-                        Item {}
-Controls.CheckBox { id: cb169; text: "Force 16:9 aspect (force_16_9)" }
-                        Controls.Label { text: "Render Resolution:" }
-RowLayout { spacing: 6; Controls.SpinBox { id: spRw; from: 320; to: 7680; editable: true } Controls.Label { text: "x" } Controls.SpinBox { id: spRh; from: 240; to: 4320; editable: true } }
-                        Controls.Label { text: "Gamescope Scaler:" }
-Controls.ComboBox { id: cbScaler; model: ["", "fit", "stretch", "fill", "integer"] }
-                        Item {}
-Controls.CheckBox { id: cbStretchWide; text: "Stretch ultrawide panels (stretch_wide)" }
-                        Item {}
-Controls.CheckBox { id: cb600p; text: "Render sub-540p windows at 600p (lowres_600p)" }
-                        Controls.Label { text: "FPS Limit (0=off):" }
-Controls.SpinBox { id: spFps; from: 0; to: 360; editable: true }
-                        Controls.Label { text: "MangoHud AF:" }
-Controls.SpinBox { id: spAf; from: 0; to: 16 }
-                        Item {}
-Controls.CheckBox { id: cbVkbasalt; text: "Enable vkBasalt (vkbasalt)" }
-                        Item {}
-Controls.CheckBox { id: cbGrab; text: "Grab mouse cursor (grab_cursor)" }
-                        Controls.Label { text: "Launch Delay (s):" }
-Controls.SpinBox { id: spPause; from: 0; to: 1500; stepSize: 25; textFromValue: (v) => (v / 100.0).toFixed(2); valueFromText: (t) => Math.round((parseFloat(t) || 0) * 100) }
-                        Controls.Label { text: "3P Layout Mode:" }
-Controls.ComboBox { id: cbLayoutMode; model: ["auto", "3x1", "1x3"] }
-                        Controls.Label { text: "Divider Gap (px):" }
-Controls.SpinBox { id: spDivider; from: 0; to: 16 }
-                        Controls.Label { text: "Border Color:" }
-Controls.TextField { id: edBcolor; placeholderText: "#000000"; Layout.preferredWidth: 180 }
-                        Controls.Label { text: "Player Monitors:" }
-Controls.TextField { id: edPmons; placeholderText: "e.g. 0, 1"; Layout.fillWidth: true }
-                        Controls.Label { text: "Per-Player Audio:" }
-                        RowLayout {
-                            Layout.fillWidth: true; spacing: 5
-                            Controls.TextField { id: edAudio; Layout.fillWidth: true; placeholderText: "left, right or null, null" }
-                            Controls.Button { text: "L/R"; onClicked: edAudio.text = "left, right" }
-                            Controls.Button { text: "null x2"; onClicked: edAudio.text = "null, null" }
-                            Controls.Button { text: "Append"; onClicked: { const s = cbAudioMaster.editText.trim(); if (s) { const a = edAudio.text.split(",").map(x => x.trim()).filter(Boolean); a.push(s); edAudio.text = a.join(", ") } } }
+            // Left sub-nav rail
+            Rectangle {
+                visible: ed.wideNav; Layout.preferredWidth: 204; Layout.fillHeight: true; color: Theme.isDark ? Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.50) : Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.65)
+                Rectangle { anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 1; color: Theme.border }
+                ColumnLayout {
+                    anchors.fill: parent; anchors.margins: 14; spacing: 4
+                    Repeater {
+                        model: ed.navItems
+                        delegate: Rectangle {
+                            id: snItem; required property var modelData; readonly property bool active: ed.tabIdx === modelData.idx
+                            Layout.fillWidth: true; Layout.preferredHeight: 36; radius: Theme.radiusMd
+                            color: active ? Theme.accentSoft : (snMa.containsMouse ? Theme.hover : "transparent")
+                            border.width: active ? 1 : 0; border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.28)
+                            Text { anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: 12; anchors.right: parent.right; anchors.rightMargin: 10; text: snItem.modelData.label; color: snItem.active ? Theme.accent : (snMa.containsMouse ? Theme.text : Theme.textMuted); font.pixelSize: Theme.fontSm; font.weight: snItem.active ? Font.DemiBold : Font.Medium; elide: Text.ElideRight }
+                            MouseArea { id: snMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: ed.tabIdx = snItem.modelData.idx }
                         }
-                        Controls.Label { text: "Audio Master Sink:" }
-                        RowLayout { Layout.fillWidth: true; spacing: 5; Controls.ComboBox { id: cbAudioMaster; editable: true; Layout.fillWidth: true; model: [""].concat(ed.sinksList.map(x => x.name)) } Controls.Button { text: "Refresh"; onClicked: backend.refreshEditorAux() } }
-                        Item {}
-Controls.CheckBox { id: cbHidePanels; text: "Auto-hide KDE panels (hide_panels)" }
-                        Item {}
-Controls.CheckBox { id: cbCpuAff; text: "Split CPU cores evenly (cpu_affinity=auto)" }
-                        Controls.Label { text: "Process Nice:" }
-Controls.SpinBox { id: spNice; from: 0; to: 19 }
-                        Item {}
-Controls.CheckBox { id: cbExitChord; text: "Hold Start+Select to stop game (exit_chord)" }
-                        Controls.Label { text: "Exit Chord Hold (s):" }
-Controls.SpinBox { id: spChordSec; from: 80; to: 1000; stepSize: 20; textFromValue: (v) => (v / 100.0).toFixed(2); valueFromText: (t) => Math.round((parseFloat(t) || 2.0) * 100) }
                     }
+                    Item { Layout.fillHeight: true }
                 }
+            }
 
-                // 1: Runner & Emu
-                Controls.ScrollView {
-                    contentWidth: availableWidth; clip: true
-                    GridLayout {
-                        width: parent.width - 32; x: 16; y: 14; columns: 2; columnSpacing: 14; rowSpacing: 8
-                        Item {}
-Controls.CheckBox { id: cbNative; text: "Native Linux game (native)" }
-                        Controls.Label { text: "Architecture:" }
-Controls.ComboBox { id: cbArch; model: ["x64", "x86", "ARM64"] }
-                        Controls.Label { text: "Proton Version:" }
-RowLayout { Layout.fillWidth: true; spacing: 6; Controls.ComboBox { id: cbProton; editable: true; Layout.fillWidth: true; model: ed.runnersList } Controls.Button { text: "Browse..."; onClicked: ed.openPicker("proton", true, backend.runnersUrl) } }
-                        Controls.Label { text: "Seed Prefix:" }
-PathField { id: edSeed; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("seed", true, backend.homeUrl) }
-                        Item {}
-Controls.CheckBox { id: cbWow64; text: "PROTON_USE_WOW64=1 (wow64)" }
-                        Item {}
-Controls.CheckBox { id: cbSony; text: "PROTON_SONY_HIDRAW_XINPUT=1 (sony_xinput)" }
-                        Controls.Label { text: "Hidraw Mode:" }
-Controls.ComboBox { id: cbHidraw; model: ["auto", "true", "false"] }
-                        Item {}
-Controls.CheckBox { id: cbAllowSteamIn; text: "Allow Steam virtual controllers (allow_steam_input)" }
-                        Controls.Label { text: "Steam AppID:" }
-Controls.TextField { id: edAppid; placeholderText: "e.g. 934700"; Layout.preferredWidth: 180 }
-                        Controls.Label { text: "Goldberg Mode:" }
-Controls.ComboBox { id: cbGbMode; model: ["none", "dll", "steamclient"] }
-                        Controls.Label { text: "Goldberg Variant:" }
-Controls.ComboBox { id: cbGbVar; model: ["experimental", "regular"] }
-                        Controls.Label { text: "Goldberg Win Dir:" }
-PathField { id: edGbWin; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("gb_win", true, backend.goldbergUrl) }
-                        Controls.Label { text: "Goldberg Linux Dir:" }
-PathField { id: edGbLin; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("gb_lin", true, backend.goldbergUrl) }
-                        Controls.Label { text: "GSE App Path:" }
-PathField { id: edGseApp; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("gse_app", true, backend.homeUrl) }
-                        Item {}
-Controls.CheckBox { id: cbCcStub; text: "ForceInjectGameOverlayRenderer=1 (coldclient_overlay_stub)" }
-                        Controls.Label { text: "EOS Mode:" }
-Controls.ComboBox { id: cbEos; model: ["none", "dll"] }
-                        Controls.Label { text: "GOG Galaxy Mode:" }
-Controls.ComboBox { id: cbGalaxy; model: ["none", "dll"] }
-                        Controls.Label { text: "Steam Runtime:" }
-Controls.ComboBox { id: cbSrt; model: ["auto", "none", "scout", "soldier", "sniper", "4"] }
-                        Controls.Label { text: "UMU GameID:" }
-Controls.TextField { id: edUmu; Layout.fillWidth: true }
-                        Controls.Label { text: "Proton Verb:" }
-Controls.TextField { id: edVerb; Layout.fillWidth: true }
-                        Controls.Label { text: "Game Args:" }
-Controls.TextField { id: edArgs; Layout.fillWidth: true }
-                    }
-                }
+            // Centered content area (maxWidth: 840px)
+            Basic.ScrollView {
+                id: editorpageScroll1
+                Layout.fillWidth: true; Layout.fillHeight: true; contentWidth: availableWidth; clip: true
+                Basic.ScrollBar.vertical.policy: Basic.ScrollBar.AsNeeded; Basic.ScrollBar.horizontal.policy: Basic.ScrollBar.AlwaysOff
+                Binding { target: editorpageScroll1.contentItem; property: "boundsBehavior"; value: Flickable.StopAtBounds; when: editorpageScroll1.contentItem !== null && editorpageScroll1.contentItem.hasOwnProperty("boundsBehavior") }
 
-                // 2: Isolation & Paths
-                Controls.ScrollView {
-                    contentWidth: availableWidth; clip: true
-                    GridLayout {
-                        width: parent.width - 32; x: 16; y: 14; columns: 2; columnSpacing: 14; rowSpacing: 8
-                        Item {}
-Controls.CheckBox { id: cbNetns; text: "Virtual LAN isolation (netns)" }
-                        Controls.Label { text: "Network Backend:" }
-Controls.ComboBox { id: cbNetBackend; model: ["auto", "netns", "pasta", "none"] }
-                        Controls.Label { text: "Window Manager:" }
-Controls.ComboBox { id: cbWm; model: ["auto", "kwin", "hyprland", "niri"] }
-                        Item {}
-Controls.CheckBox { id: cbBackdrop; text: "Black backdrop / divider curtain (black_backdrop)" }
-                        Controls.Label { text: "Sequential Wait (s):" }
-Controls.SpinBox { id: spWaitWin; from: 0; to: 60 }
-                        Controls.Label { text: "gptokeyb Profile:" }
-PathField { id: edGptokeyb; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("gptokeyb", false, backend.homeUrl) }
-                        Item {}
-Controls.CheckBox { id: cbIsoTmp; text: "Isolate /tmp (isolate_tmp)" }
-                        Item {}
-Controls.CheckBox { id: cbIsoDbus; text: "Isolate D-Bus (isolate_dbus)" }
-                        Item {}
-Controls.CheckBox { id: cbExpWl; text: "Expose Wayland (expose_wayland)" }
-                        Item {}
-Controls.CheckBox { id: cbIsoDev; text: "Minimal /dev (isolate_dev)" }
-                        Item {}
-Controls.CheckBox { id: cbNoOvl; text: "Disable fuse-overlayfs (no_overlay)" }
-                        Item {}
-Controls.CheckBox { id: cbRwRoot; text: "Read-write gameroot when no_overlay=true (rw_gameroot)" }
-                        Item {}
-Controls.CheckBox { id: cbHooks; text: "Allow handler hooks (allow_handler_hooks)" }
-                        Item {}
-Controls.CheckBox { id: cbNoReg; text: "Skip shortcut registration (no_register)" }
-                        Controls.Label { text: "Profiles:" }
-Controls.TextField { id: edProfs; Layout.fillWidth: true }
-                        Controls.Label { text: "Default Pads:" }
-Controls.TextField { id: edPads; Layout.fillWidth: true }
-                        Controls.Label { text: "EXE (relative):" }
-PathField { id: edExe; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("exe", false, edRoot.text ? backend.pathToUrl(edRoot.text) : backend.homeUrl) }
-                        Controls.Label { text: "Game Root Dir:" }
-PathField { id: edRoot; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("root", true, backend.homeUrl) }
-                        Controls.Label { text: "Read-Only Binds:" }
-Controls.TextArea { id: edRo; Layout.fillWidth: true; Layout.preferredHeight: 68; font.family: "monospace"; background: Rectangle { color: "#0d0f14"; radius: 6; border.width: 1; border.color: pal.border } }
-                        Controls.Label { text: "Read-Write Binds:" }
-Controls.TextArea { id: edRw; Layout.fillWidth: true; Layout.preferredHeight: 68; font.family: "monospace"; background: Rectangle { color: "#0d0f14"; radius: 6; border.width: 1; border.color: pal.border } }
-                    }
-                }
-
-                // 3: Input (KBM)
                 Item {
-                    id: kbmTab; property int selKbmRow: -1
+                    width: parent.width
+                    implicitHeight: edCol.implicitHeight + 52
+
                     ColumnLayout {
-                        anchors.fill: parent; anchors.margins: 14; spacing: 8
+                        id: edCol
+                        width: Math.min(840, Math.max(300, parent.width - 48))
+                        x: Math.max(24, Math.round((parent.width - width) / 2))
+                        y: 22
+                        spacing: 20
+
                         Rectangle {
-                            visible: !backend.hasGsEvdev; Layout.fillWidth: true; Layout.preferredHeight: 30; radius: 10
-                            color: "#382c12"; border.width: 1; border.color: "#594419"
-                            Text { anchors.centerIn: parent; text: "No --evdev gamescope binary found. Place gamescope-kbm in ~/.local/bin/gamescope-kbm."; color: "#fbbf24"; font.pixelSize: 11; font.bold: true }
+                            visible: ed.isRunning; Layout.fillWidth: true; Layout.preferredHeight: 34; radius: Theme.radiusMd
+                            color: Theme.warnSoft; border.width: 1; border.color: Theme.warn
+                            Text { anchors.centerIn: parent; text: I18n.tr("Game is running. Changes apply on next launch.", "Oyun çalışıyor. Değişiklikler sonraki açılışta uygulanır."); color: Theme.warn; font.pixelSize: Theme.fontSm }
                         }
-                        RowLayout { Layout.fillWidth: true; Controls.Label { text: "Detected Keyboards & Mice:" } Item { Layout.fillWidth: true } Controls.Button { text: "Refresh Devices"; onClicked: backend.refreshEditorAux() } }
-                        Rectangle {
-                            Layout.fillWidth: true; Layout.preferredHeight: 150; radius: 8; color: pal.bar; border.width: 1; border.color: pal.border; clip: true
-                            ListView {
-                                anchors.fill: parent; clip: true; model: ed.kbmList
-                                delegate: Rectangle {
-                                    required property int index; required property var modelData
-                                    width: ListView.view.width; height: 28
-                                    color: kbmTab.selKbmRow === index ? pal.btn : (index % 2 === 1 ? pal.card : pal.bar)
-                                    MouseArea { anchors.fill: parent; onClicked: kbmTab.selKbmRow = index }
-                                    RowLayout {
-                                        anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
-                                        Text { Layout.preferredWidth: 60; text: modelData.kind; color: pal.txt; font.pixelSize: 12 }
-                                        Text { Layout.preferredWidth: 160; text: modelData.event; color: pal.txt; font.pixelSize: 12 }
-                                        Text { Layout.fillWidth: true; text: modelData.name; color: pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+
+                        // TAB 0: Display & Perf
+                        ColumnLayout {
+                            visible: ed.tabIdx === 0; Layout.fillWidth: true; spacing: 20
+                            SgSection {
+                                title: I18n.tr("General & Screen", "Genel ve Ekran")
+                                SgSettingRow { label: I18n.tr("Game Name", "Oyun Adı"); helpText: I18n.tr("Display name shown in Library.", "Kütüphanede görünen oyun adı."); SgTextField { id: edName; Layout.fillWidth: true } }
+                                SgSettingRow { label: I18n.tr("Default Players", "Oyuncu Sayısı"); helpText: I18n.tr("Default player count (1–4).", "Varsayılan oyuncu sayısı (1–4)."); SgSpinBox { id: spPlayers; from: 1; to: 4 } }
+                                SgSettingRow { label: I18n.tr("Side-by-side 2P", "Yan yana 2P"); helpKey: "vertical_2p"; SgSwitch { id: cbVert; text: "vertical_2p" } }
+                                SgSettingRow { label: I18n.tr("Single monitor", "Tek monitör"); helpKey: "single_monitor_split"; SgSwitch { id: cbSingle; text: "single_monitor_split" } }
+                                SgSettingRow { label: I18n.tr("Render Resolution", "Render Çözünürlüğü"); helpKey: "render_res"; SgSpinBox { id: spRw; from: 320; to: 7680; editable: true } Text { text: "×"; color: Theme.textMuted } SgSpinBox { id: spRh; from: 240; to: 4320; editable: true } }
+                                SgSettingRow { label: I18n.tr("FPS Limit", "FPS Sınırı"); helpKey: "fps_limit"; SgSpinBox { id: spFps; from: 0; to: 360; editable: true } }
+                                SgSettingRow { label: I18n.tr("Scaler", "Ölçekleyici"); helpKey: "scaler"; SgComboBox { id: cbScaler; model: ["", "fit", "stretch", "fill", "integer"] } }
+                                SgSettingRow { label: "16:9"; helpKey: "force_16_9"; SgSwitch { id: cb169; text: "force_16_9" } }
+                            }
+                            SgSection {
+                                title: I18n.tr("Audio & Timing", "Ses ve Zamanlama")
+                                SgSettingRow { label: "audio_sinks"; helpKey: "audio_sinks"; SgTextField { id: edAudio; Layout.fillWidth: true; placeholderText: "left, right" } SgButton { text: "L/R"; onClicked: edAudio.text = "left, right" } SgButton { text: "null×2"; onClicked: edAudio.text = "null, null" } }
+                                SgSettingRow { label: "audio_master"; helpKey: "audio_master"; SgComboBox { id: cbAudioMaster; editable: true; Layout.fillWidth: true; model: [""].concat(ed.sinksList.map(x => x.name)) } SgButton { iconName: "refresh"; onClicked: backend.refreshEditorAux() } }
+                                SgSettingRow { label: I18n.tr("Launch Delay (s)", "Açılış Gecikmesi (sn)"); helpKey: "pause_between_starts"; SgSpinBox { id: spPause; from: 0; to: 1500; stepSize: 25; textFromValue: (v) => (v / 100.0).toFixed(2); valueFromText: (t) => Math.round((parseFloat(t) || 0) * 100) } }
+                                SgSettingRow { label: "exit_chord"; helpKey: "exit_chord"; SgSwitch { id: cbExitChord; text: "Start + Select" } }
+                                SgSettingRow { label: "exit_chord_sec"; helpKey: "exit_chord_sec"; SgSpinBox { id: spChordSec; from: 80; to: 1000; stepSize: 20; textFromValue: (v) => (v / 100.0).toFixed(2); valueFromText: (t) => Math.round((parseFloat(t) || 2.0) * 100) } }
+                            }
+                            SgSection {
+                                title: I18n.tr("Advanced Tuning", "İnce Ayarlar")
+                                SgSettingRow { label: "stretch_wide"; helpKey: "stretch_wide"; SgSwitch { id: cbStretchWide; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "lowres_600p"; helpKey: "lowres_600p"; SgSwitch { id: cb600p; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "MangoHud AF"; helpKey: "mangohud_af"; SgSpinBox { id: spAf; from: 0; to: 16 } }
+                                SgSettingRow { label: "vkBasalt"; helpKey: "vkbasalt"; SgSwitch { id: cbVkbasalt; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "grab_cursor"; helpKey: "grab_cursor"; SgSwitch { id: cbGrab; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: I18n.tr("3P Layout", "3P Düzen"); helpKey: "layout_mode"; SgComboBox { id: cbLayoutMode; model: ["auto", "3x1", "1x3"] } }
+                                SgSettingRow { label: I18n.tr("Divider (px)", "Ayırıcı (px)"); helpKey: "divider_px"; SgSpinBox { id: spDivider; from: 0; to: 16 } }
+                                SgSettingRow { label: I18n.tr("Border Color", "Kenar Rengi"); helpKey: "border_color"; SgTextField { id: edBcolor; placeholderText: "#111214"; Layout.preferredWidth: 160 } }
+                                SgSettingRow { label: "player_monitors"; helpKey: "player_monitors"; SgTextField { id: edPmons; placeholderText: "0, 1"; Layout.fillWidth: true } }
+                                SgSettingRow { label: "hide_panels"; helpKey: "hide_panels"; SgSwitch { id: cbHidePanels; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "cpu_affinity"; helpKey: "cpu_affinity"; SgSwitch { id: cbCpuAff; text: "auto" } }
+                                SgSettingRow { label: "nice"; helpKey: "nice"; SgSpinBox { id: spNice; from: 0; to: 19 } }
+                            }
+                        }
+
+                        // TAB 1: Runner & Emu
+                        ColumnLayout {
+                            visible: ed.tabIdx === 1; Layout.fillWidth: true; spacing: 20
+                            SgSection {
+                                title: I18n.tr("Runner", "Çalıştırıcı")
+                                SgSettingRow { label: I18n.tr("Native Linux", "Yerel Linux"); helpKey: "native"; SgSwitch { id: cbNative; text: "native" } }
+                                SgSettingRow { label: I18n.tr("Arch", "Mimari"); helpKey: "arch"; SgComboBox { id: cbArch; model: ["x64", "x86", "ARM64"] } }
+                                SgSettingRow { label: "Proton"; helpKey: "proton"; SgComboBox { id: cbProton; editable: true; Layout.fillWidth: true; model: ed.runnersList } SgButton { text: I18n.t("common.browse"); onClicked: ed.openPicker("proton", "dir", backend.runnersUrl, "") } }
+                                SgSettingRow { label: "seed_prefix"; helpKey: "seed_prefix"; PathField { id: edSeed; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("seed", "dir", backend.homeUrl, "") } }
+                                SgSettingRow { label: "Steam Runtime"; helpKey: "steam_runtime"; SgComboBox { id: cbSrt; model: ["auto", "none", "scout", "soldier", "sniper", "4"] } }
+                                SgSettingRow { label: "UMU GameID"; helpKey: "umu_gameid"; SgTextField { id: edUmu; Layout.fillWidth: true } }
+                                SgSettingRow { label: "proton_verb"; helpKey: "proton_verb"; SgTextField { id: edVerb; Layout.fillWidth: true } }
+                                SgSettingRow { label: "Game Args"; helpText: I18n.tr("Extra command-line arguments passed to the game.", "Oyun dosyasına iletilen ek parametreler."); SgTextField { id: edArgs; Layout.fillWidth: true } }
+                            }
+                            SgSection {
+                                title: I18n.tr("Controllers", "Kontrolcü Uyumluluğu")
+                                SgSettingRow { label: "WOW64"; helpKey: "wow64"; SgSwitch { id: cbWow64; text: "PROTON_USE_WOW64=1" } }
+                                SgSettingRow { label: "sony_xinput"; helpKey: "sony_xinput"; SgSwitch { id: cbSony; text: "PROTON_SONY_HIDRAW_XINPUT=1" } }
+                                SgSettingRow { label: "hidraw"; helpKey: "hidraw"; SgComboBox { id: cbHidraw; model: ["auto", "true", "false"] } }
+                                SgSettingRow { label: "allow_steam_input"; helpKey: "allow_steam_input"; SgSwitch { id: cbAllowSteamIn; text: I18n.tr("Enabled", "Açık") } }
+                            }
+                            SgSection {
+                                title: I18n.tr("LAN Emulators", "LAN Emülatörleri")
+                                SgSettingRow { label: "Steam AppID"; helpKey: "steam_appid"; SgTextField { id: edAppid; placeholderText: "934700"; Layout.preferredWidth: 180 } }
+                                SgSettingRow { label: "Goldberg Mode"; helpKey: "goldberg_mode"; SgComboBox { id: cbGbMode; model: ["none", "dll", "steamclient"] } }
+                                SgSettingRow { label: "Goldberg Variant"; helpKey: "goldberg_variant"; SgComboBox { id: cbGbVar; model: ["experimental", "regular"] } }
+                                SgSettingRow { label: "Goldberg Win"; helpKey: "goldberg_win_dir"; PathField { id: edGbWin; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("gb_win", "dir", backend.goldbergUrl, "") } }
+                                SgSettingRow { label: "Goldberg Linux"; helpKey: "goldberg_linux_dir"; PathField { id: edGbLin; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("gb_lin", "dir", backend.goldbergUrl, "") } }
+                                SgSettingRow { label: "gse_app_path"; helpKey: "gse_app_path"; PathField { id: edGseApp; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("gse_app", "dir", backend.homeUrl, "") } }
+                                SgSettingRow { label: "coldclient_overlay"; helpKey: "coldclient_overlay_stub"; SgSwitch { id: cbCcStub; text: "ForceInjectGameOverlayRenderer=1" } }
+                                SgSettingRow { label: "EOS Mode"; helpKey: "eos_mode"; SgComboBox { id: cbEos; model: ["none", "dll"] } }
+                                SgSettingRow { label: "Galaxy Mode"; helpKey: "galaxy_mode"; SgComboBox { id: cbGalaxy; model: ["none", "dll"] } }
+                            }
+                        }
+
+                        // TAB 2: Isolation & Paths
+                        ColumnLayout {
+                            visible: ed.tabIdx === 2; Layout.fillWidth: true; spacing: 20
+                            SgSection {
+                                title: I18n.tr("Network & Sandbox", "Ağ ve İzolasyon")
+                                SgSettingRow { label: "netns"; helpKey: "netns"; SgSwitch { id: cbNetns; text: I18n.tr("Virtual LAN isolation", "Sanal LAN izolasyonu") } }
+                                SgSettingRow { label: "Net Backend"; helpKey: "net_backend"; SgComboBox { id: cbNetBackend; model: ["auto", "netns", "pasta", "none"] } }
+                                SgSettingRow { label: "WM Backend"; helpKey: "wm_backend"; SgComboBox { id: cbWm; model: ["auto", "kwin", "hyprland", "niri"] } }
+                                SgSettingRow { label: "black_backdrop"; helpKey: "black_backdrop"; SgSwitch { id: cbBackdrop; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "wait_for_window_sec"; helpKey: "wait_for_window_sec"; SgSpinBox { id: spWaitWin; from: 0; to: 60 } }
+                                SgSettingRow { label: "isolate_tmp"; helpKey: "isolate_tmp"; SgSwitch { id: cbIsoTmp; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "isolate_dbus"; helpKey: "isolate_dbus"; SgSwitch { id: cbIsoDbus; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "expose_wayland"; helpKey: "expose_wayland"; SgSwitch { id: cbExpWl; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "isolate_dev"; helpKey: "isolate_dev"; SgSwitch { id: cbIsoDev; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "no_overlay"; helpKey: "no_overlay"; SgSwitch { id: cbNoOvl; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "rw_gameroot"; helpKey: "rw_gameroot"; SgSwitch { id: cbRwRoot; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "allow_handler_hooks"; helpKey: "allow_handler_hooks"; SgSwitch { id: cbHooks; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "no_register"; helpKey: "no_register"; SgSwitch { id: cbNoReg; text: I18n.tr("Enabled", "Açık") } }
+                            }
+                            SgSection {
+                                title: I18n.tr("Paths & Binds", "Dosya Yolları ve Bağlamalar")
+                                SgSettingRow { label: "profiles"; helpText: I18n.tr("Comma-separated player profile folder names.", "Virgülle ayrılmış oyuncu profil adları."); SgTextField { id: edProfs; Layout.fillWidth: true } }
+                                SgSettingRow { label: "pads"; helpText: I18n.tr("Default controller indices (e.g. 0, 1).", "Varsayılan kontrolcü sırası (ör. 0, 1)."); SgTextField { id: edPads; Layout.fillWidth: true } }
+                                SgSettingRow { label: "gptokeyb_profile"; helpKey: "gptokeyb_profile"; PathField { id: edGptokeyb; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("gptokeyb", "open", backend.homeUrl, "") } }
+                                SgSettingRow { label: "EXE (relative)"; helpText: I18n.tr("Executable relative to gameroot.", "gameroot klasörüne göre çalıştırılabilir dosya."); PathField { id: edExe; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("exe", "open", edRoot.text ? backend.pathToUrl(edRoot.text) : backend.homeUrl, "") } }
+                                SgSettingRow { label: "gameroot"; helpText: I18n.tr("Game installation folder.", "Oyunun kurulu olduğu ana klasör."); PathField { id: edRoot; Layout.fillWidth: true; onBrowseClicked: ed.openPicker("root", "dir", backend.homeUrl, "") } }
+                                SgSettingRow { label: "host_ro_binds"; helpText: I18n.tr("Read-only bind mounts (one path per line).", "Salt-okunur bağlamalar (satır başına bir yol)."); Basic.TextArea { id: edRo; Layout.fillWidth: true; Layout.preferredHeight: 68; color: Theme.text; font.family: Theme.monoFamily; font.pixelSize: Theme.fontXs; background: Rectangle { color: Theme.bg; radius: Theme.radiusMd; border.width: 1; border.color: Theme.border } } }
+                                SgSettingRow { label: "host_binds"; helpText: I18n.tr("Read-write bind mounts (one path per line).", "Yazılabilir bağlamalar (satır başına bir yol)."); Basic.TextArea { id: edRw; Layout.fillWidth: true; Layout.preferredHeight: 68; color: Theme.text; font.family: Theme.monoFamily; font.pixelSize: Theme.fontXs; background: Rectangle { color: Theme.bg; radius: Theme.radiusMd; border.width: 1; border.color: Theme.border } } }
+                            }
+                        }
+
+                        // TAB 3: Input (KBM)
+                        SgSection {
+                            id: kbmTab; property int selKbmRow: -1
+                            visible: ed.tabIdx === 3
+                            title: I18n.tr("Keyboard & Mouse Assignment", "Klavye ve Fare Atama")
+                            Rectangle {
+                                visible: !backend.hasGsEvdev; Layout.fillWidth: true; Layout.preferredHeight: 32; radius: Theme.radiusMd
+                                color: Theme.warnSoft; border.width: 1; border.color: Theme.warn
+                                Text { anchors.centerIn: parent; text: I18n.tr("No --evdev gamescope found (~/.local/bin/gamescope-kbm).", "--evdev gamescope bulunamadı (~/.local/bin/gamescope-kbm)."); color: Theme.warn; font.pixelSize: Theme.fontSm }
+                            }
+                            RowLayout { Layout.fillWidth: true; Text { text: I18n.tr("Detected Devices", "Algılanan Cihazlar"); color: Theme.textMuted; font.pixelSize: Theme.fontSm } Item { Layout.fillWidth: true } SgButton { iconName: "refresh"; text: I18n.t("common.refresh"); onClicked: backend.refreshEditorAux() } }
+                            Rectangle {
+                                Layout.fillWidth: true; Layout.preferredHeight: 150; radius: Theme.radiusMd; color: Theme.bg; border.width: 1; border.color: Theme.border; clip: true
+                                ListView {
+                                    anchors.fill: parent; clip: true; boundsBehavior: Flickable.StopAtBounds; model: ed.kbmList
+                                    delegate: Rectangle {
+                                        id: kRow; required property int index; required property var modelData
+                                        width: ListView.view ? ListView.view.width : 400; height: 32
+                                        color: kbmTab.selKbmRow === index ? Theme.accentSoft : (index % 2 === 1 ? Theme.surface : Theme.bg)
+                                        MouseArea { anchors.fill: parent; onClicked: kbmTab.selKbmRow = kRow.index }
+                                        RowLayout { anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 8; Text { Layout.preferredWidth: 56; text: kRow.modelData.kind; color: Theme.textMuted; font.pixelSize: Theme.fontXs } Text { Layout.preferredWidth: 150; text: kRow.modelData.event; color: Theme.text; font.family: Theme.monoFamily; font.pixelSize: Theme.fontXs } Text { Layout.fillWidth: true; text: kRow.modelData.name; color: Theme.text; font.pixelSize: Theme.fontSm; elide: Text.ElideRight } }
                                     }
                                 }
                             }
+                            Flow {
+                                Layout.fillWidth: true; spacing: 6
+                                SgComboBox { id: cbKbmSlot; implicitWidth: 80; model: ["P1", "P2", "P3", "P4"] }
+                                SgButton { text: I18n.tr("Assign Kbd", "Klavye Ata"); onClicked: { if (kbmTab.selKbmRow < 0) return; const ev = ed.kbmList[kbmTab.selKbmRow].event; const le = [edKbd0, edKbd1, edKbd2, edKbd3][cbKbmSlot.currentIndex]; const c = le.text.split(",").map(x => x.trim()).filter(Boolean); if (c.indexOf(ev) < 0) c.push(ev); le.text = c.join(", ") } }
+                                SgButton { text: I18n.tr("Assign Mouse", "Fare Ata"); onClicked: { if (kbmTab.selKbmRow < 0) return; const ev = ed.kbmList[kbmTab.selKbmRow].event; const le = [edMouse0, edMouse1, edMouse2, edMouse3][cbKbmSlot.currentIndex]; const c = le.text.split(",").map(x => x.trim()).filter(Boolean); if (c.indexOf(ev) < 0) c.push(ev); le.text = c.join(", ") } }
+                                SgButton { variant: "danger"; text: I18n.t("common.clear"); onClicked: { const i = cbKbmSlot.currentIndex; [edKbd0, edKbd1, edKbd2, edKbd3][i].text = ""; [edMouse0, edMouse1, edMouse2, edMouse3][i].text = "" } }
+                            }
+                            SgSettingRow { label: "P1 Kbd / Mouse"; SgTextField { id: edKbd0; Layout.fillWidth: true; placeholderText: "Kbd" } SgTextField { id: edMouse0; Layout.fillWidth: true; placeholderText: "Mouse" } }
+                            SgSettingRow { label: "P2 Kbd / Mouse"; SgTextField { id: edKbd1; Layout.fillWidth: true } SgTextField { id: edMouse1; Layout.fillWidth: true } }
+                            SgSettingRow { label: "P3 Kbd / Mouse"; SgTextField { id: edKbd2; Layout.fillWidth: true } SgTextField { id: edMouse2; Layout.fillWidth: true } }
+                            SgSettingRow { label: "P4 Kbd / Mouse"; SgTextField { id: edKbd3; Layout.fillWidth: true } SgTextField { id: edMouse3; Layout.fillWidth: true } }
+                            SgSettingRow { label: "Legacy"; SgTextField { id: edKbdLegacy; Layout.fillWidth: true; placeholderText: "kbd_events" } SgTextField { id: edMouseLegacy; Layout.fillWidth: true; placeholderText: "mouse_events" } }
                         }
-                        RowLayout {
-                            spacing: 6
-                            Controls.Label { text: "Target:" }
-                            Controls.ComboBox { id: cbKbmSlot; model: ["P1", "P2", "P3", "P4"] }
-                            Controls.Button { text: "Assign Kbd"; onClicked: { if (kbmTab.selKbmRow < 0) return; const ev = ed.kbmList[kbmTab.selKbmRow].event; const le = [edKbd0, edKbd1, edKbd2, edKbd3][cbKbmSlot.currentIndex]; const c = le.text.split(",").map(x => x.trim()).filter(Boolean); if (c.indexOf(ev) < 0) c.push(ev); le.text = c.join(", ") } }
-                            Controls.Button { text: "Assign Mouse"; onClicked: { if (kbmTab.selKbmRow < 0) return; const ev = ed.kbmList[kbmTab.selKbmRow].event; const le = [edMouse0, edMouse1, edMouse2, edMouse3][cbKbmSlot.currentIndex]; const c = le.text.split(",").map(x => x.trim()).filter(Boolean); if (c.indexOf(ev) < 0) c.push(ev); le.text = c.join(", ") } }
-                            Controls.Button { text: "Clear"; onClicked: { const i = cbKbmSlot.currentIndex; [edKbd0, edKbd1, edKbd2, edKbd3][i].text = ""; [edMouse0, edMouse1, edMouse2, edMouse3][i].text = "" } }
-                        }
-                        GridLayout {
-                            Layout.fillWidth: true; columns: 5; columnSpacing: 6; rowSpacing: 6
-                            Controls.Label { text: "P1:" }
-Controls.Label { text: "Kbd:" }
-Controls.TextField { id: edKbd0; Layout.fillWidth: true }
-Controls.Label { text: "Mouse:" }
-Controls.TextField { id: edMouse0; Layout.fillWidth: true }
-                            Controls.Label { text: "P2:" }
-Controls.Label { text: "Kbd:" }
-Controls.TextField { id: edKbd1; Layout.fillWidth: true }
-Controls.Label { text: "Mouse:" }
-Controls.TextField { id: edMouse1; Layout.fillWidth: true }
-                            Controls.Label { text: "P3:" }
-Controls.Label { text: "Kbd:" }
-Controls.TextField { id: edKbd2; Layout.fillWidth: true }
-Controls.Label { text: "Mouse:" }
-Controls.TextField { id: edMouse2; Layout.fillWidth: true }
-                            Controls.Label { text: "P4:" }
-Controls.Label { text: "Kbd:" }
-Controls.TextField { id: edKbd3; Layout.fillWidth: true }
-Controls.Label { text: "Mouse:" }
-Controls.TextField { id: edMouse3; Layout.fillWidth: true }
-                        }
-                        RowLayout { Layout.fillWidth: true; spacing: 8; Controls.Label { text: "Legacy kbd_events:" }
-Controls.TextField { id: edKbdLegacy; Layout.fillWidth: true } Controls.Label { text: "Legacy mouse_events:" }
-Controls.TextField { id: edMouseLegacy; Layout.fillWidth: true } }
-                        Item { Layout.fillHeight: true }
-                    }
-                }
 
-                // 4: Identity & DLC
-                Controls.ScrollView {
-                    contentWidth: availableWidth; clip: true
-                    GridLayout {
-                        width: parent.width - 32; x: 16; y: 14; columns: 2; columnSpacing: 14; rowSpacing: 8
-                        Item {}
-Controls.CheckBox { id: cbEosDlcs; text: "EOS UnlockDlcs" }
-                        Item {}
-Controls.CheckBox { id: cbEosVoice; text: "EOS EnableVoiceChat" }
-                        Controls.Label { text: "EOS Language:" }
-Controls.TextField { id: edEosLang; Layout.preferredWidth: 200 }
-                        Controls.Label { text: "EOS AppId:" }
-Controls.TextField { id: edEosAppid; Layout.fillWidth: true }
-                        Item {}
-Controls.CheckBox { id: cbGbUnlock; text: "Goldberg unlock_all DLCs" }
-                        Item {}
-Controls.CheckBox { id: cbGbOffline; text: "Goldberg offline=1" }
-                        Controls.Label { text: "Goldberg Port:" }
-Controls.SpinBox { id: spGbPort; from: 1024; to: 65535; editable: true }
-                        Controls.Label { text: "Goldberg Lang:" }
-Controls.TextField { id: edGbLang; Layout.preferredWidth: 200 }
-                        Controls.Label { text: "Galaxy Lang:" }
-Controls.TextField { id: edGalLang; Layout.preferredWidth: 200 }
-                        Controls.Label { text: "Galaxy ProductId:" }
-Controls.TextField { id: edGalPid; Layout.preferredWidth: 200 }
-                        Item {}
-Controls.CheckBox { id: cbGalOvl; text: "Galaxy enable_overlay" }
-                        Controls.Label { text: "P1:" }
-RowLayout { Layout.fillWidth: true; Controls.TextField { id: edEpic0; Layout.fillWidth: true; placeholderText: "EpicId (32 hex)" } Controls.TextField { id: edPuid0; Layout.fillWidth: true; placeholderText: "PUID (32 hex)" } Controls.TextField { id: edGid0; Layout.fillWidth: true; placeholderText: "GalaxyId" } }
-                        Controls.Label { text: "P2:" }
-RowLayout { Layout.fillWidth: true; Controls.TextField { id: edEpic1; Layout.fillWidth: true } Controls.TextField { id: edPuid1; Layout.fillWidth: true } Controls.TextField { id: edGid1; Layout.fillWidth: true } }
-                        Controls.Label { text: "P3:" }
-RowLayout { Layout.fillWidth: true; Controls.TextField { id: edEpic2; Layout.fillWidth: true } Controls.TextField { id: edPuid2; Layout.fillWidth: true } Controls.TextField { id: edGid2; Layout.fillWidth: true } }
-                        Controls.Label { text: "P4:" }
-RowLayout { Layout.fillWidth: true; Controls.TextField { id: edEpic3; Layout.fillWidth: true } Controls.TextField { id: edPuid3; Layout.fillWidth: true } Controls.TextField { id: edGid3; Layout.fillWidth: true } }
-                        Item {}
-RowLayout { spacing: 8; Controls.Button { text: "Reload Overlay"; onClicked: ed.loadEmuCfg() } Controls.Button { text: "Apply Identity & DLC"; highlighted: true; onClicked: ed.applyEmuCfg() } }
-                    }
-                }
-
-                // 5: Env
-                Item {
-                    ColumnLayout {
-                        anchors.fill: parent; anchors.margins: 12; spacing: 8
-                        RowLayout { Controls.Button { text: "Add Row"; onClicked: envModel.append({ envKey: "", envVal: "" }) } Controls.Button { text: "Remove Selected"; onClicked: { if (envView.currentIndex >= 0) envModel.remove(envView.currentIndex) } } Item { Layout.fillWidth: true } }
-                        ListView {
-                            id: envView; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 6; model: envModel
-                            delegate: RowLayout {
-                                required property int index; required property string envKey; required property string envVal
-                                width: ListView.view.width; spacing: 8
-                                Controls.TextField { Layout.preferredWidth: 240; text: envKey; placeholderText: "KEY"; onTextEdited: envModel.setProperty(index, "envKey", text); onActiveFocusChanged: { if (activeFocus) envView.currentIndex = index } }
-                                Controls.TextField { Layout.fillWidth: true; text: envVal; placeholderText: "VALUE"; onTextEdited: envModel.setProperty(index, "envVal", text); onActiveFocusChanged: { if (activeFocus) envView.currentIndex = index } }
+                        // TAB 4: Identity & DLC
+                        ColumnLayout {
+                            visible: ed.tabIdx === 4; Layout.fillWidth: true; spacing: 20
+                            SgSection {
+                                title: "EOS / Goldberg / GOG Galaxy"
+                                SgSettingRow { label: "EOS UnlockDlcs"; helpText: I18n.tr("Unlocks all DLC entitlements in EOSEmu.", "EOSEmu içinde tüm DLC'leri açar."); SgSwitch { id: cbEosDlcs; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "EOS VoiceChat"; helpText: I18n.tr("Enables emulated EOS voice chat.", "EOS sesli sohbet öykünmesini açar."); SgSwitch { id: cbEosVoice; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "EOS Language"; SgTextField { id: edEosLang; Layout.preferredWidth: 180 } }
+                                SgSettingRow { label: "EOS AppId"; SgTextField { id: edEosAppid; Layout.fillWidth: true } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: "Goldberg unlock_all"; helpText: I18n.tr("Unlocks all Steam DLCs inside Goldberg.", "Goldberg içinde tüm Steam DLC'lerini açar."); SgSwitch { id: cbGbUnlock; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "Goldberg offline=1"; helpText: I18n.tr("Forces offline LAN mode.", "Çevrimdışı LAN modunu zorlar."); SgSwitch { id: cbGbOffline; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "Goldberg Port"; helpText: I18n.tr("UDP broadcast port (default 47584).", "UDP keşif portu (varsayılan 47584)."); SgSpinBox { id: spGbPort; from: 1024; to: 65535; editable: true } }
+                                SgSettingRow { label: "Goldberg Lang"; SgTextField { id: edGbLang; Layout.preferredWidth: 180 } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: "Galaxy Lang"; SgTextField { id: edGalLang; Layout.preferredWidth: 180 } }
+                                SgSettingRow { label: "Galaxy ProductId"; SgTextField { id: edGalPid; Layout.preferredWidth: 180 } }
+                                SgSettingRow { label: "Galaxy Overlay"; SgSwitch { id: cbGalOvl; text: I18n.tr("Enabled", "Açık") } }
+                            }
+                            SgSection {
+                                title: I18n.tr("Player Identity Slots", "Oyuncu Kimlik Yuvaları")
+                                SgSettingRow { label: "P1"; SgTextField { id: edEpic0; Layout.fillWidth: true; placeholderText: "EpicId" } SgTextField { id: edPuid0; Layout.fillWidth: true; placeholderText: "PUID" } SgTextField { id: edGid0; Layout.fillWidth: true; placeholderText: "GalaxyId" } }
+                                SgSettingRow { label: "P2"; SgTextField { id: edEpic1; Layout.fillWidth: true } SgTextField { id: edPuid1; Layout.fillWidth: true } SgTextField { id: edGid1; Layout.fillWidth: true } }
+                                SgSettingRow { label: "P3"; SgTextField { id: edEpic2; Layout.fillWidth: true } SgTextField { id: edPuid2; Layout.fillWidth: true } SgTextField { id: edGid2; Layout.fillWidth: true } }
+                                SgSettingRow { label: "P4"; SgTextField { id: edEpic3; Layout.fillWidth: true } SgTextField { id: edPuid3; Layout.fillWidth: true } SgTextField { id: edGid3; Layout.fillWidth: true } }
+                                RowLayout { spacing: 8; SgButton { text: I18n.tr("Reload Overlay", "Katmanı Yenile"); onClicked: ed.loadEmuCfg() } SgButton { variant: "primary"; text: I18n.tr("Apply Identity & DLC", "Kimlik ve DLC Uygula"); onClicked: ed.applyEmuCfg() } }
                             }
                         }
-                    }
-                }
 
-                // 6: Raw JSON
-                Item {
-                    ColumnLayout {
-                        anchors.fill: parent; anchors.margins: 12; spacing: 8
-                        RowLayout {
-                            Controls.Button { text: "Generate JSON from Form"; onClicked: { const d = ed.collectDict(true); if (!d) return; ed.loading = true; jsonEdit.text = JSON.stringify(d, null, 2); ed.loading = false; ed.jsonDirty = false } }
-                            Item { Layout.fillWidth: true }
+                        // TAB 5: Env
+                        SgSection {
+                            visible: ed.tabIdx === 5
+                            title: I18n.tr("Game Environment Variables", "Oyun Ortam Değişkenleri")
+                            RowLayout { spacing: 8; SgButton { text: I18n.tr("Add Row", "Satır Ekle"); onClicked: envModel.append({ envKey: "", envVal: "" }) } SgButton { variant: "danger"; text: I18n.tr("Remove Selected", "Seçiliyi Sil"); onClicked: { if (envView.currentIndex >= 0) envModel.remove(envView.currentIndex) } } Item { Layout.fillWidth: true } }
+                            ListView {
+                                id: envView; interactive: false; Layout.fillWidth: true; Layout.preferredHeight: Math.max(120, envModel.count * 42); clip: true; boundsBehavior: Flickable.StopAtBounds; spacing: 8; model: envModel
+                                delegate: RowLayout {
+                                    id: eRow; required property int index; required property string envKey; required property string envVal
+                                    width: ListView.view ? ListView.view.width : 400; spacing: 8
+                                    SgTextField { Layout.preferredWidth: Math.min(240, eRow.width * 0.42); text: eRow.envKey; placeholderText: "KEY"; onTextEdited: envModel.setProperty(eRow.index, "envKey", text); onActiveFocusChanged: { if (activeFocus) envView.currentIndex = eRow.index } }
+                                    SgTextField { Layout.fillWidth: true; text: eRow.envVal; placeholderText: "VALUE"; onTextEdited: envModel.setProperty(eRow.index, "envVal", text); onActiveFocusChanged: { if (activeFocus) envView.currentIndex = eRow.index } }
+                                }
+                            }
                         }
-                        Controls.ScrollView {
-                            Layout.fillWidth: true; Layout.fillHeight: true; clip: true
-                            Controls.TextArea {
-                                id: jsonEdit; font.family: "monospace"; font.pixelSize: 12; color: "#d6dce9"; wrapMode: Controls.TextArea.NoWrap
+
+                        // TAB 6: Raw JSON
+                        SgSection {
+                            visible: ed.tabIdx === 6
+                            title: I18n.tr("Raw Configuration JSON", "Ham Yapılandırma JSON")
+                            RowLayout { SgButton { text: I18n.tr("Generate from Form", "Formdan Üret"); onClicked: { const d = ed.collectDict(true); if (!d) return; ed.loading = true; jsonEdit.text = JSON.stringify(d, null, 2); ed.loading = false; ed.jsonDirty = false } } Item { Layout.fillWidth: true } }
+                            Basic.TextArea {
+                                id: jsonEdit; Layout.fillWidth: true; Layout.preferredHeight: 440; font.family: Theme.monoFamily; font.pixelSize: Theme.fontSm; color: Theme.text; wrapMode: Basic.TextArea.NoWrap
                                 onTextChanged: { if (!ed.loading) ed.jsonDirty = true }
-                                background: Rectangle { color: "#0d0f14"; radius: 6; border.width: 1; border.color: pal.border }
+                                background: Rectangle { color: Theme.bg; radius: Theme.radiusMd; border.width: 1; border.color: Theme.border }
                             }
                         }
                     }
@@ -699,44 +546,13 @@ RowLayout { spacing: 8; Controls.Button { text: "Reload Overlay"; onClicked: ed.
         }
     }
 
-    Dialogs.FolderDialog {
-        id: dirDlg
-        onAccepted: {
-            const p = backend.urlToPath(selectedFolder.toString())
-            if (ed.pickTarget === "proton") cbProton.editText = p
-            else if (ed.pickTarget === "seed") edSeed.text = p
-            else if (ed.pickTarget === "gb_win") edGbWin.text = p
-            else if (ed.pickTarget === "gb_lin") edGbLin.text = p
-            else if (ed.pickTarget === "gse_app") edGseApp.text = p
-            else if (ed.pickTarget === "root") edRoot.text = p
-        }
-    }
-    Dialogs.FileDialog {
-        id: fileDlg
-        onAccepted: {
-            const u = selectedFile.toString()
-            if (ed.pickTarget === "gptokeyb") edGptokeyb.text = backend.urlToPath(u)
-            else if (ed.pickTarget === "exe") {
-                const res = JSON.parse(backend.exeRelativeToRoot(u, edRoot.text) || "{}")
-                if (res.err) ed.showMsg("Outside Game Root", res.err); else { edRoot.text = res.root; edExe.text = res.exe }
-            }
-        }
-    }
-    Dialogs.FolderDialog {
-        id: scanDirDlg
-        onAccepted: {
-            const dirPath = backend.urlToPath(selectedFolder.toString())
-            if (!dirPath) return
-            edRoot.text = dirPath
-            ed.applyScanResult(backend.scanGameDir(dirPath))
-        }
-    }
-    Dialogs.FileDialog {
-        id: exportRecipeDlg; fileMode: Dialogs.FileDialog.SaveFile; nameFilters: ["ZIP (*.zip)"]
-        onAccepted: { const op = backend.urlToPath(selectedFile.toString()); if (op) { rootWin.openGuiLog(); backend.runToolAction("Export recipe: " + ed.slug, ["split-recipe", "--export", ed.slug, op]) } }
-    }
-    Controls.Dialog {
-        id: infoDialog; title: ed.msgTitle; modal: true; anchors.centerIn: parent; width: 420; standardButtons: Controls.Dialog.Ok
-        Controls.Label { text: ed.msgBody; wrapMode: Text.WordWrap; width: parent.width }
+    Dialogs.FolderDialog { id: dirDlg; onAccepted: ed.applyPicked(ed.pickTarget, backend.urlToPath(selectedFolder.toString())) }
+    Dialogs.FileDialog { id: fileDlg; onAccepted: ed.applyPicked(ed.pickTarget, backend.urlToPath(selectedFile.toString())) }
+    Dialogs.FolderDialog { id: scanDirDlg; onAccepted: ed.applyPicked("scan", backend.urlToPath(selectedFolder.toString())) }
+    Dialogs.FileDialog { id: exportRecipeDlg; fileMode: Dialogs.FileDialog.SaveFile; nameFilters: ["ZIP (*.zip)"]; onAccepted: ed.applyPicked("export_recipe", backend.urlToPath(selectedFile.toString())) }
+    Basic.Dialog {
+        id: infoDialog; title: ed.msgTitle; modal: true; anchors.centerIn: parent; implicitWidth: 440; width: Math.min(440, ed.width - 40); standardButtons: Basic.Dialog.Ok
+        contentItem: ColumnLayout { spacing: 12; Text { text: ed.msgBody; color: Theme.text; font.pixelSize: Theme.fontMd; wrapMode: Text.WordWrap; Layout.fillWidth: true } SgButton { visible: ed.msgOfferAdd && ed.slug.length > 0; variant: "primary"; text: I18n.tr("Run split-add now", "Şimdi split-add çalıştır"); onClicked: { infoDialog.close(); ed.runSlugAct("split-add", "split-add", []) } } }
+        background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
     }
 }

@@ -1,17 +1,17 @@
 import QtQuick
+import io.splitgames.ui
 
 Item {
     id: preview
     property string slotsJson: "[]"
     property string monLabel: "1920x1080"
     property int picked: -1
+    property int hoveredIdx: -1
     property var slotRects: []
     signal pairSwapRequested(int a, int b)
 
-    implicitWidth: 336
-    implicitHeight: 158
-
-    readonly property var playerColors: ["#4f8cff", "#22c55e", "#f59e0b", "#ec4899"]
+    implicitWidth: 280
+    implicitHeight: 132
 
     onSlotsJsonChanged: {
         const arr = parseSlots()
@@ -20,8 +20,15 @@ Item {
     }
     onMonLabelChanged: canvas.requestPaint()
     onPickedChanged: canvas.requestPaint()
+    onHoveredIdxChanged: canvas.requestPaint()
     onWidthChanged: canvas.requestPaint()
     onHeightChanged: canvas.requestPaint()
+
+    Connections {
+        target: Theme
+        function onThemeIdChanged() { canvas.requestPaint() }
+        function onActiveChanged() { canvas.requestPaint() }
+    }
 
     function parseSlots() {
         try {
@@ -31,19 +38,7 @@ Item {
             return []
         }
     }
-
-    function clearPick() {
-        picked = -1
-    }
-
-    function elideText(ctx, text, maxW) {
-        if (ctx.measureText(text).width <= maxW) return text
-        let s = text
-        while (s.length > 1 && ctx.measureText(s + "…").width > maxW) {
-            s = s.substring(0, s.length - 1)
-        }
-        return s + "…"
-    }
+    function clearPick() { picked = -1 }
 
     Canvas {
         id: canvas
@@ -52,23 +47,27 @@ Item {
 
         onPaint: {
             const ctx = getContext("2d")
-            const w = width
-            const h = height
+            const w = width, h = height
             ctx.reset()
 
-            // Arka plan kutusu
-            ctx.fillStyle = "#10131a"
-            ctx.strokeStyle = "#2e3548"
-            ctx.lineWidth = 1
+            // Outer single rounded frame matching mockup
+            ctx.save()
             ctx.beginPath()
-            ctx.roundedRect(1, 1, w - 2, h - 2, 10, 10)
+            ctx.roundedRect(0.5, 0.5, w - 1, h - 1, 10, 10)
+            ctx.fillStyle = Theme.elevated
             ctx.fill()
-            ctx.stroke()
+            ctx.clip()
 
             const slots = preview.parseSlots()
             const rects = []
             if (slots.length === 0) {
                 preview.slotRects = rects
+                ctx.restore()
+                ctx.strokeStyle = Theme.border
+                ctx.lineWidth = 1
+                ctx.beginPath()
+                ctx.roundedRect(0.5, 0.5, w - 1, h - 1, 10, 10)
+                ctx.stroke()
                 return
             }
 
@@ -82,88 +81,82 @@ Item {
             }
             const tw = Math.max(1, maxX - minX)
             const th = Math.max(1, maxY - minY)
-            const padX = 12, padTop = 22, padBot = 10
-            const aw = Math.max(40, w - padX * 2)
-            const ah = Math.max(40, h - padTop - padBot)
-            const sc = Math.min(aw / tw, ah / th)
-            const ox = padX + Math.floor((aw - tw * sc) / 2)
-            const oy = padTop + Math.floor((ah - th * sc) / 2)
-
-            ctx.fillStyle = "#7f8aa3"
-            ctx.font = "bold 10px sans-serif"
-            ctx.textAlign = "center"
-            ctx.textBaseline = "middle"
-            ctx.fillText(preview.monLabel, w / 2, 11)
 
             for (let idx = 0; idx < slots.length; idx++) {
                 const s = slots[idx]
-                const rx = ox + Math.round((s.x - minX) * sc) + 2
-                const ry = oy + Math.round((s.y - minY) * sc) + 2
-                const rw = Math.max(24, Math.round(s.w * sc) - 4)
-                const rh = Math.max(24, Math.round(s.h * sc) - 4)
+                const rx = ((s.x - minX) / tw) * w
+                const ry = ((s.y - minY) / th) * h
+                const rw = (s.w / tw) * w
+                const rh = (s.h / th) * h
                 rects.push({ x: rx, y: ry, w: rw, h: rh, idx: idx })
 
-                const col = preview.playerColors[idx % preview.playerColors.length]
-                ctx.fillStyle = col
-                ctx.globalAlpha = (idx === preview.picked) ? 0.47 : 0.27
-                ctx.beginPath()
-                ctx.roundedRect(rx, ry, rw, rh, 6, 6)
-                ctx.fill()
-
-                ctx.globalAlpha = 1.0
-                ctx.strokeStyle = (idx === preview.picked) ? "#ffffff" : col
-                ctx.lineWidth = (idx === preview.picked) ? 2 : 1
-                ctx.beginPath()
-                ctx.roundedRect(rx, ry, rw, rh, 6, 6)
-                ctx.stroke()
-
-                const cy = ry + rh / 2
-                ctx.font = "bold 11px sans-serif"
-                ctx.fillStyle = "#f5f7fc"
-                ctx.fillText(preview.elideText(ctx, "P" + s.slot + " · " + (s.profile || ""), rw - 8), rx + rw / 2, cy - 12)
-
-                let resTxt = s.w + "x" + s.h
-                if (s.stretch) resTxt = s.iw + "x" + s.ih + " -> " + resTxt
-                ctx.font = "10px sans-serif"
-                ctx.fillStyle = "#d2dcf0"
-                ctx.fillText(preview.elideText(ctx, resTxt, rw - 8), rx + rw / 2, cy + 3)
-
-                if (rh >= 52) {
-                    ctx.fillStyle = "#9eb0d1"
-                    ctx.fillText(preview.elideText(ctx, s.pad_short || "no pad", rw - 8), rx + rw / 2, cy + 17)
+                const isPick = (idx === preview.picked)
+                const isHov = (idx === preview.hoveredIdx)
+                if (isPick || isHov) {
+                    ctx.fillStyle = isPick ? Theme.accentSoft : Theme.hover
+                    ctx.fillRect(rx, ry, rw, rh)
                 }
+
+                // Crisp single hairline inner dividers
+                ctx.strokeStyle = isPick ? Theme.accent : Theme.border
+                ctx.lineWidth = isPick ? 1.5 : 1
+                ctx.strokeRect(Math.round(rx) + 0.5, Math.round(ry) + 0.5, Math.round(rw) - 1, Math.round(rh) - 1)
+
+                ctx.textAlign = "center"
+                ctx.textBaseline = "middle"
+                ctx.fillStyle = isPick ? Theme.accent : Theme.text
+                ctx.font = "500 13px sans-serif"
+                ctx.fillText("P" + s.slot, rx + rw / 2, ry + rh / 2)
             }
+            ctx.restore()
+
+            ctx.strokeStyle = Theme.border
+            ctx.lineWidth = 1
+            ctx.beginPath()
+            ctx.roundedRect(0.5, 0.5, w - 1, h - 1, 10, 10)
+            ctx.stroke()
             preview.slotRects = rects
         }
     }
 
     MouseArea {
+        id: ma
         anchors.fill: parent
+        hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: (mouse) => {
-            const slots = preview.parseSlots()
-            if (slots.length < 2) return
-            let hit = -1
+        function hitAt(mx, my) {
             for (let i = 0; i < preview.slotRects.length; i++) {
                 const rc = preview.slotRects[i]
-                if (mouse.x >= rc.x && mouse.x <= rc.x + rc.w && mouse.y >= rc.y && mouse.y <= rc.y + rc.h) {
-                    hit = rc.idx
-                    break
-                }
+                if (mx >= rc.x && mx <= rc.x + rc.w && my >= rc.y && my <= rc.y + rc.h) return rc.idx
             }
+            return -1
+        }
+        onPositionChanged: (m) => { preview.hoveredIdx = hitAt(m.x, m.y) }
+        onExited: preview.hoveredIdx = -1
+        onClicked: (m) => {
+            const slots = preview.parseSlots()
+            if (slots.length < 2) return
+            const hit = hitAt(m.x, m.y)
             if (hit < 0) return
-            if (slots.length === 2) {
-                preview.pairSwapRequested(0, 1)
-                preview.picked = -1
-            } else if (preview.picked < 0) {
-                preview.picked = hit
-            } else if (preview.picked === hit) {
-                preview.picked = -1
-            } else {
-                const a = preview.picked
-                preview.picked = -1
-                preview.pairSwapRequested(a, hit)
+            if (slots.length === 2) { preview.pairSwapRequested(0, 1); preview.picked = -1 }
+            else if (preview.picked < 0) preview.picked = hit
+            else if (preview.picked === hit) preview.picked = -1
+            else { const a = preview.picked; preview.picked = -1; preview.pairSwapRequested(a, hit) }
+        }
+    }
+
+    SgToolTip {
+        anchorTarget: preview
+        visible: ma.containsMouse
+        text: {
+            const slots = preview.parseSlots()
+            if (preview.hoveredIdx >= 0 && preview.hoveredIdx < slots.length) {
+                const s = slots[preview.hoveredIdx]
+                return "P" + s.slot + " · " + (s.profile || "") + " · " + s.w + "×" + s.h
+                    + " · " + (s.pad_short || I18n.t("lib.no_pads"))
+                    + "\n" + I18n.t("lib.layout_hint")
             }
+            return preview.monLabel + " — " + I18n.t("lib.layout_hint")
         }
     }
 }

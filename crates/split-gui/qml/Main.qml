@@ -1,42 +1,86 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls as Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Layouts
 import QtQuick.Window
-import org.kde.kirigami as Kirigami
 import io.splitgames.ui
 
-Kirigami.ApplicationWindow {
+Window {
     id: root
     title: "SplitGames"
-    readonly property bool gamepadMode: Qt.application.arguments.indexOf("--gamepad") >= 0
-    width: root.gamepadMode ? 1280 : appBackend.winWidth
-    height: root.gamepadMode ? 800 : appBackend.winHeight
-    minimumWidth: 1020
-    minimumHeight: 660
-    visibility: root.gamepadMode ? Window.FullScreen : Window.Windowed
+    flags: Qt.Window | Qt.FramelessWindowHint
+    readonly property bool windowedFlag: Qt.application.arguments.indexOf("--windowed") >= 0
+    readonly property bool gamepadMode: !root.windowedFlag
+
+    width: 1240
+    height: 780
+    minimumWidth: 760
+    minimumHeight: 520
     visible: true
+    color: Theme.bg
+    palette.window: Theme.bg
+    palette.windowText: Theme.text
+    palette.base: Theme.elevated
+    palette.alternateBase: Theme.surface
+    palette.text: Theme.text
+    palette.button: Theme.elevated
+    palette.buttonText: Theme.text
+    palette.highlight: Theme.accentSoft
+    palette.highlightedText: Theme.text
+    palette.placeholderText: Theme.textSubtle
 
     property int pageIndex: 0
     property int pendingPageIndex: -1
     property bool quitting: false
     property bool trayNotified: false
+    property bool restoreDone: false
+    readonly property string wpMode: String(appBackend.wallpaperMode || "builtin")
+    readonly property bool hasWallpaper: (wpMode === "builtin") || (wpMode === "custom" && bgWallpaper.status === Image.Ready)
+    property int lastNormalW: 1240
+    property int lastNormalH: 780
+    property string lastWindowMode: "normal"
 
     SplitApp { id: appBackend }
     GameListModel { id: sharedGameModel }
     PadListModel { id: sharedPadModel }
     ProfileListModel { id: sharedProfileModel }
 
-    readonly property var palettes: ({
-        system:   { bg: String(Kirigami.Theme.backgroundColor), bar: String(Kirigami.Theme.alternateBackgroundColor), side: String(Kirigami.Theme.backgroundColor), card: String(Kirigami.Theme.alternateBackgroundColor), hover: String(Kirigami.Theme.hoverColor), border: "#3a4152", accent: String(Kirigami.Theme.highlightColor), btn: String(Kirigami.Theme.highlightColor), txt: String(Kirigami.Theme.textColor), sub: "#9aa3b5" },
-        midnight: { bg: "#13151b", bar: "#191c24", side: "#171a21", card: "#1b1f29", hover: "#202532", border: "#2a3040", accent: "#4f8cff", btn: "#2563eb", txt: "#e6e9f2", sub: "#8f98ad" },
-        graphite: { bg: "#161618", bar: "#1d1d20", side: "#1a1a1d", card: "#212126", hover: "#292930", border: "#35353d", accent: "#f59e0b", btn: "#b45309", txt: "#ececef", sub: "#9c9ca6" },
-        emerald:  { bg: "#101715", bar: "#151f1c", side: "#131b19", card: "#192521", hover: "#1f2f29", border: "#2a3f37", accent: "#10b981", btn: "#047857", txt: "#e6f2ee", sub: "#89a59b" }
+    // Legacy alias object so not-yet-rewritten subpages inherit the new palette immediately.
+    readonly property var pal: ({
+        bg: String(Theme.bg), bar: String(Theme.surface), side: String(Theme.surface),
+        card: String(Theme.elevated), hover: String(Theme.hover), border: String(Theme.border),
+        accent: String(Theme.accent), btn: String(Theme.accentSoft),
+        txt: String(Theme.text), sub: String(Theme.textMuted)
     })
-    readonly property var pal: palettes[appBackend.uiTheme] || palettes.midnight
-    color: pal.bg
 
-    function syncGamepad() { appBackend.syncGamepad(padsPage.padTestChecked, root.gamepadMode || appBackend.padNav, root.pageIndex, root.active, root.visible) }
+    readonly property bool sysHasIssue: (appBackend.netState !== "active" && appBackend.netState !== "unknown")
+        || (appBackend.relayState !== "active" && appBackend.relayState !== "unknown")
+
+    readonly property string footerPadSummary: {
+        const lines = String(appBackend.padMapText || "").split("\n").filter(Boolean)
+        if (lines.length === 0 || (lines.length === 1 && lines[0] === "-")) {
+            return I18n.t("lib.no_pads")
+        }
+        const out = []
+        for (let i = 0; i < Math.min(2, lines.length); i++) {
+            const ln = lines[i]
+            const tag = "P" + (i + 1) + ": "
+            const mid = ln.indexOf("·")
+            if (mid >= 0) {
+                const name = ln.substring(mid + 1).trim()
+                out.push(tag + (name || I18n.t("lib.keyboard")))
+            } else if (ln.indexOf("unassigned") >= 0) {
+                out.push(tag + I18n.t("lib.keyboard"))
+            } else {
+                out.push(tag + ln)
+            }
+        }
+        return out.join("  ·  ")
+    }
+
+    function syncGamepad() {
+        appBackend.syncGamepad(padsPage.padTestChecked, root.gamepadMode || appBackend.padNav, root.pageIndex, root.active, root.visible)
+    }
     function openGuiLog() { logDrawer.opened = true; logDrawer.selectIndex(0) }
     function openGameLogs() { logDrawer.opened = true; if (logDrawer.sources.length > 1) logDrawer.selectIndex(1) }
     function openEditorForSelected() { if (String(appBackend.selectedSlug).length > 0) switchPage(1) }
@@ -56,30 +100,102 @@ Kirigami.ApplicationWindow {
         }
         applyPageSwitch(idx)
     }
+    function toggleMaximize() {
+        if (root.visibility === Window.Maximized) root.showNormal()
+        else root.showMaximized()
+    }
+    function persistWindowState() {
+        const modeToSave = root.windowedFlag ? root.lastWindowMode : appBackend.windowMode
+        appBackend.saveWindowState(root.lastNormalW, root.lastNormalH, modeToSave, logDrawer.opened)
+    }
 
+    onWidthChanged: {
+        if (root.restoreDone && root.visibility === Window.Windowed) root.lastNormalW = Math.max(760, Math.round(root.width))
+    }
+    onHeightChanged: {
+        if (root.restoreDone && root.visibility === Window.Windowed) root.lastNormalH = Math.max(520, Math.round(root.height))
+    }
+    onVisibilityChanged: {
+        if (!root.restoreDone) return
+        if (root.visibility === Window.FullScreen) root.lastWindowMode = "fullscreen"
+        else if (root.visibility === Window.Maximized) root.lastWindowMode = "maximized"
+        else if (root.visibility === Window.Windowed) root.lastWindowMode = "normal"
+    }
     onActiveChanged: syncGamepad()
     onVisibleChanged: syncGamepad()
-    Component.onCompleted: { sharedGameModel.syncFromStore(); sharedPadModel.syncFromStore(); sharedProfileModel.syncFromStore(); libPage.syncFiltered(); logDrawer.opened = appBackend.logOpenDefault; syncGamepad() }
+
+    Component.onCompleted: {
+        Theme.themeId = appBackend.uiTheme
+        I18n.setLang(appBackend.uiLang)
+        root.lastNormalW = Math.max(760, appBackend.normalWidth)
+        root.lastNormalH = Math.max(520, appBackend.normalHeight)
+        root.lastWindowMode = appBackend.windowMode
+        root.width = root.lastNormalW
+        root.height = root.lastNormalH
+
+        sharedGameModel.syncFromStore()
+        sharedPadModel.syncFromStore()
+        sharedProfileModel.syncFromStore()
+        libPage.syncFiltered()
+        logDrawer.opened = appBackend.logOpenDefault
+        syncGamepad()
+        restoreWinTimer.start()
+    }
+
+    // Apply Maximized/FullScreen AFTER initial KWin Wayland surface configure commit.
+    Timer {
+        id: restoreWinTimer
+        interval: 60
+        repeat: false
+        onTriggered: {
+            if (root.windowedFlag) {
+                if (root.lastWindowMode === "maximized") root.showMaximized()
+            } else {
+                root.lastWindowMode = "fullscreen"
+                root.showFullScreen()
+            }
+            root.restoreDone = true
+        }
+    }
 
     onClosing: (close) => {
-        appBackend.saveState(root.width, root.height, logDrawer.opened)
+        root.persistWindowState()
         if (!root.quitting && !appBackend.smokeMode && appBackend.trayAvailable && appBackend.minimizeOnClose) {
             close.accepted = false; root.hide(); root.syncGamepad()
-            if (!root.trayNotified) { root.trayNotified = true; appBackend.showTrayNotify("Minimized to system tray. Right-click tray icon -> Quit to exit.") }
+            if (!root.trayNotified) { root.trayNotified = true; appBackend.showTrayNotify(I18n.t("dlg.tray_hint")) }
             return
         }
-        if (appBackend.activeTasks > 0 && !appBackend.smokeMode && !root.quitting) { close.accepted = false; quitDialog.open(); return }
+        if (appBackend.activeTasks > 0 && !appBackend.smokeMode && !root.quitting) {
+            close.accepted = false; quitDialog.open(); return
+        }
         root.quitting = true; appBackend.prepareQuit(); close.accepted = true
     }
 
     Connections {
         target: appBackend
-        function onTrayToggleRequested() { if (root.visible) { root.hide(); root.syncGamepad() } else { root.showNormal(); root.raise(); root.requestActivate(); root.syncGamepad() } }
-        function onIpcShowRequested() { root.showNormal(); root.raise(); root.requestActivate(); root.syncGamepad() }
-        function onForceQuitRequested() { root.quitting = true; appBackend.saveState(root.width, root.height, logDrawer.opened); appBackend.prepareQuit(); Qt.quit() }
+        function onUiThemeChanged() { Theme.themeId = appBackend.uiTheme }
+        function onUiLangChanged() { I18n.setLang(appBackend.uiLang) }
+        function onTrayToggleRequested() {
+            if (root.visible) { root.hide(); root.syncGamepad() }
+            else {
+                if (root.lastWindowMode === "fullscreen") root.showFullScreen()
+                else if (root.lastWindowMode === "maximized") root.showMaximized()
+                else root.showNormal()
+                root.raise(); root.requestActivate(); root.syncGamepad()
+            }
+        }
+        function onIpcShowRequested() {
+            if (root.lastWindowMode === "fullscreen") root.showFullScreen()
+            else if (root.lastWindowMode === "maximized") root.showMaximized()
+            else root.showNormal()
+            root.raise(); root.requestActivate(); root.syncGamepad()
+        }
+        function onForceQuitRequested() { root.quitting = true; root.persistWindowState(); appBackend.prepareQuit(); Qt.quit() }
         function onCliTaskFinished(kind, code) {
-            if (kind === "launch") { if (code === 0 && appBackend.hideOnLaunch && appBackend.trayAvailable) { root.hide(); root.syncGamepad() } else if (code !== 0) root.openGuiLog() }
-            else if (kind === "tool" && code === 0) mgrPage.refreshPlugins()
+            if (kind === "launch") {
+                if (code === 0 && appBackend.hideOnLaunch && appBackend.trayAvailable) { root.hide(); root.syncGamepad() }
+                else if (code !== 0) root.openGuiLog()
+            } else if (kind === "tool" && code === 0) mgrPage.refreshPlugins()
         }
         function onPadNavAction(action) { if (!appBackend.anySessionRunning && root.pageIndex === 0 && root.active) libPage.handlePadNav(action) }
         function onAnySessionRunningChanged() { root.syncGamepad() }
@@ -96,66 +212,261 @@ Kirigami.ApplicationWindow {
     Shortcut { sequence: "Ctrl+K"; onActivated: appBackend.stopSelected(libPage.selDebug) }
     Shortcut { sequence: "Ctrl+T"; onActivated: appBackend.swapLiveScreens() }
     Shortcut { sequence: "Ctrl+R"; onActivated: appBackend.refreshAll() }
+    Shortcut {
+        sequence: "F11"
+        onActivated: {
+            if (root.visibility === Window.FullScreen) root.showNormal()
+            else root.showFullScreen()
+        }
+    }
+
+    // Built-in default Obsidian Peach geometric wallpaper (zero external files)
+    WallpaperArt {
+        id: builtinWallpaper
+        anchors.fill: parent
+        z: -2
+        visible: root.wpMode === "builtin"
+        darkMode: Theme.isDark
+    }
+    // Optional user-selected custom wallpaper override
+    Image {
+        id: bgWallpaper
+        anchors.fill: parent
+        z: -2
+        visible: root.wpMode === "custom" && status === Image.Ready
+        source: (root.wpMode === "custom" && String(appBackend.wallpaperUrl).length > 0) ? Qt.url(String(appBackend.wallpaperUrl)) : Qt.url("")
+        fillMode: Image.PreserveAspectCrop
+        asynchronous: true
+        smooth: true
+        mipmap: true
+        opacity: Theme.isDark ? 0.92 : 0.14
+    }
+    Rectangle {
+        anchors.fill: parent
+        z: -1
+        visible: root.hasWallpaper
+        color: Theme.isDark ? Qt.rgba(0.05, 0.05, 0.06, 0.30) : Qt.rgba(0.96, 0.95, 0.93, 0.72)
+    }
 
     ColumnLayout {
-        anchors.fill: parent; spacing: 0
+        anchors.fill: parent
+        spacing: 0
 
+        // Integrated dark title bar matching reference mockup (hidden in FullScreen)
         Rectangle {
-            Layout.fillWidth: true; Layout.preferredHeight: 54; color: root.pal.bar
-            Rectangle { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; height: 1; color: root.pal.border }
-            RowLayout {
-                anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; spacing: 8
-                Rectangle {
-                    Layout.preferredWidth: 28; Layout.preferredHeight: 28; radius: 6; color: "#141821"
-                    Rectangle { x: 4; y: 5; width: 9; height: 18; radius: 2; color: "#4f8cff" }
-                    Rectangle { x: 15; y: 5; width: 9; height: 18; radius: 2; color: "#22c55e" }
-                }
-                ColumnLayout { spacing: 0; Text { text: "SplitGames"; color: "#f2f4fa"; font.pixelSize: 16; font.bold: true } Text { text: "Lutris / umu-run · " + appBackend.gameCount + " games"; color: root.pal.sub; font.pixelSize: 11 } }
-                Item { Layout.fillWidth: true }
-                Rectangle { implicitWidth: pNet.implicitWidth + 20; Layout.preferredHeight: 26; radius: 11; color: appBackend.netState === "active" ? "#163325" : "#3b191d"; border.width: 1; border.color: appBackend.netState === "active" ? "#21543a" : "#63282f"; Text { id: pNet; anchors.centerIn: parent; text: "split-net: " + appBackend.netState; color: appBackend.netState === "active" ? "#4ade80" : "#f87171"; font.pixelSize: 11; font.bold: true } }
-                Rectangle { implicitWidth: pRel.implicitWidth + 20; Layout.preferredHeight: 26; radius: 11; color: appBackend.relayState === "active" ? "#163325" : "#3b191d"; border.width: 1; border.color: appBackend.relayState === "active" ? "#21543a" : "#63282f"; Text { id: pRel; anchors.centerIn: parent; text: "relay: " + appBackend.relayState; color: appBackend.relayState === "active" ? "#4ade80" : "#f87171"; font.pixelSize: 11; font.bold: true } }
-                Rectangle { implicitWidth: pPads.implicitWidth + 20; Layout.preferredHeight: 26; radius: 11; color: appBackend.padCount > 0 ? "#163325" : "#382c12"; border.width: 1; border.color: appBackend.padCount > 0 ? "#21543a" : "#594419"; Text { id: pPads; anchors.centerIn: parent; text: "Pads: " + appBackend.padCount; color: appBackend.padCount > 0 ? "#4ade80" : "#fbbf24"; font.pixelSize: 11; font.bold: true } }
-                Rectangle { implicitWidth: pRam.implicitWidth + 20; Layout.preferredHeight: 26; radius: 11; color: appBackend.ramLevel === 1 ? "#163325" : (appBackend.ramLevel === 2 ? "#382c12" : "#3b191d"); border.width: 1; border.color: appBackend.ramLevel === 1 ? "#21543a" : (appBackend.ramLevel === 2 ? "#594419" : "#63282f"); Text { id: pRam; anchors.centerIn: parent; text: appBackend.ramText; color: appBackend.ramLevel === 1 ? "#4ade80" : (appBackend.ramLevel === 2 ? "#fbbf24" : "#f87171"); font.pixelSize: 11; font.bold: true } }
-                Controls.Button { text: "Refresh"; onClicked: appBackend.refreshAll() }
+            id: titleBar
+            visible: root.visibility !== Window.FullScreen
+            Layout.fillWidth: true
+            Layout.preferredHeight: 36
+            color: root.hasWallpaper ? Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.72) : Theme.surface
+
+            DragHandler {
+                target: null
+                acceptedButtons: Qt.LeftButton
+                onActiveChanged: if (active && root.visibility !== Window.FullScreen) root.startSystemMove()
             }
+            TapHandler {
+                acceptedButtons: Qt.LeftButton
+                onDoubleTapped: root.toggleMaximize()
+            }
+
+            Row {
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 4
+
+                Rectangle {
+                    width: 32; height: 26; radius: 6
+                    color: minMa.containsMouse ? Theme.hover : "transparent"
+                    SgIcon { anchors.centerIn: parent; name: "minus"; size: 14; strokeWidth: 1.85; strokeColor: minMa.containsMouse ? Theme.text : Theme.textMuted }
+                    MouseArea { id: minMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.showMinimized() }
+                }
+                Rectangle {
+                    width: 32; height: 26; radius: 6
+                    color: maxMa.containsMouse ? Theme.hover : "transparent"
+                    SgIcon { anchors.centerIn: parent; name: root.visibility === Window.Maximized ? "restore" : "maximize"; size: 13; strokeWidth: 1.8; strokeColor: maxMa.containsMouse ? Theme.text : Theme.textMuted }
+                    MouseArea { id: maxMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleMaximize() }
+                }
+                Rectangle {
+                    width: 32; height: 26; radius: 6
+                    color: closeMa.containsMouse ? Theme.dangerSoft : "transparent"
+                    SgIcon { anchors.centerIn: parent; name: "close"; size: 14; strokeWidth: 1.85; strokeColor: closeMa.containsMouse ? Theme.danger : Theme.textMuted }
+                    MouseArea { id: closeMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.close() }
+                }
+            }
+
+            Text {
+                anchors.centerIn: parent
+                text: "SplitGames"
+                color: Theme.text
+                font.pixelSize: Theme.fontSm
+                font.weight: Font.DemiBold
+            }
+
+            Rectangle { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; height: 1; color: Theme.border }
         }
 
+        // MAIN ROW: 58px Icon Rail + Active Page
         RowLayout {
-            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 0
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
             Rectangle {
-                Layout.preferredWidth: 204; Layout.fillHeight: true; color: root.pal.side
-                Rectangle { anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 1; color: root.pal.border }
+                Layout.preferredWidth: Theme.railWidth
+                Layout.fillHeight: true
+                color: root.hasWallpaper ? Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.68) : Theme.surface
+
+                Rectangle { anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 1; color: Theme.border }
+
                 ColumnLayout {
-                    anchors.fill: parent; anchors.margins: 10; spacing: 5
+                    anchors.fill: parent
+                    anchors.topMargin: 14
+                    anchors.bottomMargin: 12
+                    spacing: 8
+
                     Repeater {
                         model: [
-                            { idx: 0, label: "Library" },
-                            { idx: 1, label: "Game Settings" },
-                            { idx: 2, label: "Add & Remove" },
-                            { idx: 3, label: "Controllers & Profiles" },
-                            { idx: 4, label: "System & Maintenance" },
-                            { idx: 5, label: "Global Settings" }
+                            { idx: 0, icon: "library", tipKey: "nav.library" },
+                            { idx: 3, icon: "players", tipKey: "nav.players" },
+                            { idx: 2, icon: "gamepad", tipKey: "nav.manage" },
+                            { idx: 4, icon: "system",  tipKey: "nav.system" }
                         ]
-                        delegate: Rectangle {
-                            id: navItem
+                        delegate: Item {
+                            id: railBtn
                             required property var modelData
-                            Layout.fillWidth: true; Layout.preferredHeight: 36; radius: 9
-                            color: (root.pageIndex === modelData.idx || navMa.containsMouse) ? root.pal.hover : "transparent"
-                            border.width: root.pageIndex === modelData.idx ? 1 : 0; border.color: root.pal.accent
-                            Text { anchors.verticalCenter: parent.verticalCenter; anchors.left: parent.left; anchors.leftMargin: 12; text: navItem.modelData.label; color: root.pageIndex === navItem.modelData.idx ? "#ffffff" : root.pal.sub; font.pixelSize: 13; font.bold: true }
-                            MouseArea { id: navMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.switchPage(navItem.modelData.idx) }
+                            readonly property bool isActive: root.pageIndex === modelData.idx || (modelData.idx === 0 && root.pageIndex === 1)
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 42
+
+                            Rectangle {
+                                visible: railBtn.isActive
+                                anchors.left: parent.left
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 3
+                                height: 22
+                                radius: 2
+                                color: Theme.accent
+                            }
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 38
+                                height: 38
+                                radius: Theme.radiusMd
+                                color: railBtn.isActive ? Theme.accentSoft : (railMa.containsMouse ? Theme.hover : "transparent")
+                                border.width: railBtn.isActive ? 1 : 0
+                                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.30)
+                                Behavior on color { ColorAnimation { duration: Theme.animFast } }
+
+                                SgIcon {
+                                    anchors.centerIn: parent
+                                    name: railBtn.modelData.icon
+                                    size: 20
+                                    strokeColor: railBtn.isActive ? Theme.accent : (railMa.containsMouse ? Theme.text : Theme.textMuted)
+                                }
+                                Rectangle {
+                                    visible: railBtn.modelData.idx === 4 && root.sysHasIssue
+                                    anchors.top: parent.top
+                                    anchors.right: parent.right
+                                    anchors.margins: 6
+                                    width: 7
+                                    height: 7
+                                    radius: 4
+                                    color: Theme.warn
+                                }
+                            }
+                            MouseArea {
+                                id: railMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.switchPage(railBtn.modelData.idx)
+                            }
+                            SgToolTip {
+                                visible: railMa.containsMouse
+                                text: I18n.t(railBtn.modelData.tipKey)
+                            }
                         }
                     }
+
                     Item { Layout.fillHeight: true }
-                    Controls.CheckBox { text: "Hide to tray on launch"; checked: appBackend.hideOnLaunch; onToggled: { appBackend.setSidebarToggles(checked, appBackend.minimizeOnClose, appBackend.padNav); root.syncGamepad() } }
-                    Controls.CheckBox { text: "Minimize to tray on close"; checked: appBackend.minimizeOnClose; onToggled: appBackend.setSidebarToggles(appBackend.hideOnLaunch, checked, appBackend.padNav) }
-                    Controls.CheckBox { text: "Gamepad UI navigation"; checked: appBackend.padNav; onToggled: { appBackend.setSidebarToggles(appBackend.hideOnLaunch, appBackend.minimizeOnClose, checked); root.syncGamepad() } }
-                    Text { Layout.leftMargin: 4; Layout.topMargin: 4; text: "v" + Qt.application.version + " · CXX-Qt 0.10"; color: root.pal.sub; font.pixelSize: 11 }
+
+                    // Instant EN / TR switcher
+                    Rectangle {
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.preferredWidth: 38
+                        Layout.preferredHeight: 28
+                        radius: Theme.radiusSm
+                        color: langMa.containsMouse ? Theme.hover : "transparent"
+                        border.width: 1
+                        border.color: langMa.containsMouse ? Theme.borderStrong : Theme.border
+                        Text {
+                            anchors.centerIn: parent
+                            text: I18n.lang === "tr" ? "TR" : "EN"
+                            color: Theme.textMuted
+                            font.pixelSize: Theme.fontXs
+                            font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            id: langMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: appBackend.changeUiLang(I18n.lang === "tr" ? "en" : "tr")
+                        }
+                        SgToolTip {
+                            visible: langMa.containsMouse
+                            text: I18n.t("nav.language") + " (EN / TR)\n" + I18n.helpBody("ui_lang")
+                        }
+                    }
+
+                    // Bottom Settings icon
+                    Item {
+                        id: setBtn
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 42
+                        readonly property bool isActive: root.pageIndex === 5
+
+                        Rectangle {
+                            visible: parent.isActive
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 3
+                            height: 22
+                            radius: 2
+                            color: Theme.accent
+                        }
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 38
+                            height: 38
+                            radius: Theme.radiusMd
+                            color: parent.isActive ? Theme.accentSoft : (setMa.containsMouse ? Theme.hover : "transparent")
+                            SgIcon {
+                                anchors.centerIn: parent
+                                name: "settings"
+                                size: 20
+                                strokeColor: setBtn.isActive ? Theme.accent : (setMa.containsMouse ? Theme.text : Theme.textMuted)
+                            }
+                        }
+                        MouseArea {
+                            id: setMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.switchPage(5)
+                        }
+                        SgToolTip { visible: setMa.containsMouse; text: I18n.t("nav.settings") }
+                    }
                 }
             }
 
             StackLayout {
-                Layout.fillWidth: true; Layout.fillHeight: true; currentIndex: root.pageIndex
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                currentIndex: root.pageIndex
+
                 LibraryPage  { id: libPage;      backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
                 EditorPage   { id: editorPage;   backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
                 ManagerPage  { id: mgrPage;      backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
@@ -165,31 +476,118 @@ Kirigami.ApplicationWindow {
             }
         }
 
+        // Log Drawer (hidden by default, expands smoothly from bottom bar)
+        LogDrawer { id: logDrawer; Layout.fillWidth: true; backend: appBackend; pal: root.pal }
+
+        // Minimal 34px Footer Bar (matches reference mockup!)
         Rectangle {
-            Layout.fillWidth: true; Layout.preferredHeight: 38; color: root.pal.side
-            Rectangle { anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right; height: 1; color: root.pal.border }
+            Layout.fillWidth: true
+            Layout.preferredHeight: Theme.footerHeight
+            color: root.hasWallpaper ? Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.78) : Theme.surface
+
+            Rectangle { anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right; height: 1; color: Theme.border }
+
             RowLayout {
-                anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 10
-                Controls.Button { Layout.preferredWidth: 132; text: logDrawer.opened ? "Log Drawer ▼" : "Log Drawer ▲"; onClicked: logDrawer.opened = !logDrawer.opened }
-                Text { Layout.fillWidth: true; text: appBackend.statusMessage; color: root.pal.sub; font.pixelSize: 11; elide: Text.ElideRight }
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 12
+                spacing: 12
+
+                Text {
+                    id: padFooterLbl
+                    Layout.fillWidth: true
+                    text: appBackend.activeTasks > 0
+                          ? (appBackend.statusMessage || root.footerPadSummary)
+                          : root.footerPadSummary
+                    color: appBackend.activeTasks > 0 ? Theme.accent : Theme.textMuted
+                    font.pixelSize: Theme.fontSm
+                    elide: Text.ElideRight
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.switchPage(3)
+                    }
+                }
+
+                Row {
+                    visible: root.width >= 860
+                    spacing: 16
+                    Text { text: I18n.t("lib.sc_launch"); color: Theme.textSubtle; font.pixelSize: Theme.fontSm }
+                    Text { text: I18n.t("lib.sc_stop");   color: Theme.textSubtle; font.pixelSize: Theme.fontSm }
+                    Text { text: I18n.t("lib.sc_swap");   color: Theme.textSubtle; font.pixelSize: Theme.fontSm }
+                }
+
+                SgButton {
+                    Layout.preferredWidth: 32
+                    Layout.preferredHeight: 24
+                    leftPadding: 0
+                    rightPadding: 0
+                    topPadding: 0
+                    bottomPadding: 0
+                    variant: logDrawer.opened ? "secondary" : "ghost"
+                    iconName: "terminal"
+                    iconSize: 14
+                    checked: logDrawer.opened
+                    tipText: I18n.t("nav.logs")
+                    onClicked: logDrawer.opened = !logDrawer.opened
+                }
             }
         }
-
-        LogDrawer { id: logDrawer; Layout.fillWidth: true; backend: appBackend; pal: root.pal }
     }
 
-    Controls.Dialog {
-        id: unsavedDlg; title: "Unsaved Changes"; modal: true; anchors.centerIn: parent; standardButtons: Controls.Dialog.Yes | Controls.Dialog.No
+    Basic.Dialog {
+        id: unsavedDlg
+        title: I18n.t("dlg.unsaved_title")
+        modal: true
+        anchors.centerIn: parent
+        implicitWidth: 380
+        width: Math.min(380, root.width - 40)
+        standardButtons: Basic.Dialog.Yes | Basic.Dialog.No
         onAccepted: {
             if (root.pageIndex === 1) editorPage.loadGame(editorPage.slug)
             else if (root.pageIndex === 5) settingsPage.loadFromJson(appBackend.uiCfgJson)
             root.applyPageSwitch(root.pendingPageIndex)
         }
-        Controls.Label { text: "Discard unsaved changes and switch page?" }
+        contentItem: Text { text: I18n.t("dlg.unsaved_body"); color: Theme.text; font.pixelSize: Theme.fontMd; wrapMode: Text.WordWrap }
+        background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
     }
-    Controls.Dialog {
-        id: quitDialog; title: "Tasks Running"; modal: true; anchors.centerIn: parent; standardButtons: Controls.Dialog.Yes | Controls.Dialog.No
+
+    Basic.Dialog {
+        id: quitDialog
+        title: I18n.t("dlg.quit_title")
+        modal: true
+        anchors.centerIn: parent
+        implicitWidth: 380
+        width: Math.min(380, root.width - 40)
+        standardButtons: Basic.Dialog.Yes | Basic.Dialog.No
         onAccepted: { root.quitting = true; appBackend.prepareQuit(); Qt.quit() }
-        Controls.Label { text: appBackend.activeTasks + " background task(s) are still running. Quit anyway?" }
+        contentItem: Text { text: I18n.tf("dlg.quit_body", { count: appBackend.activeTasks }); color: Theme.text; font.pixelSize: Theme.fontMd; wrapMode: Text.WordWrap }
+        background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
+    }
+
+    // Crisp 1px window outline & Wayland edge/corner resize strips when Windowed
+    Rectangle {
+        anchors.fill: parent
+        z: 1000
+        color: "transparent"
+        border.width: 1
+        border.color: Theme.borderStrong
+        visible: root.visibility === Window.Windowed
+    }
+    Item {
+        anchors.fill: parent
+        z: 1001
+        visible: root.visibility === Window.Windowed
+        readonly property int e: 5
+        readonly property int c: 12
+        MouseArea { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.leftMargin: parent.c; anchors.rightMargin: parent.c; height: parent.e; cursorShape: Qt.SizeVerCursor; onPressed: root.startSystemResize(Qt.TopEdge) }
+        MouseArea { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.leftMargin: parent.c; anchors.rightMargin: parent.c; height: parent.e; cursorShape: Qt.SizeVerCursor; onPressed: root.startSystemResize(Qt.BottomEdge) }
+        MouseArea { anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.topMargin: parent.c; anchors.bottomMargin: parent.c; width: parent.e; cursorShape: Qt.SizeHorCursor; onPressed: root.startSystemResize(Qt.LeftEdge) }
+        MouseArea { anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.right: parent.right; anchors.topMargin: parent.c; anchors.bottomMargin: parent.c; width: parent.e; cursorShape: Qt.SizeHorCursor; onPressed: root.startSystemResize(Qt.RightEdge) }
+        MouseArea { anchors.left: parent.left; anchors.top: parent.top; width: parent.c; height: parent.c; cursorShape: Qt.SizeFDiagCursor; onPressed: root.startSystemResize(Qt.TopEdge | Qt.LeftEdge) }
+        MouseArea { anchors.right: parent.right; anchors.top: parent.top; width: parent.c; height: parent.c; cursorShape: Qt.SizeBDiagCursor; onPressed: root.startSystemResize(Qt.TopEdge | Qt.RightEdge) }
+        MouseArea { anchors.left: parent.left; anchors.bottom: parent.bottom; width: parent.c; height: parent.c; cursorShape: Qt.SizeBDiagCursor; onPressed: root.startSystemResize(Qt.BottomEdge | Qt.LeftEdge) }
+        MouseArea { anchors.right: parent.right; anchors.bottom: parent.bottom; width: parent.c; height: parent.c; cursorShape: Qt.SizeFDiagCursor; onPressed: root.startSystemResize(Qt.BottomEdge | Qt.RightEdge) }
     }
 }

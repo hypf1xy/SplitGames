@@ -1,8 +1,9 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls as Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Dialogs as Dialogs
 import QtQuick.Layouts
+import io.splitgames.ui
 
 Item {
     id: st
@@ -10,17 +11,35 @@ Item {
     required property var pal
     required property var rootWin
 
-    property int tabIdx: 0
+    property int tabIdx: 0 // 0: Appearance & Window, 1: New Game Defaults, 2: Hotkeys & Paths, 3: Global Env
     property string loadedSnap: ""
     property string msgTitle: ""
     property string msgBody: ""
+    property bool dirty: false
 
+    readonly property bool wideNav: st.width >= 820
     readonly property var runnersList: {
         try { const a = JSON.parse(st.backend.runnersJson || "[]"); return Array.isArray(a) ? a : [] }
         catch (e) { return [] }
     }
+    readonly property var themeMeta: [
+        { id: "obsidian", name: "Obsidian Peach", bg: "#111214", surf: "#1C1E22", acc: "#EBC3A6" },
+        { id: "slate",    name: "Nordic Slate",   bg: "#101216", surf: "#1B1F27", acc: "#9AB8E0" },
+        { id: "moss",     name: "Mineral Moss",   bg: "#101312", surf: "#1B201E", acc: "#9AC7B2" },
+        { id: "paper",    name: "Warm Paper",     bg: "#F5F2EC", surf: "#FFFFFF", acc: "#A85E38" },
+        { id: "system",   name: I18n.tr("Follow System", "Sistemi İzle"), bg: "#16171A", surf: "#ECE8DF", acc: "#EBC3A6" }
+    ]
+    property string chosenTheme: "obsidian"
 
     function showMsg(t, b) { msgTitle = t; msgBody = b; infoDlg.open() }
+    function mapLegacyTheme(v) {
+        const s = String(v || "obsidian").toLowerCase()
+        if (s === "midnight") return "obsidian"
+        if (s === "graphite") return "slate"
+        if (s === "emerald") return "moss"
+        const ids = ["obsidian", "slate", "moss", "paper", "system"]
+        return ids.indexOf(s) >= 0 ? s : "obsidian"
+    }
     function setCombo(cb, val, fb) {
         const s = String(val === undefined || val === null ? fb : val).toLowerCase()
         const idx = cb.find(s)
@@ -74,7 +93,7 @@ Item {
 
         spWinW.value = Math.min(7680, Math.max(1020, parseInt(d.width ?? 1280) || 1280))
         spWinH.value = Math.min(4320, Math.max(660, parseInt(d.height ?? 820) || 820))
-        setCombo(cbTheme, d.ui_theme, "midnight")
+        chosenTheme = mapLegacyTheme(d.ui_theme)
         edRecipeUrl.text = String(d.recipe_index_url || "")
         edEmerg.text = String(d.emergency_shortcut || "Meta+Shift+Escape")
         cbHideLaunch.checked = !!d.hide_on_launch
@@ -91,6 +110,7 @@ Item {
             for (let i = 0; i < keys.length; i++) gEnvModel.append({ envKey: keys[i], envVal: String(d.default_env[keys[i]] ?? "") })
         }
         loadedSnap = JSON.stringify(collectObj())
+        dirty = false
     }
 
     function collectObj() {
@@ -101,7 +121,7 @@ Item {
             if (k) envObj[k] = String(it.envVal || "")
         }
         return {
-            width: spWinW.value, height: spWinH.value, ui_theme: cbTheme.currentText,
+            width: spWinW.value, height: spWinH.value, ui_theme: chosenTheme,
             recipe_index_url: edRecipeUrl.text.trim(), emergency_shortcut: edEmerg.text.trim(),
             hide_on_launch: cbHideLaunch.checked, minimize_on_close: cbTrayClose.checked,
             log_open: cbLogOpen.checked, pad_nav: cbPadNav.checked,
@@ -131,181 +151,355 @@ Item {
         }
     }
 
-    function hasUnsavedChanges() {
-        return loadedSnap.length > 0 && JSON.stringify(collectObj()) !== loadedSnap
-    }
-
+    function hasUnsavedChanges() { return loadedSnap.length > 0 && JSON.stringify(collectObj()) !== loadedSnap }
     function saveCurrent() {
         const err = st.backend.saveGlobalSettings(JSON.stringify(collectObj()))
-        if (err && err.length > 0) { showMsg("Save Error", err); return }
+        if (err && err.length > 0) { showMsg(I18n.t("common.error"), err); return }
         loadedSnap = JSON.stringify(collectObj())
+        dirty = false
         st.rootWin.syncGamepad()
     }
 
+    readonly property var navItems: [
+        { idx: 0, label: I18n.tr("Appearance & App", "Görünüm ve Uygulama") },
+        { idx: 1, label: I18n.tr("New Game Defaults", "Yeni Oyun Varsayılanı") },
+        { idx: 2, label: I18n.tr("Hotkeys & Paths", "Kısayol ve Yollar") },
+        { idx: 3, label: I18n.tr("Global Env", "Genel Ortam (Env)") }
+    ]
+
+    Connections {
+        target: st.backend
+        function onNativePicked(tok, fp) { if (tok === "settings_proton") cbProton.editText = fp; else if (tok === "settings_wall") { const e = st.backend.setWallpaper(fp); if (e) st.showMsg(I18n.t("common.error"), e) } }
+        function onNativePickerFallback(tok) { if (tok === "settings_proton") { protonDirDlg.currentFolder = st.backend.runnersUrl; protonDirDlg.open() } else if (tok === "settings_wall") { wallFileDlg.currentFolder = st.backend.homeUrl; wallFileDlg.open() } }
+    }
     Component.onCompleted: loadFromJson(st.backend.uiCfgJson)
     ListModel { id: gEnvModel }
 
     ColumnLayout {
-        anchors.fill: parent; anchors.margins: 16; spacing: 10
-        RowLayout {
-            Layout.fillWidth: true; spacing: 8
-            Text { text: "Global Settings"; color: "#f2f4fa"; font.pixelSize: 17; font.bold: true }
-            Item { Layout.fillWidth: true }
-            Controls.Button { text: "Open ui.json"; onClicked: st.backend.openFolder("ui_json") }
-            Controls.Button { text: "Factory Defaults"; onClicked: factoryDlg.open() }
-            Controls.Button { text: "Save"; highlighted: true; onClicked: st.saveCurrent() }
-        }
-        Text {
-            Layout.fillWidth: true; color: st.pal.sub; font.pixelSize: 11; wrapMode: Text.WordWrap
-            text: "Saved in ~/.config/split-gui/ui.json. Defaults apply only to newly added games and never alter existing saves."
-        }
-        Controls.TabBar {
-            Layout.fillWidth: true; currentIndex: st.tabIdx; onCurrentIndexChanged: st.tabIdx = currentIndex
-            Controls.TabButton { text: "New Game Defaults" }
-            Controls.TabButton { text: "App, Theme & Hotkeys" }
-            Controls.TabButton { text: "Global Env" }
-        }
+        anchors.fill: parent
+        spacing: 0
+
+        // Matching 62px page header
         Rectangle {
-            Layout.fillWidth: true; Layout.fillHeight: true; radius: 8
-            color: st.pal.side; border.width: 1; border.color: st.pal.border; clip: true
-            StackLayout {
-                anchors.fill: parent; currentIndex: st.tabIdx
-
-                Controls.ScrollView {
-                    contentWidth: availableWidth; clip: true
-                    GridLayout {
-                        width: parent.width - 32; x: 16; y: 14; columns: 2; columnSpacing: 14; rowSpacing: 8
-                        Controls.Label { text: "Default Profiles:" }
-Controls.TextField { id: edProfs; Layout.fillWidth: true }
-                        Controls.Label { text: "Default Proton:" }
-                        RowLayout { Layout.fillWidth: true; spacing: 6; Controls.ComboBox { id: cbProton; editable: true; Layout.fillWidth: true; model: st.runnersList } Controls.Button { text: "Browse..."; onClicked: { protonDirDlg.currentFolder = st.backend.runnersUrl; protonDirDlg.open() } } Controls.Button { text: "Reset"; onClicked: cbProton.editText = "Proton-GE Latest" } }
-                        Controls.Label { text: "Default Players:" }
-Controls.SpinBox { id: spPlayers; from: 1; to: 4 }
-                        Item {}
-Controls.CheckBox { id: cbVert; text: "Split 2P side-by-side (vertical_2p)" }
-                        Item {}
-Controls.CheckBox { id: cbSingle; text: "Force single-monitor split (single_monitor_split)" }
-                        Item {}
-Controls.CheckBox { id: cb169; text: "Force 16:9 aspect (force_16_9)" }
-                        Controls.Label { text: "Render Res:" }
-RowLayout { spacing: 6; Controls.SpinBox { id: spRw; from: 320; to: 7680; editable: true } Controls.Label { text: "x" } Controls.SpinBox { id: spRh; from: 240; to: 4320; editable: true } }
-                        Controls.Label { text: "Scaler:" }
-Controls.ComboBox { id: cbScaler; model: ["", "fit", "stretch", "fill", "integer"] }
-                        Item {}
-Controls.CheckBox { id: cbStretchWide; text: "Stretch ultrawide panels (stretch_wide)" }
-                        Item {}
-Controls.CheckBox { id: cb600p; text: "Render sub-600p windows at 600p (lowres_600p)" }
-                        Controls.Label { text: "FPS Limit:" }
-Controls.SpinBox { id: spFps; from: 0; to: 360; editable: true }
-                        Controls.Label { text: "MangoHud AF:" }
-Controls.SpinBox { id: spAf; from: 0; to: 16 }
-                        Controls.Label { text: "vkBasalt:" }
-Controls.ComboBox { id: cbVkbasalt; model: ["auto", "true", "false"] }
-                        Item {}
-Controls.CheckBox { id: cbGrab; text: "Grab mouse cursor (grab_cursor)" }
-                        Controls.Label { text: "Launch Delay (s):" }
-Controls.SpinBox { id: spPause; from: 0; to: 1500; stepSize: 25; textFromValue: (v) => (v / 100.0).toFixed(2); valueFromText: (t) => Math.round((parseFloat(t) || 0) * 100) }
-                        Item {}
-Controls.CheckBox { id: cbAutoReg; text: "Auto-register shortcuts on split-add" }
-                        Controls.Label { text: "3P Layout Mode:" }
-Controls.ComboBox { id: cbLayoutMode; model: ["auto", "3x1", "1x3"] }
-                        Controls.Label { text: "Divider Gap (px):" }
-Controls.SpinBox { id: spDivider; from: 0; to: 16 }
-                        Controls.Label { text: "Border Color:" }
-Controls.TextField { id: edBcolor; placeholderText: "#000000"; Layout.preferredWidth: 180 }
-                        Item {}
-Controls.CheckBox { id: cbHidePanels; text: "Auto-hide KDE panels (hide_panels)" }
-                        Item {}
-Controls.CheckBox { id: cbCpuAff; text: "Split CPU cores per player (cpu_affinity=auto)" }
-                        Item {}
-Controls.CheckBox { id: cbExitChord; text: "Enable Start+Select exit chord" }
-                        Item {}
-Controls.CheckBox { id: cbBackdrop; text: "Black backdrop / border curtain (black_backdrop)" }
-                        Controls.Label { text: "WM Backend:" }
-Controls.ComboBox { id: cbWm; model: ["auto", "kwin", "hyprland", "niri"] }
-                        Controls.Label { text: "WOW64:" }
-Controls.ComboBox { id: cbWow64; model: ["auto", "true", "false"] }
-                        Item {}
-Controls.CheckBox { id: cbSony; text: "PROTON_SONY_HIDRAW_XINPUT=1 (sony_xinput)" }
-                        Controls.Label { text: "Hidraw:" }
-Controls.ComboBox { id: cbHidraw; model: ["auto", "true", "false"] }
-                        Controls.Label { text: "Goldberg Mode:" }
-Controls.ComboBox { id: cbGbMode; model: ["auto", "dll", "steamclient", "none"] }
-                        Controls.Label { text: "Goldberg Win Var:" }
-Controls.ComboBox { id: cbGbWin; model: ["experimental", "regular"] }
-                        Controls.Label { text: "Goldberg Linux Var:" }
-Controls.ComboBox { id: cbGbLin; model: ["regular", "experimental"] }
-                        Controls.Label { text: "EOS Mode:" }
-Controls.ComboBox { id: cbEos; model: ["auto", "dll", "none"] }
-                        Controls.Label { text: "Galaxy Mode:" }
-Controls.ComboBox { id: cbGalaxy; model: ["auto", "dll", "none"] }
-                        Controls.Label { text: "Virtual LAN (netns):" }
-Controls.ComboBox { id: cbNetns; model: ["auto", "true", "false"] }
-                        Controls.Label { text: "Net Backend:" }
-Controls.ComboBox { id: cbNetBackend; model: ["auto", "netns", "pasta", "none"] }
-                        Controls.Label { text: "Disable Overlay:" }
-Controls.ComboBox { id: cbOvlMode; model: ["auto", "true", "false"] }
-                        Controls.Label { text: "Steam Runtime:" }
-Controls.ComboBox { id: cbSrt; model: ["auto", "none", "scout", "soldier", "sniper", "4"] }
-                        Item {}
-Controls.CheckBox { id: cbIsoTmp; text: "Isolate /tmp (isolate_tmp)" }
-                        Item {}
-Controls.CheckBox { id: cbIsoDbus; text: "Isolate D-Bus (isolate_dbus)" }
-                        Item {}
-Controls.CheckBox { id: cbExpWl; text: "Expose Wayland (expose_wayland)" }
-                        Item {}
-Controls.CheckBox { id: cbIsoDev; text: "Minimal /dev (isolate_dev)" }
-                    }
+            Layout.fillWidth: true
+            Layout.preferredHeight: 62
+            color: "transparent"
+            RowLayout {
+                anchors.fill: parent; anchors.leftMargin: 24; anchors.rightMargin: 24; spacing: 10
+                Text { text: I18n.t("nav.settings"); color: Theme.text; font.pixelSize: Theme.fontXl; font.weight: Font.DemiBold }
+                Rectangle {
+                    visible: st.hasUnsavedChanges()
+                    Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.accent
                 }
+                Item { Layout.fillWidth: true }
+                SgButton { iconName: "folder"; text: st.width >= 760 ? "ui.json" : ""; tipText: I18n.tr("Open ~/.config/split-gui/ui.json", "~/.config/split-gui/ui.json dosyasını aç"); onClicked: st.backend.openFolder("ui_json") }
+                SgButton { text: I18n.tr("Modern 2026", "Modern 2026"); tipText: I18n.tr("Load modern 2026 defaults (gamescope, fit, 60 FPS, black backdrop, hide panels, CPU affinity, NTSync, WOW64=auto, grab_cursor=off).", "Modern 2026 varsayılanlarını yükle (gamescope, fit, 60 FPS, siyah perde, panel gizle, CPU affinity, NTSync, WOW64=auto, grab_cursor=kapalı)."); onClicked: factoryDlg.open() }
+                SgButton { variant: "primary"; text: I18n.t("common.save"); onClicked: st.saveCurrent() }
+            }
+            Rectangle { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; height: 1; color: Theme.border }
+        }
 
-                Controls.ScrollView {
-                    contentWidth: availableWidth; clip: true
-                    GridLayout {
-                        width: parent.width - 32; x: 16; y: 14; columns: 2; columnSpacing: 14; rowSpacing: 9
-                        Controls.Label { text: "Window Size:" }
-                        RowLayout { spacing: 6; Controls.SpinBox { id: spWinW; from: 1020; to: 7680; editable: true } Controls.Label { text: "x" } Controls.SpinBox { id: spWinH; from: 660; to: 4320; editable: true } }
-                        Controls.Label { text: "UI Theme:" }
-Controls.ComboBox { id: cbTheme; model: ["system", "midnight", "graphite", "emerald"] }
-                        Controls.Label { text: "Recipe Index URL:" }
-Controls.TextField { id: edRecipeUrl; Layout.fillWidth: true; placeholderText: "Optional https://.../index.json" }
-                        Controls.Label { text: "Emergency Stop Key:" }
-                        RowLayout {
-                            Layout.fillWidth: true; spacing: 6
-                            Controls.TextField { id: edEmerg; Layout.fillWidth: true; placeholderText: "Meta+Shift+Escape" }
-                            Controls.Button { text: "Update split-stop.desktop"; onClicked: { const e = st.backend.applyEmergencyShortcut(edEmerg.text); if (e) st.showMsg("Error", e); else st.showMsg("Updated", "split-stop.desktop updated atomically. Reload KDE shortcuts to apply.") } }
+        // Compact horizontal pills when narrow
+        Flow {
+            visible: !st.wideNav
+            Layout.fillWidth: true
+            Layout.leftMargin: 18; Layout.rightMargin: 18; Layout.topMargin: 12
+            spacing: 6
+            Repeater {
+                model: st.navItems
+                delegate: SgButton {
+                    required property var modelData
+                    implicitHeight: 30
+                    variant: st.tabIdx === modelData.idx ? "secondary" : "ghost"
+                    checked: st.tabIdx === modelData.idx
+                    text: modelData.label
+                    onClicked: st.tabIdx = modelData.idx
+                }
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
+            // Left sub-navigation sidebar (Linear/Raycast/Heroic style!)
+            Rectangle {
+                visible: st.wideNav
+                Layout.preferredWidth: 204
+                Layout.fillHeight: true
+                color: Theme.isDark ? Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.50) : Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.65)
+                Rectangle { anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 1; color: Theme.border }
+                ColumnLayout {
+                    anchors.fill: parent; anchors.margins: 14; spacing: 4
+                    Repeater {
+                        model: st.navItems
+                        delegate: Rectangle {
+                            id: snItem
+                            required property var modelData
+                            readonly property bool active: st.tabIdx === modelData.idx
+                            Layout.fillWidth: true; Layout.preferredHeight: 36; radius: Theme.radiusMd
+                            color: active ? Theme.accentSoft : (snMa.containsMouse ? Theme.hover : "transparent")
+                            border.width: active ? 1 : 0
+                            border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.28)
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.left: parent.left; anchors.leftMargin: 12; anchors.right: parent.right; anchors.rightMargin: 10
+                                text: snItem.modelData.label
+                                color: snItem.active ? Theme.accent : (snMa.containsMouse ? Theme.text : Theme.textMuted)
+                                font.pixelSize: Theme.fontSm
+                                font.weight: snItem.active ? Font.DemiBold : Font.Medium
+                                elide: Text.ElideRight
+                            }
+                            MouseArea { id: snMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: st.tabIdx = snItem.modelData.idx }
                         }
-                        Item {}
-Controls.CheckBox { id: cbHideLaunch; text: "Hide to tray on launch" }
-                        Item {}
-Controls.CheckBox { id: cbTrayClose; text: "Minimize to tray on close" }
-                        Item {}
-Controls.CheckBox { id: cbLogOpen; text: "Open log drawer on startup" }
-                        Item {}
-Controls.CheckBox { id: cbPadNav; text: "Enable gamepad UI navigation" }
-                        Item {}
-Controls.CheckBox { id: cbDefGs; text: "Check 'Use gamescope' by default" }
-                        Item {}
-Controls.CheckBox { id: cbWarnUnsaved; text: "Warn on unsaved edits when switching pages" }
-                        Controls.Label { text: "Backups to Keep:" }
-Controls.SpinBox { id: spPrune; from: 0; to: 50 }
-                        Item {}
-Text { color: st.pal.sub; font.pixelSize: 11; text: "In-app hotkeys: Ctrl+L Launch | Ctrl+K Stop | Ctrl+T Swap Screens | Ctrl+R Refresh" }
+                    }
+                    Item { Layout.fillHeight: true }
+                    Text {
+                        Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 8
+                        text: I18n.tr("Changes to defaults apply only to newly added games.", "Varsayılan değişiklikleri yalnızca yeni eklenen oyunlara uygulanır.")
+                        color: Theme.textSubtle; font.pixelSize: Theme.fontXs; wrapMode: Text.WordWrap; lineHeight: 1.3
                     }
                 }
+            }
+
+            // Centered readable content area (maxWidth: 820px!)
+            Basic.ScrollView {
+                id: settingspageScroll1
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+                clip: true
+                Basic.ScrollBar.vertical.policy: Basic.ScrollBar.AsNeeded; Basic.ScrollBar.horizontal.policy: Basic.ScrollBar.AlwaysOff
+                Binding { target: settingspageScroll1.contentItem; property: "boundsBehavior"; value: Flickable.StopAtBounds; when: settingspageScroll1.contentItem !== null && settingspageScroll1.contentItem.hasOwnProperty("boundsBehavior") }
 
                 Item {
+                    width: parent.width
+                    implicitHeight: contentCol.implicitHeight + 52
+
                     ColumnLayout {
-                        anchors.fill: parent; anchors.margins: 12; spacing: 8
-                        Text { color: st.pal.sub; font.pixelSize: 11; text: "Default env injected by split-add into newly created games." }
-                        RowLayout { Controls.Button { text: "Add Row"; onClicked: gEnvModel.append({ envKey: "", envVal: "" }) } Controls.Button { text: "Remove Selected"; onClicked: { if (gEnvView.currentIndex >= 0) gEnvModel.remove(gEnvView.currentIndex) } } Item { Layout.fillWidth: true } }
-                        ListView {
-                            id: gEnvView; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 6; model: gEnvModel
-                            delegate: RowLayout {
-                                id: envRow
-                                required property int index; required property string envKey; required property string envVal
-                                width: ListView.view.width; spacing: 8
-                                Controls.TextField { Layout.preferredWidth: 240; text: envRow.envKey; placeholderText: "KEY"; onTextEdited: gEnvModel.setProperty(envRow.index, "envKey", text); onActiveFocusChanged: { if (activeFocus) gEnvView.currentIndex = envRow.index } }
-                                Controls.TextField { Layout.fillWidth: true; text: envRow.envVal; placeholderText: "VALUE"; onTextEdited: gEnvModel.setProperty(envRow.index, "envVal", text); onActiveFocusChanged: { if (activeFocus) gEnvView.currentIndex = envRow.index } }
+                        id: contentCol
+                        width: Math.min(820, Math.max(300, parent.width - 48))
+                        x: Math.max(24, Math.round((parent.width - width) / 2))
+                        y: 22
+                        spacing: 22
+
+                        // TAB 0: Appearance & App
+                        ColumnLayout {
+                            visible: st.tabIdx === 0
+                            Layout.fillWidth: true; spacing: 20
+
+                            SgSection {
+                                title: I18n.tr("Language & Theme", "Dil ve Tema")
+                                subtitle: I18n.tr("Switch interface language and palette immediately.", "Arayüz dilini ve renk paletini yeniden başlatmadan değiştirin.")
+
+                                SgSettingRow {
+                                    label: I18n.tr("Language", "Dil"); helpKey: "ui_lang"
+                                    RowLayout {
+                                        spacing: 8
+                                        SgButton { implicitHeight: 32; checked: I18n.lang === "en"; text: "English"; onClicked: st.backend.changeUiLang("en") }
+                                        SgButton { implicitHeight: 32; checked: I18n.lang === "tr"; text: "Türkçe"; onClicked: st.backend.changeUiLang("tr") }
+                                    }
+                                }
+
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+
+                                SgSettingRow {
+                                    label: I18n.tr("Background Wallpaper", "Arka Plan Görseli")
+                                    helpText: I18n.tr("PNG, JPG, or WebP displayed softly behind the entire interface (max 25 MB).", "Tüm arayüzün arkasında yumuşak perdeyle gösterilen PNG, JPG veya WebP görseli (maks 25 MB).")
+                                    RowLayout {
+                                        spacing: 8
+                                        SgButton { iconName: "folder"; text: I18n.tr("Choose…", "Seç…"); onClicked: st.backend.pickNative("settings_wall", "open", I18n.tr("Choose Wallpaper", "Duvar Kağıdı Seç"), st.backend.homeUrl, "Images (*.png *.jpg *.jpeg *.webp)") }
+                                        SgButton { text: I18n.tr("Default", "Varsayılan"); enabled: String(st.backend.wallpaperMode) !== "builtin"; tipText: I18n.tr("Restore built-in Obsidian Peach ambient wallpaper.", "Yerleşik Obsidian Peach duvar kağıdına dön."); onClicked: st.backend.resetWallpaperDefault() }
+                                        SgButton { variant: "danger"; text: I18n.t("common.clear"); enabled: String(st.backend.wallpaperMode) !== "none"; onClicked: st.backend.clearWallpaper() }
+                                    }
+                                }
+
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+
+                                Text { text: I18n.tr("Color Palette", "Renk Paleti"); color: Theme.textMuted; font.pixelSize: Theme.fontSm }
+                                Flow {
+                                    Layout.fillWidth: true; spacing: 10
+                                    Repeater {
+                                        model: st.themeMeta
+                                        delegate: Rectangle {
+                                            id: swCard
+                                            required property var modelData
+                                            readonly property bool isSel: st.chosenTheme === modelData.id
+                                            width: 146; height: 68; radius: Theme.radiusMd
+                                            color: modelData.bg
+                                            border.width: isSel ? 2 : 1
+                                            border.color: isSel ? Theme.accent : (swMa.containsMouse ? Theme.borderStrong : Theme.border)
+                                            Column {
+                                                anchors.fill: parent; anchors.margins: 10; spacing: 8
+                                                Row {
+                                                    spacing: 6
+                                                    Rectangle { width: 16; height: 16; radius: 8; color: swCard.modelData.surf; border.width: 1; border.color: "#44888888" }
+                                                    Rectangle { width: 16; height: 16; radius: 8; color: swCard.modelData.acc }
+                                                }
+                                                Text {
+                                                    width: parent.width
+                                                    text: swCard.modelData.name
+                                                    color: swCard.modelData.id === "paper" ? "#1C1B19" : "#F0F1F4"
+                                                    font.pixelSize: Theme.fontXs
+                                                    font.weight: swCard.isSel ? Font.DemiBold : Font.Medium
+                                                    elide: Text.ElideRight
+                                                }
+                                            }
+                                            MouseArea {
+                                                id: swMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                onClicked: { st.chosenTheme = swCard.modelData.id; Theme.themeId = swCard.modelData.id }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SgSection {
+                                title: I18n.tr("Window & Tray", "Pencere ve Sistem Tepsisi")
+                                SgSettingRow { label: I18n.tr("Hide on launch", "Başlatınca gizle"); helpKey: "hide_on_launch"; SgSwitch { id: cbHideLaunch; text: I18n.tr("Send to tray when a game starts", "Oyun başlayınca tepsiye gizle") } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: I18n.tr("Minimize on close", "Kapatınca küçült"); helpKey: "minimize_on_close"; SgSwitch { id: cbTrayClose; text: I18n.tr("Keep running in system tray", "Çıkmak yerine tepside çalıştır") } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: I18n.tr("Startup log drawer", "Açılışta kayıtlar"); helpKey: "log_open"; SgSwitch { id: cbLogOpen; text: I18n.tr("Open log panel automatically", "Alt kayıt panelini otomatik aç") } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: I18n.tr("Gamepad navigation", "Gamepad gezinmesi"); helpKey: "pad_nav"; SgSwitch { id: cbPadNav; text: I18n.tr("Control Library with D-pad & A/B/X/Y", "Kütüphaneyi kontrolcü ile yönet") } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: I18n.tr("Default gamescope", "Varsayılan gamescope"); helpKey: "use_gamescope"; SgSwitch { id: cbDefGs; text: I18n.tr("Pre-check Use gamescope in Library", "Kütüphanede gamescope seçili gelsin") } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: I18n.tr("Unsaved warning", "Kaydedilmemiş uyarı"); helpKey: "warn_unsaved_nav"; SgSwitch { id: cbWarnUnsaved; text: I18n.tr("Prompt before leaving edited pages", "Değişiklik varsa sayfa geçişinde sor") } }
+                            }
+                        }
+
+                        // TAB 1: New Game Defaults (neatly grouped into 4 calm cards!)
+                        ColumnLayout {
+                            visible: st.tabIdx === 1
+                            Layout.fillWidth: true; spacing: 20
+
+                            SgSection {
+                                title: I18n.tr("Profiles & Runner", "Profiller ve Çalıştırıcı")
+                                SgSettingRow { label: I18n.tr("Default Profiles", "Varsayılan Profiller"); helpText: I18n.tr("Default profile folder names assigned to newly added games.", "Yeni eklenen oyunlara atanan profil klasör adları."); SgTextField { id: edProfs; Layout.fillWidth: true } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: I18n.tr("Default Proton", "Varsayılan Proton"); helpKey: "proton"; SgComboBox { id: cbProton; editable: true; Layout.fillWidth: true; model: st.runnersList } SgButton { text: I18n.t("common.browse"); onClicked: st.backend.pickNative("settings_proton", "dir", "Proton", st.backend.runnersUrl, "") } SgButton { variant: "ghost"; text: I18n.t("common.reset"); onClicked: cbProton.editText = "Proton-GE Latest" } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: I18n.tr("Default Players", "Varsayılan Oyuncu"); helpText: I18n.tr("Default split-screen player count (1–4).", "Varsayılan oyuncu sayısı (1–4)."); SgSpinBox { id: spPlayers; from: 1; to: 4 } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: "Steam Runtime"; helpKey: "steam_runtime"; SgComboBox { id: cbSrt; model: ["auto", "none", "scout", "soldier", "sniper", "4"] } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: "auto_register"; helpKey: "no_register"; SgSwitch { id: cbAutoReg; text: I18n.tr("Create desktop shortcut on add", "Oyun eklerken kısayol oluştur") } }
+                            }
+
+                            SgSection {
+                                title: I18n.tr("Display & Performance", "Ekran ve Performans")
+                                SgSettingRow { label: I18n.tr("Side-by-side 2P", "Yan yana 2P"); helpKey: "vertical_2p"; SgSwitch { id: cbVert; text: "vertical_2p" } }
+                                SgSettingRow { label: I18n.tr("Single monitor", "Tek monitör"); helpKey: "single_monitor_split"; SgSwitch { id: cbSingle; text: "single_monitor_split" } }
+                                SgSettingRow { label: "16:9"; helpKey: "force_16_9"; SgSwitch { id: cb169; text: "force_16_9" } }
+                                SgSettingRow { label: I18n.tr("Render Resolution", "Render Çözünürlüğü"); helpKey: "render_res"; SgSpinBox { id: spRw; from: 320; to: 7680; editable: true } Text { text: "×"; color: Theme.textMuted } SgSpinBox { id: spRh; from: 240; to: 4320; editable: true } }
+                                SgSettingRow { label: I18n.tr("Scaler", "Ölçekleyici"); helpKey: "scaler"; SgComboBox { id: cbScaler; model: ["", "fit", "stretch", "fill", "integer"] } }
+                                SgSettingRow { label: "stretch_wide"; helpKey: "stretch_wide"; SgSwitch { id: cbStretchWide; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "lowres_600p"; helpKey: "lowres_600p"; SgSwitch { id: cb600p; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: I18n.tr("FPS Limit", "FPS Sınırı"); helpKey: "fps_limit"; SgSpinBox { id: spFps; from: 0; to: 360; editable: true } }
+                                SgSettingRow { label: "MangoHud AF"; helpKey: "mangohud_af"; SgSpinBox { id: spAf; from: 0; to: 16 } }
+                                SgSettingRow { label: "vkBasalt"; helpKey: "vkbasalt"; SgComboBox { id: cbVkbasalt; model: ["auto", "true", "false"] } }
+                                SgSettingRow { label: "grab_cursor"; helpKey: "grab_cursor"; SgSwitch { id: cbGrab; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: I18n.tr("Launch Delay (s)", "Başlatma Gecikmesi (sn)"); helpKey: "pause_between_starts"; SgSpinBox { id: spPause; from: 0; to: 1500; stepSize: 25; textFromValue: (v) => (v / 100.0).toFixed(2); valueFromText: (t) => Math.round((parseFloat(t) || 0) * 100) } }
+                                SgSettingRow { label: I18n.tr("3P Layout Mode", "3P Düzen Modu"); helpKey: "layout_mode"; SgComboBox { id: cbLayoutMode; model: ["auto", "3x1", "1x3"] } }
+                                SgSettingRow { label: I18n.tr("Divider Gap (px)", "Ayırıcı Boşluk (px)"); helpKey: "divider_px"; SgSpinBox { id: spDivider; from: 0; to: 16 } }
+                                SgSettingRow { label: I18n.tr("Border Color", "Kenar Rengi"); helpKey: "border_color"; SgTextField { id: edBcolor; placeholderText: "#111214"; Layout.preferredWidth: 160 } }
+                                SgSettingRow { label: "hide_panels"; helpKey: "hide_panels"; SgSwitch { id: cbHidePanels; text: I18n.tr("Hide KDE panels", "KDE panellerini gizle") } }
+                                SgSettingRow { label: "cpu_affinity"; helpKey: "cpu_affinity"; SgSwitch { id: cbCpuAff; text: "auto" } }
+                                SgSettingRow { label: "exit_chord"; helpKey: "exit_chord"; SgSwitch { id: cbExitChord; text: "Start + Select" } }
+                                SgSettingRow { label: "black_backdrop"; helpKey: "black_backdrop"; SgSwitch { id: cbBackdrop; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: I18n.tr("WM Backend", "WM Altyapısı"); helpKey: "wm_backend"; SgComboBox { id: cbWm; model: ["auto", "kwin", "hyprland", "niri"] } }
+                            }
+
+                            SgSection {
+                                title: I18n.tr("Controllers & Emulators", "Kontrolcü ve Emülatörler")
+                                SgSettingRow { label: "WOW64"; helpKey: "wow64"; SgComboBox { id: cbWow64; model: ["auto", "true", "false"] } }
+                                SgSettingRow { label: "sony_xinput"; helpKey: "sony_xinput"; SgSwitch { id: cbSony; text: "PROTON_SONY_HIDRAW_XINPUT=1" } }
+                                SgSettingRow { label: "hidraw"; helpKey: "hidraw"; SgComboBox { id: cbHidraw; model: ["auto", "true", "false"] } }
+                                SgSettingRow { label: "Goldberg Mode"; helpKey: "goldberg_mode"; SgComboBox { id: cbGbMode; model: ["auto", "dll", "steamclient", "none"] } }
+                                SgSettingRow { label: "Goldberg Win"; helpKey: "goldberg_variant"; SgComboBox { id: cbGbWin; model: ["experimental", "regular"] } }
+                                SgSettingRow { label: "Goldberg Linux"; helpKey: "goldberg_variant"; SgComboBox { id: cbGbLin; model: ["regular", "experimental"] } }
+                                SgSettingRow { label: "EOS Mode"; helpKey: "eos_mode"; SgComboBox { id: cbEos; model: ["auto", "dll", "none"] } }
+                                SgSettingRow { label: "Galaxy Mode"; helpKey: "galaxy_mode"; SgComboBox { id: cbGalaxy; model: ["auto", "dll", "none"] } }
+                            }
+
+                            SgSection {
+                                title: I18n.tr("Network & Isolation", "Ağ ve İzolasyon")
+                                SgSettingRow { label: "netns"; helpKey: "netns"; SgComboBox { id: cbNetns; model: ["auto", "true", "false"] } }
+                                SgSettingRow { label: "Net Backend"; helpKey: "net_backend"; SgComboBox { id: cbNetBackend; model: ["auto", "netns", "pasta", "none"] } }
+                                SgSettingRow { label: "no_overlay"; helpKey: "no_overlay"; SgComboBox { id: cbOvlMode; model: ["auto", "true", "false"] } }
+                                SgSettingRow { label: "isolate_tmp"; helpKey: "isolate_tmp"; SgSwitch { id: cbIsoTmp; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "isolate_dbus"; helpKey: "isolate_dbus"; SgSwitch { id: cbIsoDbus; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "expose_wayland"; helpKey: "expose_wayland"; SgSwitch { id: cbExpWl; text: I18n.tr("Enabled", "Açık") } }
+                                SgSettingRow { label: "isolate_dev"; helpKey: "isolate_dev"; SgSwitch { id: cbIsoDev; text: I18n.tr("Enabled", "Açık") } }
+                            }
+                        }
+
+                        // TAB 2: Hotkeys & Paths
+                        ColumnLayout {
+                            visible: st.tabIdx === 2
+                            Layout.fillWidth: true; spacing: 20
+
+                            SgSection {
+                                title: I18n.tr("Shortcuts", "Kısayollar")
+                                SgSettingRow {
+                                    label: I18n.tr("Emergency Stop Key", "Acil Durdurma Tuşu"); helpKey: "emergency_shortcut"
+                                    SgTextField { id: edEmerg; Layout.fillWidth: true; placeholderText: "Meta+Shift+Escape" }
+                                    SgButton { text: I18n.t("common.apply"); onClicked: { const e = st.backend.applyEmergencyShortcut(edEmerg.text); if (e) st.showMsg(I18n.t("common.error"), e); else st.showMsg(I18n.t("common.ok"), I18n.tr("split-stop.desktop updated atomically.", "split-stop.desktop atomik olarak güncellendi.")) } }
+                                }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                Text {
+                                    Layout.fillWidth: true
+                                    color: Theme.textMuted; font.pixelSize: Theme.fontSm; font.family: Theme.monoFamily
+                                    wrapMode: Text.WordWrap
+                                    text: "Ctrl+L  Launch   ·   Ctrl+K  Stop   ·   Ctrl+T  Swap   ·   Ctrl+R  Refresh   ·   F11  Fullscreen"
+                                }
+                            }
+
+                            SgSection {
+                                title: I18n.tr("Window & Backups", "Pencere ve Yedekler")
+                                SgSettingRow {
+                                    label: I18n.tr("Legacy Window Size", "Varsayılan Pencere Boyutu")
+                                    helpText: I18n.tr("Normal window size saved in legacy ui.json.", "Pencere modunda ui.json içine yazılan boyut.")
+                                    SgSpinBox { id: spWinW; from: 1020; to: 7680; editable: true }
+                                    Text { text: "×"; color: Theme.textMuted }
+                                    SgSpinBox { id: spWinH; from: 660; to: 4320; editable: true }
+                                }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: I18n.tr("Backups to Keep", "Tutulacak Yedek"); helpKey: "prune_backups_keep"; SgSpinBox { id: spPrune; from: 0; to: 50 } }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                SgSettingRow { label: "Recipe Index URL"; helpKey: "recipe_index_url"; SgTextField { id: edRecipeUrl; Layout.fillWidth: true; placeholderText: "https://…/index.json" } }
+                            }
+                        }
+
+                        // TAB 3: Global Env
+                        SgSection {
+                            visible: st.tabIdx === 3
+                            title: I18n.tr("Default Environment Variables", "Varsayılan Ortam Değişkenleri")
+                            subtitle: I18n.tr("Injected by split-add into newly created game configs.", "Yeni eklenen oyun ayarlarına split-add tarafından eklenir.")
+
+                            RowLayout {
+                                spacing: 8
+                                SgButton { text: I18n.tr("Add Row", "Satır Ekle"); onClicked: gEnvModel.append({ envKey: "", envVal: "" }) }
+                                SgButton { variant: "danger"; text: I18n.tr("Remove Selected", "Seçiliyi Sil"); onClicked: { if (gEnvView.currentIndex >= 0) gEnvModel.remove(gEnvView.currentIndex) } }
+                                Item { Layout.fillWidth: true }
+                            }
+                            ListView {
+                                id: gEnvView
+                                interactive: false
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: Math.max(120, gEnvModel.count * 42)
+                                clip: true; spacing: 8; model: gEnvModel
+                                delegate: RowLayout {
+                                    id: envRow; required property int index; required property string envKey; required property string envVal
+                                    width: ListView.view ? ListView.view.width : 400; spacing: 8
+                                    SgTextField { Layout.preferredWidth: Math.min(240, envRow.width * 0.42); text: envRow.envKey; placeholderText: "KEY"; onTextEdited: gEnvModel.setProperty(envRow.index, "envKey", text); onActiveFocusChanged: { if (activeFocus) gEnvView.currentIndex = envRow.index } }
+                                    SgTextField { Layout.fillWidth: true; text: envRow.envVal; placeholderText: "VALUE"; onTextEdited: gEnvModel.setProperty(envRow.index, "envVal", text); onActiveFocusChanged: { if (activeFocus) gEnvView.currentIndex = envRow.index } }
+                                }
                             }
                         }
                     }
@@ -315,6 +509,18 @@ Text { color: st.pal.sub; font.pixelSize: 11; text: "In-app hotkeys: Ctrl+L Laun
     }
 
     Dialogs.FolderDialog { id: protonDirDlg; onAccepted: cbProton.editText = st.backend.urlToPath(selectedFolder.toString()) }
-    Controls.Dialog { id: factoryDlg; title: "Factory Defaults"; modal: true; anchors.centerIn: parent; standardButtons: Controls.Dialog.Yes | Controls.Dialog.No; onAccepted: st.loadFromJson(st.backend.factoryUiCfgJson()); Controls.Label { text: "Load default values into form?" } }
-    Controls.Dialog { id: infoDlg; title: st.msgTitle; modal: true; anchors.centerIn: parent; width: 420; standardButtons: Controls.Dialog.Ok; Controls.Label { text: st.msgBody; wrapMode: Text.WordWrap; width: parent.width } }
+    Dialogs.FileDialog { id: wallFileDlg; nameFilters: ["Images (*.png *.jpg *.jpeg *.webp)"]; onAccepted: { const e = st.backend.setWallpaper(st.backend.urlToPath(selectedFile.toString())); if (e) st.showMsg(I18n.t("common.error"), e) } }
+    Basic.Dialog {
+        id: factoryDlg; title: I18n.tr("Modern 2026 Defaults", "Modern 2026 Varsayılanları"); modal: true; anchors.centerIn: parent; implicitWidth: 380; width: Math.min(380, st.width - 40)
+        standardButtons: Basic.Dialog.Yes | Basic.Dialog.No
+        onAccepted: st.loadFromJson(st.backend.factoryUiCfgJson())
+        contentItem: Text { text: I18n.tr("Load recommended modern 2026 defaults into the form? Click Save afterwards to apply.", "Önerilen modern 2026 varsayılanları forma yüklensin mi? Uygulamak için ardından Kaydet düğmesine basın."); color: Theme.text; font.pixelSize: Theme.fontMd; wrapMode: Text.WordWrap }
+        background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
+    }
+    Basic.Dialog {
+        id: infoDlg; title: st.msgTitle; modal: true; anchors.centerIn: parent; implicitWidth: 420; width: Math.min(420, st.width - 40)
+        standardButtons: Basic.Dialog.Ok
+        contentItem: Text { text: st.msgBody; color: Theme.text; font.pixelSize: Theme.fontMd; wrapMode: Text.WordWrap }
+        background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
+    }
 }

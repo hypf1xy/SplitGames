@@ -34,7 +34,6 @@ jobs:
             libgl-dev libxkbcommon-dev libwayland-dev libzstd-dev \
             qmake6 qt6-base-dev qt6-base-dev-tools qt6-declarative-dev \
             qt6-declarative-dev-tools qt6-svg-dev qt6-svg-plugins qt6-wayland \
-            libkirigami-dev qml6-module-org-kde-kirigami qml6-module-org-kde-desktop \
             qml6-module-qtquick-controls qml6-module-qtquick-layouts \
             qml6-module-qtquick-window qml6-module-qtquick-dialogs \
             qml6-module-qtquick-templates qml6-module-qtqml-workerscript \
@@ -88,8 +87,6 @@ jobs:
             "$GITHUB_WORKSPACE/$IMG" --appimage-extract >/dev/null
             test -f squashfs-root/usr/plugins/platforms/libqxcb.so
             ls -la squashfs-root/usr/plugins/platforms/
-            test -d squashfs-root/usr/qml/org/kde/kirigami
-            test -d squashfs-root/usr/qml/org/kde/desktop
             test -x squashfs-root/usr/lib/splitgames/split-netexec
             for bin in squashfs-root/usr/bin/split-gui-rs squashfs-root/usr/bin/splitgames squashfs-root/usr/plugins/platforms/libqxcb.so squashfs-root/usr/plugins/platforms/libqwayland.so; do
               [ -e "$bin" ] || continue

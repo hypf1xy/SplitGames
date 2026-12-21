@@ -69,12 +69,13 @@ jobs:
             build-essential cmake pkg-config libgl-dev libxkbcommon-dev libwayland-dev \
             qmake6 qt6-base-dev qt6-base-dev-tools qt6-declarative-dev \
             qt6-declarative-dev-tools qt6-svg-dev \
-            libkirigami-dev qml6-module-org-kde-kirigami qml6-module-org-kde-desktop \
             qml6-module-qtquick-controls qml6-module-qtquick-layouts \
             qml6-module-qtquick-window qml6-module-qtquick-dialogs \
             qml6-module-qtquick-templates qml6-module-qtqml-workerscript qml6-module-qtqml-models
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Clippy split-gui
+        run: cargo clippy --locked -p split-gui --all-targets -- -D warnings
       - name: Build split-gui
         run: cargo build --locked -p split-gui
       - name: Run qmllint
@@ -104,12 +105,12 @@ jobs:
           fi
           QML_RC=0
           "$QMLLINT" "${QML_INC[@]}" "${QML_FILES[@]}" >"$QML_OUT" 2>&1 || QML_RC=$?
-          QML_FILTERED="$(grep -Ev 'is listed as component in .*qmldir but does not exist' "$QML_OUT" | sed '/^[[:space:]]*$/d' || true)"
+          QML_FILTERED="$(grep -Ev 'is listed as component in .*qmldir but does not exist|not declared as singleton in qmldir' "$QML_OUT" | sed '/^[[:space:]]*$/d' || true)"
           if [ -n "$QML_FILTERED" ]; then
             printf '%s\n' "$QML_FILTERED" >&2
             exit 1
           fi
-          if [ "$QML_RC" -ne 0 ] && ! grep -q 'is listed as component in .*qmldir but does not exist' "$QML_OUT"; then
+          if [ "$QML_RC" -ne 0 ] && ! grep -q 'is listed as component in .*qmldir but does not exist|not declared as singleton in qmldir' "$QML_OUT"; then
             cat "$QML_OUT" >&2
             exit "$QML_RC"
           fi

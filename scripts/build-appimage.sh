@@ -123,11 +123,6 @@ copy_qml_mod() {
   fi
 }
 for mod in \
-  org/kde/kirigami \
-  org/kde/desktop \
-  org/kde/qqc2desktopstyle \
-  org/kde/sonnet \
-  org/kde/iconstheme \
   QtQml/Models \
   QtQuick/Dialogs; do
   copy_qml_mod "$mod"
@@ -137,7 +132,6 @@ for pdir in \
   wayland-decoration-client \
   wayland-graphics-integration-client \
   wayland-shell-integration \
-  kf6/kirigami \
   iconengines \
   imageformats; do
   if [ -d "$QT_PLUGINS_DIR/$pdir" ] && [ ! -d "$APPDIR/usr/plugins/$pdir" ]; then
@@ -146,10 +140,6 @@ for pdir in \
   fi
 done
 
-if [ ! -d "$APPDIR/usr/qml/org/kde/kirigami" ]; then
-  echo "ERROR: org.kde.kirigami QML module missing from AppDir!" >&2
-  exit 1
-fi
 
 # linuxdeploy --deploy-deps-only recursive DEGIL; .so iceren TUM alt klasorleri tek tek ver
 mapfile -t DEP_SUBDIRS < <(
@@ -267,13 +257,7 @@ export QML2_IMPORT_PATH="$HERE/usr/qml"
 if [ "${SPLIT_KEEP_QT_THEME:-0}" != "1" ]; then
   unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
 fi
-if [ -z "${QT_QUICK_CONTROLS_STYLE:-}" ]; then
-  if [ -d "$HERE/usr/qml/org/kde/desktop" ]; then
-    export QT_QUICK_CONTROLS_STYLE="org.kde.desktop"
-  else
-    export QT_QUICK_CONTROLS_STYLE="Fusion"
-  fi
-fi
+export QT_QUICK_CONTROLS_STYLE="${QT_QUICK_CONTROLS_STYLE:-Basic}"
 
 exec "$HERE/usr/bin/split-gui-rs" "$@"
 APPRUN

@@ -7,8 +7,12 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QPainter>
+#include <QPainterPath>
+#include <QPen>
 #include <QPixmap>
-#include <QRect>
+#include <QPointF>
+#include <QPolygonF>
+#include <QRectF>
 #include <QUrl>
 #include <Qt>
 
@@ -23,18 +27,35 @@ bool sg_open_local_path(const QString& path) {
 }
 
 void sg_set_app_icon() {
-    QPixmap pm(64, 64);
-    pm.fill(QColor(0, 0, 0, 0));
+    constexpr int S = 128;
+    QPixmap pm(S, S);
+    pm.fill(Qt::transparent);
+
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, true);
+
+    QPainterPath clip;
+    clip.addRoundedRect(QRectF(8.0, 8.0, 112.0, 112.0), 28.0, 28.0);
+    p.setClipPath(clip);
+
     p.setPen(Qt::NoPen);
-    p.setBrush(QColor("#141821"));
-    p.drawRoundedRect(QRect(2, 2, 60, 60), 14, 14);
-    p.setBrush(QColor("#4f8cff"));
-    p.drawRoundedRect(QRect(10, 12, 20, 40), 5, 5);
-    p.setBrush(QColor("#22c55e"));
-    p.drawRoundedRect(QRect(34, 12, 20, 40), 5, 5);
+    QPolygonF upperLeft;
+    upperLeft << QPointF(0.0, 0.0) << QPointF(S, 0.0) << QPointF(0.0, S);
+    p.setBrush(QColor("#F0F1F4"));
+    p.drawPolygon(upperLeft);
+
+    QPolygonF lowerRight;
+    lowerRight << QPointF(S, 0.0) << QPointF(S, S) << QPointF(0.0, S);
+    p.setBrush(QColor("#EBC3A6"));
+    p.drawPolygon(lowerRight);
+
+    QPen gap(QColor("#111214"), 6.4, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
+    p.setPen(gap);
+    p.drawLine(QPointF(0.0, S * 0.5), QPointF(S, S * 0.5));
+    p.drawLine(QPointF(S * 0.5, 0.0), QPointF(S * 0.5, S * 0.5));
+    p.drawLine(QPointF(0.0, S), QPointF(S, 0.0));
     p.end();
+
     QGuiApplication::setWindowIcon(QIcon(pm));
 }
 

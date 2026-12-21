@@ -20,6 +20,12 @@ pub mod qobject {
         #[qproperty(i32, win_width, cxx_name = "winWidth")]
         #[qproperty(i32, win_height, cxx_name = "winHeight")]
         #[qproperty(QString, ui_theme, cxx_name = "uiTheme")]
+        #[qproperty(QString, ui_lang, cxx_name = "uiLang")]
+        #[qproperty(QString, window_mode, cxx_name = "windowMode")]
+        #[qproperty(i32, normal_width, cxx_name = "normalWidth")]
+        #[qproperty(i32, normal_height, cxx_name = "normalHeight")]
+        #[qproperty(QString, wallpaper_url, cxx_name = "wallpaperUrl")]
+        #[qproperty(QString, wallpaper_mode, cxx_name = "wallpaperMode")]
         #[qproperty(QString, ui_cfg_json, cxx_name = "uiCfgJson")]
         #[qproperty(bool, hide_on_launch, cxx_name = "hideOnLaunch")]
         #[qproperty(bool, minimize_on_close, cxx_name = "minimizeOnClose")]
@@ -96,6 +102,12 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "profilesModelUpdated"]
         fn profiles_model_updated(self: Pin<&mut SplitApp>);
+        #[qsignal]
+        #[cxx_name = "nativePicked"]
+        fn native_picked(self: Pin<&mut SplitApp>, token: QString, path: QString);
+        #[qsignal]
+        #[cxx_name = "nativePickerFallback"]
+        fn native_picker_fallback(self: Pin<&mut SplitApp>, token: QString);
 
         #[qinvokable]
         #[cxx_name = "refreshAll"]
@@ -218,6 +230,27 @@ pub mod qobject {
         #[cxx_name = "prepareQuit"]
         fn prepare_quit(self: Pin<&mut SplitApp>);
         #[qinvokable]
+        #[cxx_name = "changeUiLang"]
+        fn change_ui_lang(self: Pin<&mut SplitApp>, lang: &QString);
+        #[qinvokable]
+        #[cxx_name = "setWallpaper"]
+        fn set_wallpaper(self: Pin<&mut SplitApp>, src_path: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "clearWallpaper"]
+        fn clear_wallpaper(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "resetWallpaperDefault"]
+        fn reset_wallpaper_default(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "saveWindowState"]
+        fn save_window_state(
+            self: Pin<&mut SplitApp>,
+            normal_w: i32,
+            normal_h: i32,
+            mode: &QString,
+            log_open: bool,
+        );
+        #[qinvokable]
         #[cxx_name = "showTrayNotify"]
         fn show_tray_notify(self: Pin<&mut SplitApp>, msg: &QString);
 
@@ -277,6 +310,16 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "scanGameDir"]
         fn scan_game_dir(self: &SplitApp, path_or_url: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "pickNative"]
+        fn pick_native(
+            self: Pin<&mut SplitApp>,
+            token: &QString,
+            mode: &QString,
+            title: &QString,
+            start_path: &QString,
+            filter: &QString,
+        );
     }
 
     impl cxx_qt::Initialize for SplitApp {}
@@ -286,6 +329,7 @@ pub mod qobject {
 use crate::gamepad::{GamepadHandle, spawn_monitor};
 use crate::ipc::{IpcGuard, socket_path, spawn_server};
 use crate::runner::spawn_cli;
+use crate::prefs::{GuiPrefs, normalize_lang, normalize_window_mode};
 use crate::tray::{SplitTray, spawn_tray};
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
@@ -318,6 +362,15 @@ pub struct SplitAppRust {
     win_width: i32,
     win_height: i32,
     ui_theme: QString,
+    ui_lang: QString,
+    window_mode: QString,
+    normal_width: i32,
+    normal_height: i32,
+    wallpaper_url: QString,
+    wallpaper_mode: QString,
+    gui_prefs: GuiPrefs,
+    tray_is_tr: Arc<AtomicBool>,
+    mgr_busy: bool,
     ui_cfg_json: QString,
     hide_on_launch: bool,
     minimize_on_close: bool,
@@ -392,7 +445,16 @@ impl Default for SplitAppRust {
         Self {
             win_width: 1280,
             win_height: 820,
-            ui_theme: QString::from("midnight"),
+            ui_theme: QString::from("obsidian"),
+            ui_lang: QString::from("en"),
+            window_mode: QString::from("normal"),
+            normal_width: 1240,
+            normal_height: 780,
+            wallpaper_url: QString::default(),
+            wallpaper_mode: QString::from("builtin"),
+            gui_prefs: GuiPrefs::default(),
+            tray_is_tr: Arc::new(AtomicBool::new(false)),
+            mgr_busy: false,
             ui_cfg_json: QString::from("{}"),
             hide_on_launch: false,
             minimize_on_close: true,
@@ -478,8 +540,32 @@ impl cxx_qt::Initialize for qobject::SplitApp {
                 return;
             }
         };
-        let (ui_cfg, warn) = UiConfig::load(&paths);
+        let (ui_cfg, warn) = if paths.ui_json().exists() {
+            UiConfig::load(&paths)
+        } else {
+            (modern_2026_ui_cfg(), None)
+        };
         let had_err = warn.is_some();
+        let (mut gui_prefs, had_wp_mode) = GuiPrefs::load_with_meta(
+            &paths.gui_config_dir(),
+            ui_cfg.width as i32,
+            ui_cfg.height as i32,
+        );
+        let existing_wp = find_wallpaper_url(&paths.gui_config_dir());
+        // Preserve already-picked custom wallpaper if migrating from older gui-prefs.json
+        if !had_wp_mode && !existing_wp.is_empty() {
+            gui_prefs.wallpaper_mode = "custom".to_string();
+        } else if gui_prefs.wallpaper_mode == "custom" && existing_wp.is_empty() {
+            gui_prefs.wallpaper_mode = "builtin".to_string();
+        }
+        let is_tr = gui_prefs.ui_lang == "tr";
+        self.as_mut().set_ui_lang(QString::from(gui_prefs.ui_lang.as_str()));
+        self.as_mut().set_window_mode(QString::from(gui_prefs.window_mode.as_str()));
+        self.as_mut().set_normal_width(gui_prefs.normal_width);
+        self.as_mut().set_normal_height(gui_prefs.normal_height);
+        self.as_mut().set_wallpaper_url(QString::from(existing_wp.as_str()));
+        self.as_mut().set_wallpaper_mode(QString::from(gui_prefs.wallpaper_mode.as_str()));
+        self.rust().tray_is_tr.store(is_tr, Ordering::Relaxed);
         let dir_url = |p: &Path| {
             let t = if p.is_dir() { p } else { paths.home.as_path() };
             QString::from(path_to_file_url(&t.to_string_lossy()).as_str())
@@ -515,6 +601,7 @@ impl cxx_qt::Initialize for qobject::SplitApp {
             r.paths = Some(paths.clone());
             r.ui_cfg = ui_cfg;
             r.ui_had_load_err = had_err;
+            r.gui_prefs = gui_prefs;
         }
         self.as_mut().refresh_all();
         self.as_mut().refresh_editor_aux();
@@ -524,7 +611,7 @@ impl cxx_qt::Initialize for qobject::SplitApp {
                 .set_status_message(QString::from(format!("WARN: {w}").as_str()));
         }
         if !smoke {
-            let th = spawn_tray(self.qt_thread());
+            let th = spawn_tray(self.qt_thread(), Arc::clone(&self.rust().tray_is_tr));
             let tray_ok = th.is_some();
             let ig = spawn_server(socket_path(&paths), self.qt_thread());
             let gp = spawn_monitor(self.qt_thread());
@@ -1226,7 +1313,7 @@ impl qobject::SplitApp {
         };
         match set_profile_steamid(&paths, &name.to_string(), &sid.to_string()) {
             Ok(_) => {
-                if let Ok(pv) = serde_json::to_value(&get_profiles_info(&paths)) {
+                if let Ok(pv) = serde_json::to_value(get_profiles_info(&paths)) {
                     crate::models::publish_profiles_from_value(&pv);
                 }
                 self.as_mut().profiles_model_updated();
@@ -1515,6 +1602,167 @@ impl qobject::SplitApp {
         };
         if cfg.save(&paths, had_err).is_ok() {
             self.as_mut().rust_mut().ui_had_load_err = false;
+        }
+    }
+
+    pub fn set_wallpaper(mut self: Pin<&mut Self>, src_path: &QString) -> QString {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const MAX_WALLPAPER_BYTES: u64 = 25 * 1024 * 1024;
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths unavailable.");
+        };
+        let raw = file_url_to_local_path(&src_path.to_string());
+        let src = Path::new(raw.trim());
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            return QString::from("Supported formats: PNG, JPG, JPEG, WebP.");
+        }
+
+        let src_file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(src)
+        {
+            Ok(f) => f,
+            Err(e) => return QString::from(format!("Cannot open image: {e}").as_str()),
+        };
+        let Ok(meta) = src_file.metadata() else {
+            return QString::from("Cannot inspect selected file.");
+        };
+        if !meta.is_file() {
+            return QString::from("Selected path must be a regular image file.");
+        }
+        if meta.len() > MAX_WALLPAPER_BYTES {
+            return QString::from("Image must be 25 MB or smaller.");
+        }
+
+        let mut buf = Vec::with_capacity(meta.len().min(MAX_WALLPAPER_BYTES) as usize);
+        if let Err(e) = src_file.take(MAX_WALLPAPER_BYTES + 1).read_to_end(&mut buf) {
+            return QString::from(format!("Failed to read image: {e}").as_str());
+        }
+        if buf.len() as u64 > MAX_WALLPAPER_BYTES {
+            return QString::from("Image must be 25 MB or smaller.");
+        }
+        if !is_valid_image_magic(&buf) {
+            return QString::from("File content is not a valid PNG, JPEG, or WebP image.");
+        }
+
+        let dir = paths.gui_config_dir();
+        if let Err(e) = fs::create_dir_all(&dir) {
+            return QString::from(e.to_string().as_str());
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dst = dir.join(format!("wallpaper-{nanos}.{ext}"));
+        let tmp = dir.join(format!(".wallpaper-{nanos}.tmp"));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            out.write_all(&buf)?;
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&tmp, &dst)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return QString::from(e.to_string().as_str());
+        }
+
+        remove_old_wallpapers(&dir, Some(&dst));
+        self.as_mut()
+            .set_wallpaper_url(QString::from(path_to_file_url(&dst.to_string_lossy()).as_str()));
+        self.as_mut().set_wallpaper_mode(QString::from("custom"));
+        let prefs = {
+            let mut r = self.as_mut().rust_mut();
+            r.gui_prefs.wallpaper_mode = "custom".to_string();
+            r.gui_prefs.clone()
+        };
+        let _ = prefs.save(&dir);
+        QString::default()
+    }
+
+    pub fn reset_wallpaper_default(mut self: Pin<&mut Self>) {
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        let dir = paths.gui_config_dir();
+        remove_old_wallpapers(&dir, None);
+        self.as_mut().set_wallpaper_url(QString::default());
+        self.as_mut().set_wallpaper_mode(QString::from("builtin"));
+        let prefs = {
+            let mut r = self.as_mut().rust_mut();
+            r.gui_prefs.wallpaper_mode = "builtin".to_string();
+            r.gui_prefs.clone()
+        };
+        let _ = prefs.save(&dir);
+    }
+
+    pub fn clear_wallpaper(mut self: Pin<&mut Self>) {
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        let dir = paths.gui_config_dir();
+        remove_old_wallpapers(&dir, None);
+        self.as_mut().set_wallpaper_url(QString::default());
+        self.as_mut().set_wallpaper_mode(QString::from("none"));
+        let prefs = {
+            let mut r = self.as_mut().rust_mut();
+            r.gui_prefs.wallpaper_mode = "none".to_string();
+            r.gui_prefs.clone()
+        };
+        let _ = prefs.save(&dir);
+    }
+
+    pub fn change_ui_lang(mut self: Pin<&mut Self>, lang: &QString) {
+        let norm = normalize_lang(&lang.to_string());
+        self.rust().tray_is_tr.store(norm == "tr", Ordering::Relaxed);
+        self.as_mut().set_ui_lang(QString::from(norm.as_str()));
+        let target = {
+            let mut r = self.as_mut().rust_mut();
+            r.gui_prefs.ui_lang = norm;
+            r.paths.as_ref().map(|p| (p.gui_config_dir(), r.gui_prefs.clone()))
+        };
+        if let Some((dir, prefs)) = target {
+            let _ = prefs.save(&dir);
+        }
+    }
+
+    pub fn save_window_state(
+        mut self: Pin<&mut Self>,
+        normal_w: i32,
+        normal_h: i32,
+        mode: &QString,
+        log_open: bool,
+    ) {
+        let norm_mode = normalize_window_mode(&mode.to_string());
+        let nw = normal_w.clamp(760, 7680);
+        let nh = normal_h.clamp(520, 4320);
+        self.as_mut().save_state(nw.max(1020), nh.max(660), log_open);
+        let target = {
+            let mut r = self.as_mut().rust_mut();
+            r.gui_prefs.normal_width = nw;
+            r.gui_prefs.normal_height = nh;
+            r.gui_prefs.window_mode = norm_mode.clone();
+            r.paths.as_ref().map(|p| (p.gui_config_dir(), r.gui_prefs.clone()))
+        };
+        self.as_mut().set_normal_width(nw);
+        self.as_mut().set_normal_height(nh);
+        self.as_mut().set_window_mode(QString::from(norm_mode.as_str()));
+        if let Some((dir, prefs)) = target {
+            let _ = prefs.save(&dir);
         }
     }
 
@@ -1902,26 +2150,39 @@ impl qobject::SplitApp {
     }
 
     pub fn refresh_manager_data(mut self: Pin<&mut Self>) {
+        if self.rust().quitting.load(Ordering::Acquire) || self.rust().mgr_busy {
+            return;
+        }
         let Some(paths) = self.rust().paths.clone() else {
             return;
         };
-        let lutris =
-            serde_json::to_string(&list_lutris_games(&paths)).unwrap_or_else(|_| "[]".into());
-        let handlers: Vec<Value> = list_handlers(&paths).into_iter().map(|h| json!({"name": h.name, "kind": h.kind, "size_fmt": fmt_size(h.size), "path": h.path})).collect();
-        let mut usage = Map::new();
-        for (sg, _) in &self.rust().games {
-            let (ab, sb) = get_game_disk_usage(&paths, sg);
-            usage.insert(
-                sg.clone(),
-                json!({"app": fmt_size(ab), "saves": fmt_size(sb)}),
-            );
-        }
-        self.as_mut()
-            .set_lutris_json(QString::from(lutris.as_str()));
-        self.as_mut()
-            .set_handlers_json(QString::from(Value::Array(handlers).to_string().as_str()));
-        self.as_mut()
-            .set_disk_usage_json(QString::from(Value::Object(usage).to_string().as_str()));
+        let slugs: Vec<String> = self.rust().games.iter().map(|(s, _)| s.clone()).collect();
+        self.as_mut().rust_mut().mgr_busy = true;
+        let qt = self.qt_thread();
+        thread::spawn(move || {
+            let lutris =
+                serde_json::to_string(&list_lutris_games(&paths)).unwrap_or_else(|_| "[]".into());
+            let handlers: Vec<Value> = list_handlers(&paths)
+                .into_iter()
+                .map(|h| json!({"name": h.name, "kind": h.kind, "size_fmt": fmt_size(h.size), "path": h.path}))
+                .collect();
+            let handlers_js = Value::Array(handlers).to_string();
+            let mut usage = Map::new();
+            for sg in slugs {
+                let (ab, sb) = get_game_disk_usage(&paths, &sg);
+                usage.insert(sg, json!({"app": fmt_size(ab), "saves": fmt_size(sb)}));
+            }
+            let usage_js = Value::Object(usage).to_string();
+            let _ = qt.queue(move |mut q| {
+                q.as_mut().rust_mut().mgr_busy = false;
+                if q.rust().quitting.load(Ordering::Acquire) {
+                    return;
+                }
+                q.as_mut().set_lutris_json(QString::from(lutris.as_str()));
+                q.as_mut().set_handlers_json(QString::from(handlers_js.as_str()));
+                q.as_mut().set_disk_usage_json(QString::from(usage_js.as_str()));
+            });
+        });
     }
 
     pub fn list_plugins_json(&self, slug: &QString) -> QString {
@@ -1993,7 +2254,7 @@ impl qobject::SplitApp {
 
     pub fn factory_ui_cfg_json(&self) -> QString {
         QString::from(
-            serde_json::to_string(&UiConfig::default())
+            serde_json::to_string(&modern_2026_ui_cfg())
                 .unwrap_or_else(|_| "{}".into())
                 .as_str(),
         )
@@ -2071,6 +2332,25 @@ impl qobject::SplitApp {
         }
     }
 
+    pub fn pick_native(
+        self: Pin<&mut Self>,
+        token: &QString,
+        mode: &QString,
+        title: &QString,
+        start_path: &QString,
+        filter: &QString,
+    ) {
+        let local_start = file_url_to_local_path(&start_path.to_string());
+        crate::picker::spawn_picker(
+            self.qt_thread(),
+            token.to_string(),
+            mode.to_string(),
+            title.to_string(),
+            local_start,
+            filter.to_string(),
+        );
+    }
+
     pub fn scan_game_dir(&self, path_or_url: &QString) -> QString {
         let raw = self.url_to_path(path_or_url).to_string();
         let trimmed = raw.trim();
@@ -2142,6 +2422,137 @@ impl qobject::SplitApp {
             }
             "tool" if code == 0 => self.as_mut().refresh_all(),
             _ => {}
+        }
+    }
+}
+
+/// Modern December 2026 defaults (CachyOS / KDE Plasma 6.8 Wayland / Proton 11 / gamescope).
+/// Keeps split-core intact while giving fresh installs and "Defaults" modern values.
+fn modern_2026_ui_cfg() -> UiConfig {
+    let mut map = serde_json::to_value(UiConfig::default())
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let mut set_str = |k: &str, v: &str| {
+        map.insert(k.to_string(), Value::String(v.to_string()));
+    };
+    set_str("ui_theme", "obsidian");
+    set_str("default_scaler", "fit");
+    set_str("default_vkbasalt", "auto");
+    set_str("default_layout_mode", "auto");
+    set_str("default_border_color", "#111214");
+    set_str("default_cpu_affinity", "auto");
+    set_str("default_wm_backend", "auto");
+    set_str("default_wow64", "auto");
+    set_str("default_hidraw", "auto");
+    set_str("default_goldberg_mode", "auto");
+    set_str("default_goldberg_variant_win", "experimental");
+    set_str("default_goldberg_variant_linux", "regular");
+    set_str("default_eos_mode", "auto");
+    set_str("default_galaxy_mode", "auto");
+    set_str("default_netns_mode", "auto");
+    set_str("default_net_backend", "auto");
+    set_str("default_no_overlay_mode", "auto");
+    set_str("default_steam_runtime", "auto");
+
+    for (k, v) in [
+        ("hide_on_launch", true),
+        ("minimize_on_close", true),
+        ("log_open", false),
+        ("pad_nav", true),
+        ("default_use_gamescope", true),
+        ("warn_unsaved_nav", true),
+        ("default_vertical_2p", true),
+        ("default_single_monitor_split", false),
+        ("default_force_16_9", false),
+        ("default_stretch_wide", false),
+        ("default_lowres_600p", false),
+        ("default_grab_cursor", false),
+        ("default_auto_register", true),
+        ("default_hide_panels", true),
+        ("default_exit_chord", true),
+        ("default_black_backdrop", true),
+        ("default_sony_xinput", true),
+        ("default_isolate_tmp", false),
+        ("default_isolate_dbus", false),
+        ("default_expose_wayland", false),
+        ("default_isolate_dev", false),
+    ] {
+        map.insert(k.to_string(), Value::Bool(v));
+    }
+
+    for (k, v) in [
+        ("prune_backups_keep", 3_i64),
+        ("default_players", 2_i64),
+        ("default_render_w", 1280_i64),
+        ("default_render_h", 720_i64),
+        ("default_fps_limit", 60_i64),
+        ("default_mangohud_af", 16_i64),
+        ("default_divider_px", 0_i64),
+    ] {
+        map.insert(k.to_string(), json!(v));
+    }
+    map.insert("default_pause_between_starts".to_string(), json!(1.0));
+    map.insert("default_env".to_string(), json!({ "PROTON_USE_NTSYNC": "1" }));
+
+    UiConfig::from_json_map(map)
+}
+
+fn is_valid_image_magic(buf: &[u8]) -> bool {
+    let is_png = buf.len() >= 8 && &buf[..8] == b"\x89PNG\r\n\x1a\n";
+    let is_jpeg = buf.len() >= 3 && &buf[..3] == b"\xff\xd8\xff";
+    let is_webp = buf.len() >= 12 && &buf[..4] == b"RIFF" && &buf[8..12] == b"WEBP";
+    is_png || is_jpeg || is_webp
+}
+
+fn is_wallpaper_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    (low.starts_with("wallpaper.") || low.starts_with("wallpaper-"))
+        && [".png", ".jpg", ".jpeg", ".webp"]
+            .iter()
+            .any(|ext| low.ends_with(ext))
+}
+
+fn find_wallpaper_url(dir: &Path) -> String {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return String::new();
+    };
+    let mut found: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !is_wallpaper_name(&name) {
+                return None;
+            }
+            let p = e.path();
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_file() {
+                Some((meta.modified().ok(), p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    found
+        .first()
+        .map(|(_, p)| path_to_file_url(&p.to_string_lossy()))
+        .unwrap_or_default()
+}
+
+fn remove_old_wallpapers(dir: &Path, keep: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let p = e.path();
+        if is_wallpaper_name(&name)
+            && keep != Some(p.as_path())
+            && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = fs::remove_file(p);
         }
     }
 }

@@ -14,8 +14,6 @@ depends=(
   'qt6-base'
   'qt6-declarative'
   'qt6-svg'
-  'kirigami'
-  'qqc2-desktop-style'
 )
 makedepends=(
   'cargo'

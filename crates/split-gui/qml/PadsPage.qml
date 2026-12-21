@@ -1,6 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls as Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Layouts
 import io.splitgames.ui
 
@@ -9,13 +9,12 @@ Item {
     required property var backend
     required property var pal
     required property var rootWin
+    required property PadListModel padModel
+    required property ProfileListModel profileModel
 
     property int curPadRow: -1
     property int curProfRow: -1
     property alias padTestChecked: cbPadTest.checked
-
-    required property PadListModel padModel
-    required property ProfileListModel profileModel
 
     Connections {
         target: padsPage.backend
@@ -28,193 +27,184 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 18
-        spacing: 12
-
-        RowLayout {
-            Layout.fillWidth: true
-            Text { text: "Connected Controllers (Persistent Order)"; color: "#f2f4fa"; font.pixelSize: 17; font.bold: true }
-            Item { Layout.fillWidth: true }
-            Controls.Button { text: "Refresh"; onClicked: padsPage.backend.refreshAll() }
-            Controls.Button { text: "Up"; onClicked: padsPage.backend.movePad(padsPage.curPadRow, -1) }
-            Controls.Button { text: "Down"; onClicked: padsPage.backend.movePad(padsPage.curPadRow, 1) }
-            Controls.Button { text: "Swap P1 ↔ P2"; onClicked: padsPage.backend.swapPadOrder() }
-            Controls.Button { text: "Reset"; onClicked: padsPage.backend.resetPadOrder() }
-        }
+        spacing: 0
 
         Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 210
-            radius: 8
-            color: padsPage.pal.bar
-            border.width: 1
-            border.color: padsPage.pal.border
-            clip: true
+            Layout.fillWidth: true; Layout.preferredHeight: 62; color: "transparent"
+            RowLayout {
+                anchors.fill: parent; anchors.leftMargin: 24; anchors.rightMargin: 24; spacing: 10
+                Text { text: I18n.t("nav.players"); color: Theme.text; font.pixelSize: Theme.fontXl; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
+                SgButton { iconName: "refresh"; text: I18n.t("common.refresh"); onClicked: padsPage.backend.refreshAll() }
+            }
+            Rectangle { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; height: 1; color: Theme.border }
+        }
 
-            ColumnLayout {
-                anchors.fill: parent
-                spacing: 0
+        Basic.ScrollView {
+            id: padspageScroll1
+            Layout.fillWidth: true; Layout.fillHeight: true
+            contentWidth: availableWidth; clip: true
+            Basic.ScrollBar.vertical.policy: Basic.ScrollBar.AsNeeded; Basic.ScrollBar.horizontal.policy: Basic.ScrollBar.AlwaysOff
+                Binding { target: padspageScroll1.contentItem; property: "boundsBehavior"; value: Flickable.StopAtBounds; when: padspageScroll1.contentItem !== null && padspageScroll1.contentItem.hasOwnProperty("boundsBehavior") }
 
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 30
-                    color: padsPage.pal.hover
-                    RowLayout {
-                        anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
-                        Text { Layout.preferredWidth: 46; text: "Order"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                        Text { Layout.fillWidth: true; text: "Controller Name"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                        Text { Layout.preferredWidth: 150; text: "Event"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                        Text { Layout.preferredWidth: 80; text: "JS"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                        Text { Layout.fillWidth: true; text: "Physical Path"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                        Text { Layout.preferredWidth: 110; text: "Uniq"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                    }
-                }
+            Item {
+                width: parent.width
+                implicitHeight: pCol.implicitHeight + 52
 
-                ListView {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    clip: true
-                    model: padsPage.padModel
-                    delegate: Rectangle {
-                        id: padRow
-                        required property int index
-                        required property string name
-                        required property string event
-                        required property string jsText
-                        required property string phys
-                        required property string uniq
-                        width: ListView.view.width
-                        height: 30
-                        color: padsPage.curPadRow === index ? padsPage.pal.btn : (index % 2 === 1 ? padsPage.pal.card : padsPage.pal.bar)
-                        MouseArea { anchors.fill: parent; onClicked: padsPage.curPadRow = padRow.index }
-                        RowLayout {
-                            anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
-                            Text { Layout.preferredWidth: 46; text: String(padRow.index + 1); color: padsPage.pal.txt; font.pixelSize: 12 }
-                            Text { Layout.fillWidth: true; text: padRow.name; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.preferredWidth: 150; text: padRow.event; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.preferredWidth: 80; text: padRow.jsText; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.fillWidth: true; text: padRow.phys; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.preferredWidth: 110; text: padRow.uniq; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
+                ColumnLayout {
+                    id: pCol
+                    width: Math.min(960, Math.max(300, parent.width - 48))
+                    x: Math.max(24, Math.round((parent.width - width) / 2))
+                    y: 22
+                    spacing: 22
+
+                    SgSection {
+                        title: I18n.tr("Connected Controllers", "Bağlı Kontrolcüler")
+                        subtitle: I18n.tr("Persistent player order saved across launches.", "Başlatmalar arasında korunan kalıcı oyuncu sırası.")
+
+                        Flow {
+                            Layout.fillWidth: true; spacing: 8
+                            SgButton { text: I18n.tr("Up", "Yukarı"); enabled: padsPage.curPadRow > 0; onClicked: padsPage.backend.movePad(padsPage.curPadRow, -1) }
+                            SgButton { text: I18n.tr("Down", "Aşağı"); enabled: padsPage.curPadRow >= 0 && padsPage.curPadRow < padsPage.padModel.count - 1; onClicked: padsPage.backend.movePad(padsPage.curPadRow, 1) }
+                            SgButton { iconName: "swap"; text: "P1 ↔ P2"; onClicked: padsPage.backend.swapPadOrder() }
+                            SgButton { variant: "ghost"; text: I18n.t("common.reset"); onClicked: padsPage.backend.resetPadOrder() }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Math.max(120, Math.min(260, padsPage.padModel.count * 40 + 34))
+                            radius: Theme.radiusMd; color: Theme.bg; border.width: 1; border.color: Theme.border; clip: true
+                            ColumnLayout {
+                                anchors.fill: parent; spacing: 0
+                                Rectangle {
+                                    Layout.fillWidth: true; Layout.preferredHeight: 32; color: Theme.elevated
+                                    RowLayout {
+                                        anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
+                                        Text { Layout.preferredWidth: 44; text: I18n.tr("Slot", "Sıra"); color: Theme.textMuted; font.pixelSize: Theme.fontXs; font.weight: Font.DemiBold }
+                                        Text { Layout.fillWidth: true; text: I18n.tr("Controller", "Kontrolcü"); color: Theme.textMuted; font.pixelSize: Theme.fontXs; font.weight: Font.DemiBold }
+                                        Text { Layout.preferredWidth: 140; text: "Event"; color: Theme.textMuted; font.pixelSize: Theme.fontXs; font.weight: Font.DemiBold; visible: pCol.width >= 600 }
+                                        Text { Layout.fillWidth: true; text: I18n.tr("Path", "Yol"); color: Theme.textMuted; font.pixelSize: Theme.fontXs; font.weight: Font.DemiBold; visible: pCol.width >= 820 }
+                                    }
+                                }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                ListView {
+                                    Layout.fillWidth: true; Layout.fillHeight: true; clip: true; boundsBehavior: Flickable.StopAtBounds
+                                    model: padsPage.padModel
+                                    Basic.ScrollBar.vertical: Basic.ScrollBar { policy: Basic.ScrollBar.AsNeeded }
+                                    delegate: Rectangle {
+                                        id: padRow
+                                        required property int index; required property string name; required property string event
+                                        required property string jsText; required property string phys; required property string uniq
+                                        readonly property bool isSel: padsPage.curPadRow === index
+                                        readonly property bool isLive: padsPage.backend.selectedPadRow === index && (cbPadTest.checked || padsPage.backend.assignMode)
+                                        width: ListView.view ? ListView.view.width : 400; height: 40
+                                        color: isLive ? Theme.accentSoft : (isSel ? Theme.hover : (index % 2 === 1 ? Theme.surface : Theme.bg))
+                                        Rectangle { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 3; color: Theme.accent; visible: padRow.isSel || padRow.isLive }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: padsPage.curPadRow = padRow.index }
+                                        RowLayout {
+                                            anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
+                                            Text { Layout.preferredWidth: 44; text: "P" + (padRow.index + 1); color: (padRow.isSel || padRow.isLive) ? Theme.accent : Theme.textMuted; font.pixelSize: Theme.fontSm; font.weight: Font.DemiBold }
+                                            Text { Layout.fillWidth: true; text: padRow.name; color: Theme.text; font.pixelSize: Theme.fontMd; elide: Text.ElideRight }
+                                            Text { Layout.preferredWidth: 140; text: padRow.event; color: Theme.textMuted; font.pixelSize: Theme.fontXs; font.family: Theme.monoFamily; elide: Text.ElideRight; visible: pCol.width >= 600 }
+                                            Text { Layout.fillWidth: true; text: padRow.phys; color: Theme.textSubtle; font.pixelSize: Theme.fontXs; elide: Text.ElideMiddle; visible: pCol.width >= 820 }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true; spacing: 10
+                            SgSwitch {
+                                id: cbPadTest
+                                text: I18n.tr("Press to Identify", "Tuşa Basarak Tanı")
+                                tipText: I18n.tr("Listens read-only via evdev (0% idle CPU) to highlight pressed controllers.", "Basılan kontrolcüyü parlatmak için evdev üzerinden salt-okunur dinler.")
+                                onToggled: padsPage.rootWin.syncGamepad()
+                            }
+                            SgButton {
+                                variant: padsPage.backend.assignMode ? "danger" : "secondary"
+                                text: padsPage.backend.assignMode ? I18n.tr("Cancel Assign", "İptal Et") : I18n.tr("Assign P1 → P4", "Sırayı Ata P1 → P4")
+                                onClicked: { padsPage.backend.toggleAssignMode(); padsPage.rootWin.syncGamepad() }
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true; Layout.preferredHeight: 34; radius: Theme.radiusMd
+                            color: padsPage.backend.padTestLevel === 1 ? Theme.okSoft : (padsPage.backend.padTestLevel === 2 ? Theme.warnSoft : Theme.bg)
+                            border.width: 1
+                            border.color: padsPage.backend.padTestLevel === 1 ? Theme.ok : (padsPage.backend.padTestLevel === 2 ? Theme.warn : Theme.border)
+                            Text {
+                                anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12
+                                verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                                font.pixelSize: Theme.fontSm
+                                color: padsPage.backend.padTestLevel === 1 ? Theme.ok : (padsPage.backend.padTestLevel === 2 ? Theme.warn : Theme.textMuted)
+                                text: padsPage.backend.padTestText
+                            }
                         }
                     }
-                }
-            }
-        }
 
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 54
-            radius: 10
-            color: padsPage.pal.card
-            border.width: 1
-            border.color: padsPage.pal.border
+                    SgSection {
+                        title: I18n.tr("Player Profiles", "Oyuncu Profilleri")
+                        subtitle: I18n.tr("Isolated save folders and LAN SteamID64 identities.", "İzole kayıt klasörleri ve LAN SteamID64 kimlikleri.")
 
-            RowLayout {
-                anchors.fill: parent
-                anchors.margins: 12
-                spacing: 10
+                        Flow {
+                            Layout.fillWidth: true; spacing: 8
+                            SgButton {
+                                text: I18n.tr("Set SteamID64", "SteamID64 Ayarla")
+                                enabled: padsPage.curProfRow >= 0 && padsPage.curProfRow < padsPage.profileModel.count
+                                onClicked: {
+                                    const curSid = padsPage.profileModel.steamidAt(padsPage.curProfRow)
+                                    sidErrLbl.text = ""
+                                    sidInput.text = curSid === "-" ? "" : curSid
+                                    sidDialog.profName = padsPage.profileModel.nameAt(padsPage.curProfRow)
+                                    sidDialog.open()
+                                }
+                            }
+                            SgButton {
+                                iconName: "folder"; text: I18n.tr("Open Folder", "Klasörü Aç")
+                                enabled: padsPage.profileModel.count > 0
+                                onClicked: {
+                                    const idx = (padsPage.curProfRow >= 0 && padsPage.curProfRow < padsPage.profileModel.count) ? padsPage.curProfRow : 0
+                                    padsPage.backend.openPath(padsPage.profileModel.pathAt(idx))
+                                }
+                            }
+                        }
 
-                Controls.CheckBox {
-                    id: cbPadTest
-                    text: "Press to Identify (Live Test)"
-                    onToggled: padsPage.rootWin.syncGamepad()
-                }
-                Controls.Button {
-                    text: padsPage.backend.assignMode ? "Cancel Assign" : "Press to Assign P1->P4"
-                    onClicked: { padsPage.backend.toggleAssignMode(); padsPage.rootWin.syncGamepad() }
-                }
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 28
-                    radius: 11
-                    color: padsPage.backend.padTestLevel === 1 ? "#163325" : (padsPage.backend.padTestLevel === 2 ? "#382c12" : padsPage.pal.hover)
-                    border.width: 1
-                    border.color: padsPage.backend.padTestLevel === 1 ? "#21543a" : (padsPage.backend.padTestLevel === 2 ? "#594419" : padsPage.pal.border)
-                    Text {
-                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
-                        verticalAlignment: Text.AlignVCenter
-                        elide: Text.ElideRight
-                        font.pixelSize: 11; font.bold: true
-                        color: padsPage.backend.padTestLevel === 1 ? "#4ade80" : (padsPage.backend.padTestLevel === 2 ? "#fbbf24" : "#93c5fd")
-                        text: padsPage.backend.padTestText
-                    }
-                }
-            }
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            Text { text: "Player Profiles"; color: "#f2f4fa"; font.pixelSize: 17; font.bold: true }
-            Item { Layout.fillWidth: true }
-            Controls.Button {
-                text: "Set SteamID64"
-                onClicked: {
-                    if (padsPage.curProfRow < 0 || padsPage.curProfRow >= padsPage.profileModel.count) return
-                    const curSid = padsPage.profileModel.steamidAt(padsPage.curProfRow)
-                    sidErrLbl.text = ""
-                    sidInput.text = curSid === "-" ? "" : curSid
-                    sidDialog.profName = padsPage.profileModel.nameAt(padsPage.curProfRow)
-                    sidDialog.open()
-                }
-            }
-            Controls.Button {
-                text: "Open Profile Folder"
-                onClicked: {
-                    if (padsPage.profileModel.count === 0) return
-                    const idx = (padsPage.curProfRow >= 0 && padsPage.curProfRow < padsPage.profileModel.count) ? padsPage.curProfRow : 0
-                    padsPage.backend.openPath(padsPage.profileModel.pathAt(idx))
-                }
-            }
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            radius: 8
-            color: padsPage.pal.bar
-            border.width: 1
-            border.color: padsPage.pal.border
-            clip: true
-
-            ColumnLayout {
-                anchors.fill: parent
-                spacing: 0
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 30
-                    color: padsPage.pal.hover
-                    RowLayout {
-                        anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
-                        Text { Layout.preferredWidth: 120; text: "Profile"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                        Text { Layout.preferredWidth: 170; text: "SteamID64"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                        Text { Layout.fillWidth: true; text: "Game Saves"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                        Text { Layout.fillWidth: true; text: "Folder"; color: padsPage.pal.txt; font.bold: true; font.pixelSize: 12 }
-                    }
-                }
-
-                ListView {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    clip: true
-                    model: padsPage.profileModel
-                    delegate: Rectangle {
-                        id: profRow
-                        required property int index
-                        required property string name
-                        required property string steamid
-                        required property string savesText
-                        required property string path
-                        width: ListView.view.width
-                        height: 30
-                        color: padsPage.curProfRow === index ? padsPage.pal.btn : (index % 2 === 1 ? padsPage.pal.card : padsPage.pal.bar)
-                        MouseArea { anchors.fill: parent; onClicked: padsPage.curProfRow = profRow.index }
-                        RowLayout {
-                            anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
-                            Text { Layout.preferredWidth: 120; text: profRow.name; color: padsPage.pal.txt; font.pixelSize: 12 }
-                            Text { Layout.preferredWidth: 170; text: profRow.steamid; color: padsPage.pal.txt; font.pixelSize: 12 }
-                            Text { Layout.fillWidth: true; text: profRow.savesText; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideRight }
-                            Text { Layout.fillWidth: true; text: profRow.path; color: padsPage.pal.txt; font.pixelSize: 12; elide: Text.ElideMiddle }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Math.max(120, Math.min(280, padsPage.profileModel.count * 40 + 34))
+                            radius: Theme.radiusMd; color: Theme.bg; border.width: 1; border.color: Theme.border; clip: true
+                            ColumnLayout {
+                                anchors.fill: parent; spacing: 0
+                                Rectangle {
+                                    Layout.fillWidth: true; Layout.preferredHeight: 32; color: Theme.elevated
+                                    RowLayout {
+                                        anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
+                                        Text { Layout.preferredWidth: 110; text: I18n.tr("Profile", "Profil"); color: Theme.textMuted; font.pixelSize: Theme.fontXs; font.weight: Font.DemiBold }
+                                        Text { Layout.preferredWidth: 165; text: "SteamID64"; color: Theme.textMuted; font.pixelSize: Theme.fontXs; font.weight: Font.DemiBold }
+                                        Text { Layout.fillWidth: true; text: I18n.tr("Saves", "Kayıtlar"); color: Theme.textMuted; font.pixelSize: Theme.fontXs; font.weight: Font.DemiBold; visible: pCol.width >= 660 }
+                                    }
+                                }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
+                                ListView {
+                                    Layout.fillWidth: true; Layout.fillHeight: true; clip: true; boundsBehavior: Flickable.StopAtBounds
+                                    model: padsPage.profileModel
+                                    delegate: Rectangle {
+                                        id: profRow
+                                        required property int index; required property string name; required property string steamid
+                                        required property string savesText; required property string path
+                                        width: ListView.view ? ListView.view.width : 400; height: 40
+                                        color: padsPage.curProfRow === index ? Theme.hover : (index % 2 === 1 ? Theme.surface : Theme.bg)
+                                        Rectangle { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 3; color: Theme.accent; visible: padsPage.curProfRow === profRow.index }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: padsPage.curProfRow = profRow.index }
+                                        RowLayout {
+                                            anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
+                                            Text { Layout.preferredWidth: 110; text: profRow.name; color: Theme.text; font.pixelSize: Theme.fontMd; elide: Text.ElideRight }
+                                            Text { Layout.preferredWidth: 165; text: profRow.steamid; color: Theme.textMuted; font.pixelSize: Theme.fontSm; font.family: Theme.monoFamily; elide: Text.ElideRight }
+                                            Text { Layout.fillWidth: true; text: profRow.savesText; color: Theme.textMuted; font.pixelSize: Theme.fontSm; elide: Text.ElideRight; visible: pCol.width >= 660 }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -222,29 +212,17 @@ Item {
         }
     }
 
-    Controls.Dialog {
-        id: sidDialog
-        property string profName: ""
-        title: "Set SteamID64 — " + profName
-        modal: true
-        anchors.centerIn: parent
-        width: 420
-        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
-
-        onAccepted: {
-            const err = padsPage.backend.setProfileSteamId(profName, sidInput.text)
-            if (err && err.length > 0) {
-                sidErrLbl.text = err
-                sidDialog.open()
-            }
-        }
-
-        ColumnLayout {
-            width: parent.width
+    Basic.Dialog {
+        id: sidDialog; property string profName: ""; title: "SteamID64 — " + profName
+        modal: true; anchors.centerIn: parent; implicitWidth: 420; width: Math.min(420, padsPage.width - 40)
+        standardButtons: Basic.Dialog.Ok | Basic.Dialog.Cancel
+        onAccepted: { const err = padsPage.backend.setProfileSteamId(profName, sidInput.text); if (err && err.length > 0) { sidErrLbl.text = err; sidDialog.open() } }
+        contentItem: ColumnLayout {
             spacing: 8
-            Controls.Label { text: "17 digits starting with 7656119:"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            Controls.TextField { id: sidInput; Layout.fillWidth: true; placeholderText: "76561198000000001" }
-            Controls.Label { id: sidErrLbl; color: "#f87171"; visible: text.length > 0; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Text { text: I18n.tr("17 digits starting with 7656119:", "7656119 ile başlayan 17 haneli numara:"); color: Theme.textMuted; font.pixelSize: Theme.fontSm; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            SgTextField { id: sidInput; Layout.fillWidth: true; placeholderText: "76561198000000001" }
+            Text { id: sidErrLbl; color: Theme.danger; font.pixelSize: Theme.fontSm; visible: text.length > 0; wrapMode: Text.WordWrap; Layout.fillWidth: true }
         }
+        background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
     }
 }

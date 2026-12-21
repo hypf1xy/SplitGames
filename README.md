@@ -49,11 +49,11 @@ sha256sum -c SHA256SUMS
 chmod +x SplitGames-v3.3.0-x86_64.AppImage
 ```
 
-The AppImage is built on Ubuntu 26.04 (glibc 2.43) with Qt 6.10.2, Kirigami, and a static runtime, so it does not require `libfuse2`. It works on CachyOS, Arch, Fedora, Ubuntu 26.04+, Debian Testing, and current SteamOS. On older distributions with glibc below 2.43, build from source instead.
+The AppImage is built on Ubuntu 26.04 (glibc 2.43) with Qt 6 (`QtQuick.Controls.Basic`, without Kirigami) and a static runtime, so it does not require `libfuse2`. It works on CachyOS, Arch, Fedora, Ubuntu 26.04+, Debian Testing, and current SteamOS. On older distributions with glibc below 2.43, build from source instead.
 
 ```bash
-./SplitGames-v3.3.0-x86_64.AppImage            # Desktop GUI
-./SplitGames-v3.3.0-x86_64.AppImage --gamepad  # 1280x800 fullscreen controller mode
+./SplitGames-v3.3.0-x86_64.AppImage            # Fullscreen gamepad mode (default)
+./SplitGames-v3.3.0-x86_64.AppImage --windowed # Windowed mode (F11 toggles fullscreen)
 ./SplitGames-v3.3.0-x86_64.AppImage --tui      # Terminal UI
 ./SplitGames-v3.3.0-x86_64.AppImage --cli split-run <slug>
 ./SplitGames-v3.3.0-x86_64.AppImage --extract-net ./splitgames-net
@@ -88,10 +88,10 @@ Tested on CachyOS (Arch-based) with KDE Plasma 6.8.4 Wayland and Qt 6.12.1.
 
 ```bash
 sudo pacman -S gamescope bubblewrap fuse-overlayfs umu-launcher lutris iproute2 iptables \
-  rust qt6-base qt6-declarative qt6-svg kirigami qqc2-desktop-style pkgconf libxkbcommon wayland
+  rust qt6-base qt6-declarative qt6-svg pkgconf libxkbcommon wayland
 ```
 
-You can use `rust` or `rustup` (`rustup default stable`, plus `clippy` if you run `split-update`). The Qt 6 and Kirigami packages are only needed for `split-gui`. For optional PipeWire capture and VA-API encoding in `split-remote`, install `gst-plugins-good`, `gst-plugin-pipewire`, and `gst-plugin-va` (or `ffmpeg` for `x11grab` fallback).
+You can use `rust` or `rustup` (`rustup default stable`, plus `clippy` if you run `split-update`). The Qt 6 packages are only needed for `split-gui`. Install `kdialog` or `zenity` if you want native Plasma or GTK file dialogs. For optional PipeWire capture and VA-API encoding in `split-remote`, install `gst-plugins-good`, `gst-plugin-pipewire`, and `gst-plugin-va` (or `ffmpeg` for `x11grab` fallback).
 
 ```bash
 git clone https://github.com/hypf1xy/SplitGames.git
@@ -181,7 +181,7 @@ flowchart LR
 | Backdrop | `split-backdrop` | Wayland `zwlr_layer_shell_v1` black layer with optional divider bars |
 | Audio | `split-audio` | Optional per-player PipeWire/PulseAudio sinks (`null`, `left`, `right`, or a hardware sink) |
 | Virtual LAN | Linux `netns` + `split-lan-relay` | Optional `10.200.1.1..4/24` bridge and raw UDP relay for Goldberg and EOS |
-| Interface | `split-gui-rs` and `split-tui` | CXX-Qt 0.10 + QML/Kirigami desktop app and a `ratatui` terminal launcher |
+| Interface | `split-gui-rs` and `split-tui` | CXX-Qt 0.10 + QML launcher (`QtQuick.Controls.Basic`, English/Turkish, fullscreen by default) and a `ratatui` terminal launcher |
 
 ## Workspace layout
 
@@ -191,7 +191,7 @@ The Cargo workspace contains 10 crates. The first 6 ship the installed binaries 
 | :--- | :--- | :--- |
 | `crates/split-core` | library | Pure Rust core with no Qt dependency (config, layouts, handlers, archives, Lutris/Steam shortcuts, overlay, audio, backups, virtual pads, `save_guard`, `mangohud`, `pipewire_cfg`, `input_filter`, `sandbox`, `stagger`) |
 | `crates/split-cli` | `splitgames` | Multicall binary invoked via symlinks such as `split-run`, `split-wrap`, `split-tile`, `split-add`, and `split-scan` |
-| `crates/split-gui` | `split-gui-rs` | CXX-Qt 0.10 + QML/Kirigami launcher with `QAbstractListModel` lists, `ksni` tray icon, and Wayland `desktopFileName=split-gui` |
+| `crates/split-gui` | `split-gui-rs` | CXX-Qt 0.10 + QML launcher with English/Turkish text, five themes, built-in or custom wallpaper, setting tooltips, `kdialog`/`zenity` file dialogs, `QAbstractListModel` diff updates, `ksni` tray icon, and Wayland `desktopFileName=split-gui` |
 | `crates/split-backdrop` | `split-backdrop` | Wayland layer-shell backdrop helper (`smithay-client-toolkit 0.21`) |
 | `crates/split-tui` | `split-tui` | Terminal UI for SSH and headless use (`ratatui 0.30` + `crossterm`) |
 | `crates/split-net` | `split-netexec`, `split-lan-relay`, lib | Root network namespace launcher, cBPF raw UDP bridge, and `pasta_sync` helpers |
@@ -212,7 +212,7 @@ Add and remove wraps `split-add`, multi-game `split-upgrade`, AppImage and Goldb
 
 Controllers and profiles handle persistent pad ordering (`Up`, `Down`, `Swap`, `Reset`), Press to Identify, Press to Assign P1–P4, and per-profile SteamID64 editing.
 
-System and maintenance shows service state, RAM and component status, `split-lan-relay` counters, panel restore, KWin script unload, audio sink cleanup, and health checks. Global settings cover new-game defaults, four themes (`system`, `midnight`, `graphite`, `emerald`), the emergency stop shortcut (`split-stop.desktop`), and global environment variables.
+The launcher opens in fullscreen gamepad mode by default; pass `--windowed`, pick Open in Windowed Mode from the desktop entry, or press `F11` to use a window. System and maintenance shows service state, RAM and component status, `split-lan-relay` counters, panel restore, KWin script unload, audio sink cleanup, and health checks. Global settings switch between English and Turkish without a restart and cover five themes (`obsidian`, `slate`, `moss`, `paper`, `system`, mapping legacy `midnight`, `graphite`, and `emerald` values automatically). They also include the built-in Obsidian Peach wallpaper or a custom PNG, JPG, or WebP image, hover and `?` tooltips, a Modern 2026 defaults preset (`gamescope`, `fit`, 60 FPS, `black_backdrop`, `hide_panels`, `cpu_affinity=auto`, `PROTON_USE_NTSYNC=1`, `WOW64=auto`, `grab_cursor=off`), the emergency stop shortcut (`split-stop.desktop`), and global environment variables.
 
 | Input | Action |
 | :--- | :--- |
@@ -395,7 +395,7 @@ cargo test -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split
 cargo audit
 ```
 
-CI runs on `ubuntu-26.04` with four jobs: `check-and-test` (the 9 non-GUI crates above), `shellcheck` on `system/sbin/`, `gui` (builds `split-gui` with Qt 6 and Kirigami, runs `qmllint`, and runs `QT_QPA_PLATFORM=offscreen ./target/debug/split-gui --smoke`), and `audit` (`cargo audit`).
+CI runs on `ubuntu-26.04` with four jobs: `check-and-test` (the 9 non-GUI crates above), `shellcheck` on `system/sbin/`, `gui` (`cargo clippy --locked -p split-gui --all-targets -- -D warnings`, Qt 6 build without Kirigami, `qmllint` on all 25 QML files, and `QT_QPA_PLATFORM=offscreen ./target/debug/split-gui --smoke`), and `audit` (`cargo audit`).
 
 ## Troubleshooting
 
@@ -429,7 +429,7 @@ The rest of SplitGames runs on these projects:
 - [Lutris](https://github.com/lutris/lutris) supplies runner paths and game library metadata.
 - [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) launches non-Steam Windows games through Proton inside the Steam Linux Runtime.
 - [Goldberg Steam Emulator](https://gitlab.com/Mr_Goldberg/goldberg_emulator) by Mr_Goldberg and [gbe_fork](https://github.com/Detanup01/gbe_fork) by Detanup01 handle local Steam LAN emulation.
-- [CXX-Qt](https://github.com/KDAB/cxx-qt) and [Kirigami](https://invent.kde.org/frameworks/kirigami) form the desktop UI.
+- [CXX-Qt](https://github.com/KDAB/cxx-qt) and [Qt 6](https://www.qt.io/) (`QtQuick.Controls.Basic` and `QtQuick.Templates`) form the desktop UI.
 
 ## License
 

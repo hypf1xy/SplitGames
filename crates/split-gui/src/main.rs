@@ -4,6 +4,8 @@ pub mod bridge;
 pub mod models;
 mod gamepad;
 mod ipc;
+mod picker;
+mod prefs;
 mod runner;
 mod tray;
 
@@ -35,7 +37,7 @@ fn main() {
     bridge::set_app_icon();
 
     if env::var_os("QT_QUICK_CONTROLS_STYLE").is_none() {
-        QQuickStyle::set_style(&QString::from("org.kde.desktop"));
+        QQuickStyle::set_style(&QString::from("Basic"));
     }
 
     let mut engine = QQmlApplicationEngine::new();
