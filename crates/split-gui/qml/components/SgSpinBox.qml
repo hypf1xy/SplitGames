@@ -11,7 +11,7 @@ T.SpinBox {
     hoverEnabled: true
 
     contentItem: TextInput {
-        text: control.textFromValue(control.value, control.locale)
+        text: control.displayText
         font.pixelSize: Theme.fontMd
         color: control.enabled ? Theme.text : Theme.textSubtle
         selectionColor: Theme.accent
