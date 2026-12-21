@@ -4,18 +4,29 @@ on:
   push:
     branches: ["main"]
   pull_request:
+  schedule:
+    # Weekly audit even when no commits are pushed
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
   CARGO_INCREMENTAL: 0
 
 jobs:
   check-and-test:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@stable
@@ -23,27 +34,35 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
-        run: cargo clippy -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc --all-targets -- -D warnings
+        run: cargo clippy --locked -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc --all-targets -- -D warnings
       - name: Test split-core
-        run: cargo test -p split-core --lib
+        run: cargo test --locked -p split-core --lib
       - name: Test split-net
-        run: cargo test -p split-net
+        run: cargo test --locked -p split-net
       - name: Test split-scan, split-net-shim, split-padfwd, split-rtc
-        run: cargo test -p split-scan -p split-net-shim -p split-padfwd -p split-rtc
+        run: cargo test --locked -p split-scan -p split-net-shim -p split-padfwd -p split-rtc
 
   shellcheck:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-26.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: ShellCheck system scripts
+        with:
+          persist-credentials: false
+      - name: ShellCheck scripts
         run: |
           command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck)
-          shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag
+          shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag install.sh scripts/build-appimage.sh
 
   gui:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Qt 6 and Kirigami dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends \
@@ -57,7 +76,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build split-gui
-        run: cargo build -p split-gui
+        run: cargo build --locked -p split-gui
       - name: Run qmllint
         run: |
           QMLLINT="$(command -v qmllint || command -v qmllint6 || true)"
@@ -79,6 +98,9 @@ jobs:
               fi
             done < <(find "$TMP_QML_INC" -name qmldir -type f)
             QML_INC=(-I "$TMP_QML_INC")
+          else
+            echo "ERROR: generated qml_modules dir not found under target/" >&2
+            exit 1
           fi
           QML_RC=0
           "$QMLLINT" "${QML_INC[@]}" "${QML_FILES[@]}" >"$QML_OUT" 2>&1 || QML_RC=$?
@@ -100,7 +122,10 @@ jobs:
 
   audit:
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: pirafrank/audit-check-action@v1
