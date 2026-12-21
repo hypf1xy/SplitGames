@@ -1,9 +1,5 @@
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/icons/split-gui.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.svg">
-    <img src="assets/icons/split-gui.svg" alt="SplitGames logo" width="84" height="84">
-  </picture>
+  <img src="assets/icons/split-gui.svg" alt="SplitGames logo" width="84" height="84">
 
 # SplitGames
 
