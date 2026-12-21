@@ -46,5 +46,6 @@ pub use validate::{
     validate_profiles,
 };
 pub mod backup;
+pub mod mangohud;
 pub mod save_guard;
 pub mod virtual_pad;
