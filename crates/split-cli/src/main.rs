@@ -1,8 +1,8 @@
 //! Multicall CLI binary (`splitgames`): dispatches by argv[0] basename or subcommand.
 
 use split_core::{
-    add, audio, backup, chord, deps, emu_cfg, handler, modpack, recipe, register, remote, remove, run, virtual_pad,
-    steam_shortcut, stop, tile, upgrade, wrap,
+    add, audio, backup, chord, deps, emu_cfg, handler, modpack, recipe, register, remote, remove,
+    run, steam_shortcut, stop, tile, upgrade, virtual_pad, wrap,
 };
 use std::process::ExitCode;
 
@@ -10,10 +10,60 @@ fn print_usage() {
     println!(
         "SplitGames CLI (multicall binary) v{}\n\
          Usage:\n\
-           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|stream|remote|backup|pad> [args...]\n\
+           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|stream|remote|backup|pad|scan> [args...]\n\
          Or invoke via symlink named split-<tool>.",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn scan_cli_main(args: &[String]) -> i32 {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        println!("Usage: splitgames scan <game_dir> [--max-depth N]");
+        return 0;
+    }
+    let dir_str = &args[0];
+    let mut max_depth = 5usize;
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == "--max-depth" && i + 1 < args.len() {
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if n <= 16 => max_depth = n,
+                _ => {
+                    eprintln!("ERROR: --max-depth must be an integer in 0..=16.");
+                    return 1;
+                }
+            }
+            i += 2;
+        } else {
+            eprintln!("ERROR: Unknown argument: {}", args[i]);
+            return 1;
+        }
+    }
+
+    let path = std::path::Path::new(dir_str);
+    if !path.is_dir() {
+        eprintln!("ERROR: Directory not found: {dir_str}");
+        return 1;
+    }
+
+    use split_scan::{DefaultScanner, DefaultValidator, DirectoryScanner, ManifestValidator};
+    match DefaultScanner.scan(path, max_depth) {
+        Ok(detected) => {
+            let validation_warnings = DefaultValidator
+                .validate(&detected.draft)
+                .unwrap_or_else(|e| vec![e.to_string()]);
+            let out = serde_json::json!({
+                "profile": detected,
+                "validation_warnings": validation_warnings,
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            1
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -43,6 +93,7 @@ fn main() -> ExitCode {
         "split-remote" => remote::remote_cli_main(&rest),
         "split-backup" => backup::cli_main(&rest),
         "split-pad" => virtual_pad::cli_main(&rest),
+        "split-scan" => scan_cli_main(&rest),
         _ => match rest.first().map(String::as_str) {
             Some("run" | "split-run") => run::cli_main(&rest[1..]),
             Some("wrap" | "split-wrap") => wrap::cli_main(&rest[1..]),
@@ -64,6 +115,7 @@ fn main() -> ExitCode {
             Some("remote" | "split-remote") => remote::remote_cli_main(&rest[1..]),
             Some("backup" | "split-backup") => backup::cli_main(&rest[1..]),
             Some("pad" | "split-pad") => virtual_pad::cli_main(&rest[1..]),
+            Some("scan" | "split-scan") => scan_cli_main(&rest[1..]),
             Some("-h" | "--help" | "help") => {
                 print_usage();
                 0

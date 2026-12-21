@@ -1,0 +1,14 @@
+[package]
+name = "split-rtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+split-core.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

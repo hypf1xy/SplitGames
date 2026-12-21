@@ -9,6 +9,7 @@ cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib.workspace = true
 split-core.workspace = true
+split-scan = { path = "../split-scan" }
 serde.workspace = true
 serde_json.workspace = true
 ksni.workspace = true

@@ -9,4 +9,6 @@ name = "splitgames"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
 split-core.workspace = true
+split-scan = { path = "../split-scan" }

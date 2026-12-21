@@ -3069,7 +3069,9 @@ dependencies = [
 name = "split-cli"
 version = "3.2.1"
 dependencies = [
+ "serde_json",
  "split-core",
+ "split-scan",
 ]
 
 [[package]]
@@ -3112,6 +3114,7 @@ dependencies = [
  "serde",
  "serde_json",
  "split-core",
+ "split-scan",
 ]
 
 [[package]]
@@ -3137,6 +3140,17 @@ dependencies = [
 name = "split-padfwd"
 version = "3.2.1"
 dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "split-rtc"
+version = "3.2.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "split-core",
+ "subtle",
  "thiserror 2.0.21",
 ]
 

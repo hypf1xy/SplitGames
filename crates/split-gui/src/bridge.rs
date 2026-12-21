@@ -68,60 +68,214 @@ pub mod qobject {
         #[qproperty(QString, recipe_index_url, cxx_name = "recipeIndexUrl")]
         type SplitApp = super::SplitAppRust;
 
-        #[qsignal] #[cxx_name = "trayToggleRequested"] fn tray_toggle_requested(self: Pin<&mut SplitApp>);
-        #[qsignal] #[cxx_name = "ipcShowRequested"] fn ipc_show_requested(self: Pin<&mut SplitApp>);
-        #[qsignal] #[cxx_name = "forceQuitRequested"] fn force_quit_requested(self: Pin<&mut SplitApp>);
-        #[qsignal] #[cxx_name = "cliTaskFinished"] fn cli_task_finished(self: Pin<&mut SplitApp>, kind: QString, code: i32);
-        #[qsignal] #[cxx_name = "padNavAction"] fn pad_nav_action(self: Pin<&mut SplitApp>, action: QString);
-        #[qsignal] #[cxx_name = "gameSaved"] fn game_saved(self: Pin<&mut SplitApp>, slug: QString);
-        #[qsignal] #[cxx_name = "gamesModelUpdated"] fn games_model_updated(self: Pin<&mut SplitApp>);
-        #[qsignal] #[cxx_name = "padsModelUpdated"] fn pads_model_updated(self: Pin<&mut SplitApp>);
-        #[qsignal] #[cxx_name = "profilesModelUpdated"] fn profiles_model_updated(self: Pin<&mut SplitApp>);
+        #[qsignal]
+        #[cxx_name = "trayToggleRequested"]
+        fn tray_toggle_requested(self: Pin<&mut SplitApp>);
+        #[qsignal]
+        #[cxx_name = "ipcShowRequested"]
+        fn ipc_show_requested(self: Pin<&mut SplitApp>);
+        #[qsignal]
+        #[cxx_name = "forceQuitRequested"]
+        fn force_quit_requested(self: Pin<&mut SplitApp>);
+        #[qsignal]
+        #[cxx_name = "cliTaskFinished"]
+        fn cli_task_finished(self: Pin<&mut SplitApp>, kind: QString, code: i32);
+        #[qsignal]
+        #[cxx_name = "padNavAction"]
+        fn pad_nav_action(self: Pin<&mut SplitApp>, action: QString);
+        #[qsignal]
+        #[cxx_name = "gameSaved"]
+        fn game_saved(self: Pin<&mut SplitApp>, slug: QString);
+        #[qsignal]
+        #[cxx_name = "gamesModelUpdated"]
+        fn games_model_updated(self: Pin<&mut SplitApp>);
+        #[qsignal]
+        #[cxx_name = "padsModelUpdated"]
+        fn pads_model_updated(self: Pin<&mut SplitApp>);
+        #[qsignal]
+        #[cxx_name = "profilesModelUpdated"]
+        fn profiles_model_updated(self: Pin<&mut SplitApp>);
 
-        #[qinvokable] #[cxx_name = "refreshAll"] fn refresh_all(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "pollStatus"] fn poll_status(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "refreshRelayStats"] fn refresh_relay_stats(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "selectGame"] fn select_game(self: Pin<&mut SplitApp>, slug: &QString);
-        #[qinvokable] #[cxx_name = "updatePreview"] fn update_preview(self: Pin<&mut SplitApp>, players: i32, vertical_2p: bool, force_split: bool);
-        #[qinvokable] #[cxx_name = "swapPreviewPads"] fn swap_preview_pads(self: Pin<&mut SplitApp>, a: i32, b: i32, players: i32, vertical_2p: bool, force_split: bool);
-        #[qinvokable] #[cxx_name = "resetLaunchPads"] fn reset_launch_pads(self: Pin<&mut SplitApp>, players: i32, vertical_2p: bool, force_split: bool);
-        #[qinvokable] #[cxx_name = "launchSelected"] fn launch_selected(self: Pin<&mut SplitApp>, players: i32, vertical_2p: bool, force_split: bool, use_gamescope: bool, netns_cur: bool, dbus_ovr: &QString, wl_ovr: &QString, dev_ovr: &QString, wm_ovr: &QString, mon_ovr: i32);
-        #[qinvokable] #[cxx_name = "swapLiveScreens"] fn swap_live_screens(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "stopSelected"] fn stop_selected(self: Pin<&mut SplitApp>, debug_env: bool);
-        #[qinvokable] #[cxx_name = "stopAll"] fn stop_all(self: Pin<&mut SplitApp>, debug_env: bool);
-        #[qinvokable] #[cxx_name = "runToolAction"] fn run_tool_action(self: Pin<&mut SplitApp>, label: &QString, args: &QStringList);
-        #[qinvokable] #[cxx_name = "movePad"] fn move_pad(self: Pin<&mut SplitApp>, row: i32, delta: i32);
-        #[qinvokable] #[cxx_name = "swapPadOrder"] fn swap_pad_order(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "resetPadOrder"] fn reset_pad_order(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "toggleAssignMode"] fn toggle_assign_mode(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "setProfileSteamId"] fn set_profile_steam_id(self: Pin<&mut SplitApp>, name: &QString, sid: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "setSidebarToggles"] fn set_sidebar_toggles(self: Pin<&mut SplitApp>, hide_on_launch: bool, minimize_on_close: bool, pad_nav: bool);
-        #[qinvokable] #[cxx_name = "syncGamepad"] fn sync_gamepad(self: Pin<&mut SplitApp>, test_on: bool, nav_wanted: bool, page_index: i32, window_active: bool, window_visible: bool);
-        #[qinvokable] #[cxx_name = "tailLog"] fn tail_log(self: Pin<&mut SplitApp>, path: &QString);
-        #[qinvokable] #[cxx_name = "clearGuiLog"] fn clear_gui_log(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "copyText"] fn copy_text(self: Pin<&mut SplitApp>, text: &QString, toast: &QString);
-        #[qinvokable] #[cxx_name = "openFolder"] fn open_folder(self: Pin<&mut SplitApp>, kind: &QString);
-        #[qinvokable] #[cxx_name = "openPath"] fn open_path(self: Pin<&mut SplitApp>, path: &QString);
-        #[qinvokable] #[cxx_name = "saveState"] fn save_state(self: Pin<&mut SplitApp>, width: i32, height: i32, log_open: bool);
-        #[qinvokable] #[cxx_name = "prepareQuit"] fn prepare_quit(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "showTrayNotify"] fn show_tray_notify(self: Pin<&mut SplitApp>, msg: &QString);
+        #[qinvokable]
+        #[cxx_name = "refreshAll"]
+        fn refresh_all(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "pollStatus"]
+        fn poll_status(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "refreshRelayStats"]
+        fn refresh_relay_stats(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "selectGame"]
+        fn select_game(self: Pin<&mut SplitApp>, slug: &QString);
+        #[qinvokable]
+        #[cxx_name = "updatePreview"]
+        fn update_preview(
+            self: Pin<&mut SplitApp>,
+            players: i32,
+            vertical_2p: bool,
+            force_split: bool,
+        );
+        #[qinvokable]
+        #[cxx_name = "swapPreviewPads"]
+        fn swap_preview_pads(
+            self: Pin<&mut SplitApp>,
+            a: i32,
+            b: i32,
+            players: i32,
+            vertical_2p: bool,
+            force_split: bool,
+        );
+        #[qinvokable]
+        #[cxx_name = "resetLaunchPads"]
+        fn reset_launch_pads(
+            self: Pin<&mut SplitApp>,
+            players: i32,
+            vertical_2p: bool,
+            force_split: bool,
+        );
+        #[qinvokable]
+        #[cxx_name = "launchSelected"]
+        fn launch_selected(
+            self: Pin<&mut SplitApp>,
+            players: i32,
+            vertical_2p: bool,
+            force_split: bool,
+            use_gamescope: bool,
+            netns_cur: bool,
+            dbus_ovr: &QString,
+            wl_ovr: &QString,
+            dev_ovr: &QString,
+            wm_ovr: &QString,
+            mon_ovr: i32,
+        );
+        #[qinvokable]
+        #[cxx_name = "swapLiveScreens"]
+        fn swap_live_screens(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "stopSelected"]
+        fn stop_selected(self: Pin<&mut SplitApp>, debug_env: bool);
+        #[qinvokable]
+        #[cxx_name = "stopAll"]
+        fn stop_all(self: Pin<&mut SplitApp>, debug_env: bool);
+        #[qinvokable]
+        #[cxx_name = "runToolAction"]
+        fn run_tool_action(self: Pin<&mut SplitApp>, label: &QString, args: &QStringList);
+        #[qinvokable]
+        #[cxx_name = "movePad"]
+        fn move_pad(self: Pin<&mut SplitApp>, row: i32, delta: i32);
+        #[qinvokable]
+        #[cxx_name = "swapPadOrder"]
+        fn swap_pad_order(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "resetPadOrder"]
+        fn reset_pad_order(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "toggleAssignMode"]
+        fn toggle_assign_mode(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "setProfileSteamId"]
+        fn set_profile_steam_id(self: Pin<&mut SplitApp>, name: &QString, sid: &QString)
+        -> QString;
+        #[qinvokable]
+        #[cxx_name = "setSidebarToggles"]
+        fn set_sidebar_toggles(
+            self: Pin<&mut SplitApp>,
+            hide_on_launch: bool,
+            minimize_on_close: bool,
+            pad_nav: bool,
+        );
+        #[qinvokable]
+        #[cxx_name = "syncGamepad"]
+        fn sync_gamepad(
+            self: Pin<&mut SplitApp>,
+            test_on: bool,
+            nav_wanted: bool,
+            page_index: i32,
+            window_active: bool,
+            window_visible: bool,
+        );
+        #[qinvokable]
+        #[cxx_name = "tailLog"]
+        fn tail_log(self: Pin<&mut SplitApp>, path: &QString);
+        #[qinvokable]
+        #[cxx_name = "clearGuiLog"]
+        fn clear_gui_log(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "copyText"]
+        fn copy_text(self: Pin<&mut SplitApp>, text: &QString, toast: &QString);
+        #[qinvokable]
+        #[cxx_name = "openFolder"]
+        fn open_folder(self: Pin<&mut SplitApp>, kind: &QString);
+        #[qinvokable]
+        #[cxx_name = "openPath"]
+        fn open_path(self: Pin<&mut SplitApp>, path: &QString);
+        #[qinvokable]
+        #[cxx_name = "saveState"]
+        fn save_state(self: Pin<&mut SplitApp>, width: i32, height: i32, log_open: bool);
+        #[qinvokable]
+        #[cxx_name = "prepareQuit"]
+        fn prepare_quit(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "showTrayNotify"]
+        fn show_tray_notify(self: Pin<&mut SplitApp>, msg: &QString);
 
-        #[qinvokable] #[cxx_name = "urlToPath"] fn url_to_path(self: &SplitApp, url: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "pathToUrl"] fn path_to_url(self: &SplitApp, path: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "isValidSlug"] fn is_valid_slug(self: &SplitApp, slug: &QString) -> bool;
-        #[qinvokable] #[cxx_name = "exeRelativeToRoot"] fn exe_relative_to_root(self: &SplitApp, exe_url: &QString, root_path: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "loadGameJson"] fn load_game_json(self: &SplitApp, slug: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "saveGameJson"] fn save_game_json_inv(self: Pin<&mut SplitApp>, slug: &QString, json_str: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "refreshEditorAux"] fn refresh_editor_aux(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "loadEmuCfgJson"] fn load_emu_cfg_json(self: &SplitApp, slug: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "applyEmuCfg"] fn apply_emu_cfg(self: &SplitApp, slug: &QString, payload_json: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "refreshManagerData"] fn refresh_manager_data(self: Pin<&mut SplitApp>);
-        #[qinvokable] #[cxx_name = "listPluginsJson"] fn list_plugins_json(self: &SplitApp, slug: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "createHandlerTemplate"] fn create_handler_template(self: Pin<&mut SplitApp>, slug: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "deleteHandler"] fn delete_handler(self: Pin<&mut SplitApp>, path: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "factoryUiCfgJson"] fn factory_ui_cfg_json(self: &SplitApp) -> QString;
-        #[qinvokable] #[cxx_name = "saveGlobalSettings"] fn save_global_settings(self: Pin<&mut SplitApp>, json_str: &QString) -> QString;
-        #[qinvokable] #[cxx_name = "applyEmergencyShortcut"] fn apply_emergency_shortcut(self: &SplitApp, shortcut: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "urlToPath"]
+        fn url_to_path(self: &SplitApp, url: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "pathToUrl"]
+        fn path_to_url(self: &SplitApp, path: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "isValidSlug"]
+        fn is_valid_slug(self: &SplitApp, slug: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "exeRelativeToRoot"]
+        fn exe_relative_to_root(self: &SplitApp, exe_url: &QString, root_path: &QString)
+        -> QString;
+        #[qinvokable]
+        #[cxx_name = "loadGameJson"]
+        fn load_game_json(self: &SplitApp, slug: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "saveGameJson"]
+        fn save_game_json_inv(
+            self: Pin<&mut SplitApp>,
+            slug: &QString,
+            json_str: &QString,
+        ) -> QString;
+        #[qinvokable]
+        #[cxx_name = "refreshEditorAux"]
+        fn refresh_editor_aux(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "loadEmuCfgJson"]
+        fn load_emu_cfg_json(self: &SplitApp, slug: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "applyEmuCfg"]
+        fn apply_emu_cfg(self: &SplitApp, slug: &QString, payload_json: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "refreshManagerData"]
+        fn refresh_manager_data(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "listPluginsJson"]
+        fn list_plugins_json(self: &SplitApp, slug: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "createHandlerTemplate"]
+        fn create_handler_template(self: Pin<&mut SplitApp>, slug: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "deleteHandler"]
+        fn delete_handler(self: Pin<&mut SplitApp>, path: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "factoryUiCfgJson"]
+        fn factory_ui_cfg_json(self: &SplitApp) -> QString;
+        #[qinvokable]
+        #[cxx_name = "saveGlobalSettings"]
+        fn save_global_settings(self: Pin<&mut SplitApp>, json_str: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "applyEmergencyShortcut"]
+        fn apply_emergency_shortcut(self: &SplitApp, shortcut: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "scanGameDir"]
+        fn scan_game_dir(self: &SplitApp, path_or_url: &QString) -> QString;
     }
 
     impl cxx_qt::Initialize for SplitApp {}
@@ -159,67 +313,154 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-
 pub struct SplitAppRust {
-    win_width: i32, win_height: i32, ui_theme: QString, ui_cfg_json: QString,
-    hide_on_launch: bool, minimize_on_close: bool, log_open_default: bool, pad_nav: bool,
-    default_use_gamescope: bool, warn_unsaved_nav: bool, prune_backups_keep: i32,
-    tray_available: bool, smoke_mode: bool, active_tasks: i32,
-    home_url: QString, goldberg_url: QString, runners_url: QString, steam_dir_url: QString,
-    status_message: QString, net_state: QString, relay_state: QString, pad_count: i32,
-    ram_text: QString, ram_level: i32, relay_stats: QString,
-    gui_log_text: QString, log_file_text: QString, log_sources_json: QString,
-    game_count: i32, selected_slug: QString, monitors_json: QString,
-    sys_json: QString, has_gs_evdev: bool,
-    preview_slots_json: QString, preview_mon_label: QString, pad_map_text: QString,
-    selected_running: bool, selected_state_text: QString, any_session_running: bool,
-    pad_test_text: QString, pad_test_level: i32, assign_mode: bool, selected_pad_row: i32,
-    runners_json: QString, lutris_json: QString, disk_usage_json: QString,
-    handlers_json: QString, audio_sinks_json: QString, kbm_devices_json: QString,
+    win_width: i32,
+    win_height: i32,
+    ui_theme: QString,
+    ui_cfg_json: QString,
+    hide_on_launch: bool,
+    minimize_on_close: bool,
+    log_open_default: bool,
+    pad_nav: bool,
+    default_use_gamescope: bool,
+    warn_unsaved_nav: bool,
+    prune_backups_keep: i32,
+    tray_available: bool,
+    smoke_mode: bool,
+    active_tasks: i32,
+    home_url: QString,
+    goldberg_url: QString,
+    runners_url: QString,
+    steam_dir_url: QString,
+    status_message: QString,
+    net_state: QString,
+    relay_state: QString,
+    pad_count: i32,
+    ram_text: QString,
+    ram_level: i32,
+    relay_stats: QString,
+    gui_log_text: QString,
+    log_file_text: QString,
+    log_sources_json: QString,
+    game_count: i32,
+    selected_slug: QString,
+    monitors_json: QString,
+    sys_json: QString,
+    has_gs_evdev: bool,
+    preview_slots_json: QString,
+    preview_mon_label: QString,
+    pad_map_text: QString,
+    selected_running: bool,
+    selected_state_text: QString,
+    any_session_running: bool,
+    pad_test_text: QString,
+    pad_test_level: i32,
+    assign_mode: bool,
+    selected_pad_row: i32,
+    runners_json: QString,
+    lutris_json: QString,
+    disk_usage_json: QString,
+    handlers_json: QString,
+    audio_sinks_json: QString,
+    kbm_devices_json: QString,
     recipe_index_url: QString,
-    paths: Option<SplitPaths>, ui_cfg: UiConfig, ui_had_load_err: bool,
-    games: Vec<(String, GameConfig)>, monitors: Vec<MonitorRect>, pads: Vec<Value>,
-    sessions: BTreeMap<String, SessionInfo>, pad_order: Vec<i32>, input_fp: Vec<String>,
-    gui_log: Vec<String>, last_log_sig: Option<(String, u64, u128)>,
-    status_busy: bool, relay_busy: bool, launch_guard_until: Option<Instant>,
-    assign_picked: Vec<usize>, active_counter: Arc<AtomicI32>, quitting: Arc<AtomicBool>,
-    tray_handle: Option<TrayHandle<SplitTray>>, ipc_guard: Option<IpcGuard>,
+    paths: Option<SplitPaths>,
+    ui_cfg: UiConfig,
+    ui_had_load_err: bool,
+    games: Vec<(String, GameConfig)>,
+    monitors: Vec<MonitorRect>,
+    pads: Vec<Value>,
+    sessions: BTreeMap<String, SessionInfo>,
+    pad_order: Vec<i32>,
+    input_fp: Vec<String>,
+    gui_log: Vec<String>,
+    last_log_sig: Option<(String, u64, u128)>,
+    status_busy: bool,
+    relay_busy: bool,
+    launch_guard_until: Option<Instant>,
+    assign_picked: Vec<usize>,
+    active_counter: Arc<AtomicI32>,
+    quitting: Arc<AtomicBool>,
+    tray_handle: Option<TrayHandle<SplitTray>>,
+    ipc_guard: Option<IpcGuard>,
     gp_handle: Option<GamepadHandle>,
 }
 
 impl Default for SplitAppRust {
     fn default() -> Self {
         Self {
-            win_width: 1280, win_height: 820, ui_theme: QString::from("midnight"),
-            ui_cfg_json: QString::from("{}"), hide_on_launch: false, minimize_on_close: true,
-            log_open_default: false, pad_nav: false, default_use_gamescope: true,
-            warn_unsaved_nav: true, prune_backups_keep: 2, tray_available: false,
-            smoke_mode: false, active_tasks: 0, home_url: QString::from("file:///"),
-            goldberg_url: QString::from("file:///"), runners_url: QString::from("file:///"),
-            steam_dir_url: QString::from("file:///"), status_message: QString::from("Ready."),
-            net_state: QString::from("unknown"), relay_state: QString::from("unknown"),
-            pad_count: 0, ram_text: QString::from("RAM"), ram_level: 0,
-            relay_stats: QString::from("..."), gui_log_text: QString::default(),
-            log_file_text: QString::default(), log_sources_json: QString::from("[]"),
-            game_count: 0, selected_slug: QString::default(),
+            win_width: 1280,
+            win_height: 820,
+            ui_theme: QString::from("midnight"),
+            ui_cfg_json: QString::from("{}"),
+            hide_on_launch: false,
+            minimize_on_close: true,
+            log_open_default: false,
+            pad_nav: false,
+            default_use_gamescope: true,
+            warn_unsaved_nav: true,
+            prune_backups_keep: 2,
+            tray_available: false,
+            smoke_mode: false,
+            active_tasks: 0,
+            home_url: QString::from("file:///"),
+            goldberg_url: QString::from("file:///"),
+            runners_url: QString::from("file:///"),
+            steam_dir_url: QString::from("file:///"),
+            status_message: QString::from("Ready."),
+            net_state: QString::from("unknown"),
+            relay_state: QString::from("unknown"),
+            pad_count: 0,
+            ram_text: QString::from("RAM"),
+            ram_level: 0,
+            relay_stats: QString::from("..."),
+            gui_log_text: QString::default(),
+            log_file_text: QString::default(),
+            log_sources_json: QString::from("[]"),
+            game_count: 0,
+            selected_slug: QString::default(),
             monitors_json: QString::from("[]"),
             sys_json: QString::from("{}"),
-            has_gs_evdev: false, preview_slots_json: QString::from("[]"),
-            preview_mon_label: QString::from("1920x1080"), pad_map_text: QString::from("-"),
-            selected_running: false, selected_state_text: QString::from("READY"),
+            has_gs_evdev: false,
+            preview_slots_json: QString::from("[]"),
+            preview_mon_label: QString::from("1920x1080"),
+            pad_map_text: QString::from("-"),
+            selected_running: false,
+            selected_state_text: QString::from("READY"),
             any_session_running: false,
-            pad_test_text: QString::from("Test off. Enable and press a button to identify controllers."),
-            pad_test_level: 0, assign_mode: false, selected_pad_row: -1,
-            runners_json: QString::from("[]"), lutris_json: QString::from("[]"),
-            disk_usage_json: QString::from("{}"), handlers_json: QString::from("[]"),
-            audio_sinks_json: QString::from("[]"), kbm_devices_json: QString::from("[]"),
-            recipe_index_url: QString::default(), paths: None, ui_cfg: UiConfig::default(),
-            ui_had_load_err: false, games: Vec::new(), monitors: vec![MonitorRect::default()],
-            pads: Vec::new(), sessions: BTreeMap::new(), pad_order: Vec::new(),
-            input_fp: Vec::new(), gui_log: Vec::new(), last_log_sig: None, status_busy: false,
-            relay_busy: false, launch_guard_until: None, assign_picked: Vec::new(),
-            active_counter: Arc::new(AtomicI32::new(0)), quitting: Arc::new(AtomicBool::new(false)),
-            tray_handle: None, ipc_guard: None, gp_handle: None,
+            pad_test_text: QString::from(
+                "Test off. Enable and press a button to identify controllers.",
+            ),
+            pad_test_level: 0,
+            assign_mode: false,
+            selected_pad_row: -1,
+            runners_json: QString::from("[]"),
+            lutris_json: QString::from("[]"),
+            disk_usage_json: QString::from("{}"),
+            handlers_json: QString::from("[]"),
+            audio_sinks_json: QString::from("[]"),
+            kbm_devices_json: QString::from("[]"),
+            recipe_index_url: QString::default(),
+            paths: None,
+            ui_cfg: UiConfig::default(),
+            ui_had_load_err: false,
+            games: Vec::new(),
+            monitors: vec![MonitorRect::default()],
+            pads: Vec::new(),
+            sessions: BTreeMap::new(),
+            pad_order: Vec::new(),
+            input_fp: Vec::new(),
+            gui_log: Vec::new(),
+            last_log_sig: None,
+            status_busy: false,
+            relay_busy: false,
+            launch_guard_until: None,
+            assign_picked: Vec::new(),
+            active_counter: Arc::new(AtomicI32::new(0)),
+            quitting: Arc::new(AtomicBool::new(false)),
+            tray_handle: None,
+            ipc_guard: None,
+            gp_handle: None,
         }
     }
 }
@@ -230,7 +471,11 @@ impl cxx_qt::Initialize for qobject::SplitApp {
         self.as_mut().set_smoke_mode(smoke);
         let paths = match SplitPaths::from_env() {
             Ok(p) => p,
-            Err(e) => { self.as_mut().set_status_message(QString::from(e.to_string().as_str())); return; }
+            Err(e) => {
+                self.as_mut()
+                    .set_status_message(QString::from(e.to_string().as_str()));
+                return;
+            }
         };
         let (ui_cfg, warn) = UiConfig::load(&paths);
         let had_err = warn.is_some();
@@ -239,23 +484,31 @@ impl cxx_qt::Initialize for qobject::SplitApp {
             QString::from(path_to_file_url(&t.to_string_lossy()).as_str())
         };
         self.as_mut().set_home_url(dir_url(&paths.home));
-        self.as_mut().set_goldberg_url(dir_url(&paths.resolve_goldberg_root()));
-        self.as_mut().set_runners_url(dir_url(&paths.lutris_dir().join("runners/wine")));
-        self.as_mut().set_steam_dir_url(dir_url(&paths.data_home.join("Steam")));
+        self.as_mut()
+            .set_goldberg_url(dir_url(&paths.resolve_goldberg_root()));
+        self.as_mut()
+            .set_runners_url(dir_url(&paths.lutris_dir().join("runners/wine")));
+        self.as_mut()
+            .set_steam_dir_url(dir_url(&paths.data_home.join("Steam")));
 
         let ui_js = serde_json::to_string(&ui_cfg).unwrap_or_else(|_| "{}".to_string());
         self.as_mut().set_ui_cfg_json(QString::from(ui_js.as_str()));
         self.as_mut().set_win_width(ui_cfg.width as i32);
         self.as_mut().set_win_height(ui_cfg.height as i32);
-        self.as_mut().set_ui_theme(QString::from(ui_cfg.ui_theme.as_str()));
+        self.as_mut()
+            .set_ui_theme(QString::from(ui_cfg.ui_theme.as_str()));
         self.as_mut().set_hide_on_launch(ui_cfg.hide_on_launch);
-        self.as_mut().set_minimize_on_close(ui_cfg.minimize_on_close);
+        self.as_mut()
+            .set_minimize_on_close(ui_cfg.minimize_on_close);
         self.as_mut().set_log_open_default(ui_cfg.log_open);
         self.as_mut().set_pad_nav(ui_cfg.pad_nav);
-        self.as_mut().set_default_use_gamescope(ui_cfg.default_use_gamescope);
+        self.as_mut()
+            .set_default_use_gamescope(ui_cfg.default_use_gamescope);
         self.as_mut().set_warn_unsaved_nav(ui_cfg.warn_unsaved_nav);
-        self.as_mut().set_prune_backups_keep(ui_cfg.prune_backups_keep as i32);
-        self.as_mut().set_recipe_index_url(QString::from(ui_cfg.recipe_index_url.as_str()));
+        self.as_mut()
+            .set_prune_backups_keep(ui_cfg.prune_backups_keep as i32);
+        self.as_mut()
+            .set_recipe_index_url(QString::from(ui_cfg.recipe_index_url.as_str()));
         {
             let mut r = self.as_mut().rust_mut();
             r.paths = Some(paths.clone());
@@ -266,7 +519,8 @@ impl cxx_qt::Initialize for qobject::SplitApp {
         self.as_mut().refresh_editor_aux();
         self.as_mut().refresh_relay_stats();
         if let Some(w) = warn {
-            self.as_mut().set_status_message(QString::from(format!("WARN: {w}").as_str()));
+            self.as_mut()
+                .set_status_message(QString::from(format!("WARN: {w}").as_str()));
         }
         if !smoke {
             let th = spawn_tray(self.qt_thread());
@@ -284,35 +538,57 @@ impl cxx_qt::Initialize for qobject::SplitApp {
 
 impl qobject::SplitApp {
     pub fn refresh_all(mut self: Pin<&mut Self>) {
-        let Some(paths) = self.rust().paths.clone() else { return };
-        if let Some(gp) = &self.rust().gp_handle { gp.reset_retry(); }
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        if let Some(gp) = &self.rust().gp_handle {
+            gp.reset_retry();
+        }
         let monitors = get_monitors();
         let games = load_all_games(&paths).unwrap_or_default();
         let pads = get_pads(&paths);
         let profiles = get_profiles_info(&paths);
         let runners = list_proton_runners(&paths);
         let cur_slug = self.selected_slug().to_string();
-        let chosen = if games.iter().any(|(s, _)| s == &cur_slug) { cur_slug } else { games.first().map(|(s, _)| s.clone()).unwrap_or_default() };
-        let mon_json = json!(monitors.iter().map(|m| json!({"x": m.x, "y": m.y, "w": m.w, "h": m.h})).collect::<Vec<_>>()).to_string();
+        let chosen = if games.iter().any(|(s, _)| s == &cur_slug) {
+            cur_slug
+        } else {
+            games.first().map(|(s, _)| s.clone()).unwrap_or_default()
+        };
+        let mon_json = json!(
+            monitors
+                .iter()
+                .map(|m| json!({"x": m.x, "y": m.y, "w": m.w, "h": m.h}))
+                .collect::<Vec<_>>()
+        )
+        .to_string();
         let runners_json = serde_json::to_string(&runners).unwrap_or_else(|_| "[]".to_string());
         let (gcount, pcount) = (games.len() as i32, pads.len() as i32);
         let keep_order = self.rust().pad_order.clone();
         crate::models::publish_pads_from_values(&pads);
-        if let Ok(pv) = serde_json::to_value(&profiles) { crate::models::publish_profiles_from_value(&pv); }
+        if let Ok(pv) = serde_json::to_value(&profiles) {
+            crate::models::publish_profiles_from_value(&pv);
+        }
         {
             let mut r = self.as_mut().rust_mut();
-            r.monitors = monitors; r.games = games; r.pads = pads;
+            r.monitors = monitors;
+            r.games = games;
+            r.pads = pads;
         }
         self.as_mut().set_game_count(gcount);
         self.as_mut().set_pad_count(pcount);
-        self.as_mut().set_monitors_json(QString::from(mon_json.as_str()));
+        self.as_mut()
+            .set_monitors_json(QString::from(mon_json.as_str()));
         self.as_mut().pads_model_updated();
         self.as_mut().profiles_model_updated();
-        self.as_mut().set_runners_json(QString::from(runners_json.as_str()));
+        self.as_mut()
+            .set_runners_json(QString::from(runners_json.as_str()));
         self.as_mut().rebuild_games_json();
         if !chosen.is_empty() {
             self.as_mut().select_game(&QString::from(chosen.as_str()));
-            if !keep_order.is_empty() { self.as_mut().rust_mut().pad_order = keep_order; }
+            if !keep_order.is_empty() {
+                self.as_mut().rust_mut().pad_order = keep_order;
+            }
             let (p, v, f) = self.current_game_defaults();
             self.as_mut().update_preview(p, v, f);
         } else {
@@ -322,28 +598,41 @@ impl qobject::SplitApp {
         }
         self.as_mut().poll_status();
         self.as_mut().refresh_manager_data();
-        self.as_mut().set_status_message(QString::from("Status refreshed."));
+        self.as_mut()
+            .set_status_message(QString::from("Status refreshed."));
     }
 
     pub fn poll_status(mut self: Pin<&mut Self>) {
-        if self.rust().quitting.load(Ordering::Acquire) || self.rust().status_busy { return; }
-        let Some(paths) = self.rust().paths.clone() else { return };
+        if self.rust().quitting.load(Ordering::Acquire) || self.rust().status_busy {
+            return;
+        }
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
         let prev_fp = self.rust().input_fp.clone();
         self.as_mut().rust_mut().status_busy = true;
         let qt = self.qt_thread();
         thread::spawn(move || {
             let snap = collect_system_snapshot(&paths, &prev_fp);
-            let _ = qt.queue(move |mut q| { q.as_mut().apply_status_snap(snap); });
+            let _ = qt.queue(move |mut q| {
+                q.as_mut().apply_status_snap(snap);
+            });
         });
     }
 
     fn apply_status_snap(mut self: Pin<&mut Self>, snap: SystemSnapshot) {
-        if self.rust().quitting.load(Ordering::Acquire) { return; }
+        if self.rust().quitting.load(Ordering::Acquire) {
+            return;
+        }
         let pads_updated = snap.pads.is_some();
         {
             let mut r = self.as_mut().rust_mut();
-            r.status_busy = false; r.input_fp = snap.fp; r.sessions = snap.sessions;
-            if let Some(p) = snap.pads { r.pads = p; }
+            r.status_busy = false;
+            r.input_fp = snap.fp;
+            r.sessions = snap.sessions;
+            if let Some(p) = snap.pads {
+                r.pads = p;
+            }
         }
         if pads_updated {
             let pcount = self.rust().pads.len() as i32;
@@ -353,12 +642,35 @@ impl qobject::SplitApp {
             let (p, v, f) = self.current_game_defaults();
             self.as_mut().update_preview(p, v, f);
         }
-        let s_net = snap.svcs.get("split-net.service").cloned().unwrap_or_else(|| "unknown".into());
-        let s_rel = snap.svcs.get("split-lan-relay.service").cloned().unwrap_or_else(|| "unknown".into());
-        let ram_txt = format!("RAM: {:.1}/{:.0} GB", snap.mem_avail_gib, snap.mem_total_gib);
-        let ram_lvl = if snap.mem_avail_gib >= 6.0 { 1 } else if snap.mem_avail_gib >= 3.5 { 2 } else { 3 };
+        let s_net = snap
+            .svcs
+            .get("split-net.service")
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        let s_rel = snap
+            .svcs
+            .get("split-lan-relay.service")
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        let ram_txt = format!(
+            "RAM: {:.1}/{:.0} GB",
+            snap.mem_avail_gib, snap.mem_total_gib
+        );
+        let ram_lvl = if snap.mem_avail_gib >= 6.0 {
+            1
+        } else if snap.mem_avail_gib >= 3.5 {
+            2
+        } else {
+            3
+        };
         let mounts: u32 = self.rust().sessions.values().map(|s| s.mounts).sum();
-        let mons = self.rust().monitors.iter().map(|m| format!("{}x{}", m.w, m.h)).collect::<Vec<_>>().join(" + ");
+        let mons = self
+            .rust()
+            .monitors
+            .iter()
+            .map(|m| format!("{}x{}", m.w, m.h))
+            .collect::<Vec<_>>()
+            .join(" + ");
         let sys = json!({
             "net": s_net, "relay": s_rel, "snooping": snap.comp.br_snooping,
             "ram_detail": format!("{:.1} / {:.1} GiB", snap.mem_avail_gib, snap.mem_total_gib),
@@ -368,20 +680,27 @@ impl qobject::SplitApp {
             "uinput": snap.comp.uinput, "pasta": snap.comp.pasta, "gs_evdev": snap.comp.gs_evdev,
             "userns_ok": snap.comp.userns_ok, "sunshine": snap.comp.sunshine, "mounts": mounts, "mons": mons,
         });
-        let any_run = self.rust().sessions.values().any(|s| s.pids > 0 || s.mounts > 0);
+        let any_run = self
+            .rust()
+            .sessions
+            .values()
+            .any(|s| s.pids > 0 || s.mounts > 0);
         self.as_mut().set_net_state(QString::from(s_net.as_str()));
         self.as_mut().set_relay_state(QString::from(s_rel.as_str()));
         self.as_mut().set_ram_text(QString::from(ram_txt.as_str()));
         self.as_mut().set_ram_level(ram_lvl);
         self.as_mut().set_has_gs_evdev(snap.comp.gs_evdev);
-        self.as_mut().set_sys_json(QString::from(sys.to_string().as_str()));
+        self.as_mut()
+            .set_sys_json(QString::from(sys.to_string().as_str()));
         self.as_mut().set_any_session_running(any_run);
         self.as_mut().rebuild_games_json();
         self.as_mut().update_selected_state();
     }
 
     pub fn refresh_relay_stats(mut self: Pin<&mut Self>) {
-        if self.rust().quitting.load(Ordering::Acquire) || self.rust().relay_busy { return; }
+        if self.rust().quitting.load(Ordering::Acquire) || self.rust().relay_busy {
+            return;
+        }
         self.as_mut().rust_mut().relay_busy = true;
         let qt = self.qt_thread();
         thread::spawn(move || {
@@ -394,50 +713,88 @@ impl qobject::SplitApp {
     }
 
     fn rebuild_games_json(mut self: Pin<&mut Self>) {
-        let Some(paths) = self.rust().paths.clone() else { return };
-        let rows: Vec<crate::models::GameRow> = self.rust().games.iter().map(|(slug, cfg)| {
-            let lslug = cfg.lutris_slug.as_deref().unwrap_or("");
-            let appid = cfg.steam_appid.flatten();
-            let (art_path, art_kind) = find_artwork(&paths, slug, lslug, appid);
-            let sess = self.rust().sessions.get(slug);
-            let (pids, mounts) = sess.map_or((0, 0), |s| (s.pids, s.mounts));
-            crate::models::GameRow {
-                slug: slug.clone(), name: cfg.display_name(slug).to_string(),
-                native: cfg.native.unwrap_or(false), arch: cfg.arch.clone().unwrap_or_else(|| "x64".into()),
-                proton: cfg.proton.clone().unwrap_or_else(|| "Proton".into()),
-                exe: cfg.exe.clone().unwrap_or_default(), steam_appid: appid,
-                netns: cfg.netns.unwrap_or(false),
-                goldberg_mode: cfg.goldberg_mode.clone().unwrap_or_else(|| "none".into()),
-                eos_mode: cfg.eos_mode.clone().unwrap_or_else(|| "none".into()),
-                players: i32::from(cfg.players.unwrap_or(2).clamp(1, 4)),
-                vertical_2p: cfg.vertical_2p.unwrap_or(true),
-                single_monitor_split: cfg.single_monitor_split.unwrap_or(false),
-                art_url: path_to_file_url(&art_path),
-                art_kind: if art_kind.is_empty() { "cover".into() } else { art_kind },
-                running: pids > 0 || mounts > 0, pids: pids as i32,
-            }
-        }).collect();
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        let rows: Vec<crate::models::GameRow> = self
+            .rust()
+            .games
+            .iter()
+            .map(|(slug, cfg)| {
+                let lslug = cfg.lutris_slug.as_deref().unwrap_or("");
+                let appid = cfg.steam_appid.flatten();
+                let (art_path, art_kind) = find_artwork(&paths, slug, lslug, appid);
+                let sess = self.rust().sessions.get(slug);
+                let (pids, mounts) = sess.map_or((0, 0), |s| (s.pids, s.mounts));
+                crate::models::GameRow {
+                    slug: slug.clone(),
+                    name: cfg.display_name(slug).to_string(),
+                    native: cfg.native.unwrap_or(false),
+                    arch: cfg.arch.clone().unwrap_or_else(|| "x64".into()),
+                    proton: cfg.proton.clone().unwrap_or_else(|| "Proton".into()),
+                    exe: cfg.exe.clone().unwrap_or_default(),
+                    steam_appid: appid,
+                    netns: cfg.netns.unwrap_or(false),
+                    goldberg_mode: cfg.goldberg_mode.clone().unwrap_or_else(|| "none".into()),
+                    eos_mode: cfg.eos_mode.clone().unwrap_or_else(|| "none".into()),
+                    players: i32::from(cfg.players.unwrap_or(2).clamp(1, 4)),
+                    vertical_2p: cfg.vertical_2p.unwrap_or(true),
+                    single_monitor_split: cfg.single_monitor_split.unwrap_or(false),
+                    art_url: path_to_file_url(&art_path),
+                    art_kind: if art_kind.is_empty() {
+                        "cover".into()
+                    } else {
+                        art_kind
+                    },
+                    running: pids > 0 || mounts > 0,
+                    pids: pids as i32,
+                }
+            })
+            .collect();
         crate::models::publish_games(rows);
         self.as_mut().games_model_updated();
     }
 
     fn current_game_defaults(&self) -> (i32, bool, bool) {
         let sg = self.selected_slug().to_string();
-        self.rust().games.iter().find(|(s, _)| s == &sg).map_or((2, true, false), |(_, c)| {
-            (i32::from(c.players.unwrap_or(2).clamp(1, 4)), c.vertical_2p.unwrap_or(true), c.single_monitor_split.unwrap_or(false))
-        })
+        self.rust()
+            .games
+            .iter()
+            .find(|(s, _)| s == &sg)
+            .map_or((2, true, false), |(_, c)| {
+                (
+                    i32::from(c.players.unwrap_or(2).clamp(1, 4)),
+                    c.vertical_2p.unwrap_or(true),
+                    c.single_monitor_split.unwrap_or(false),
+                )
+            })
     }
 
     pub fn select_game(mut self: Pin<&mut Self>, slug: &QString) {
         let sg = slug.to_string();
-        let Some(cfg) = self.rust().games.iter().find(|(s, _)| s == &sg).map(|(_, c)| c.clone()) else { return };
+        let Some(cfg) = self
+            .rust()
+            .games
+            .iter()
+            .find(|(s, _)| s == &sg)
+            .map(|(_, c)| c.clone())
+        else {
+            return;
+        };
         let def: Vec<i32> = (0..self.rust().pads.len().max(4) as i32).collect();
-        let order = cfg.pads.as_ref().filter(|l| !l.0.is_empty())
+        let order = cfg
+            .pads
+            .as_ref()
+            .filter(|l| !l.0.is_empty())
             .and_then(|l| l.0.iter().map(|s| s.parse::<i32>().ok()).collect())
             .unwrap_or(def);
         self.as_mut().rust_mut().pad_order = order;
         self.as_mut().set_selected_slug(slug.clone());
-        self.as_mut().update_preview(i32::from(cfg.players.unwrap_or(2).clamp(1, 4)), cfg.vertical_2p.unwrap_or(true), cfg.single_monitor_split.unwrap_or(false));
+        self.as_mut().update_preview(
+            i32::from(cfg.players.unwrap_or(2).clamp(1, 4)),
+            cfg.vertical_2p.unwrap_or(true),
+            cfg.single_monitor_split.unwrap_or(false),
+        );
         self.as_mut().update_selected_state();
         self.as_mut().refresh_log_sources();
     }
@@ -445,164 +802,432 @@ impl qobject::SplitApp {
     fn update_selected_state(mut self: Pin<&mut Self>) {
         let sg = self.selected_slug().to_string();
         let (run, txt) = match self.rust().sessions.get(&sg) {
-            Some(i) if i.pids > 0 || i.mounts > 0 => (true, format!("RUNNING · {} proc(s), {} mount(s)", i.pids, i.mounts)),
+            Some(i) if i.pids > 0 || i.mounts > 0 => (
+                true,
+                format!("RUNNING · {} proc(s), {} mount(s)", i.pids, i.mounts),
+            ),
             _ => (false, "READY".into()),
         };
         self.as_mut().set_selected_running(run);
-        self.as_mut().set_selected_state_text(QString::from(txt.as_str()));
+        self.as_mut()
+            .set_selected_state_text(QString::from(txt.as_str()));
     }
 
     fn refresh_log_sources(mut self: Pin<&mut Self>) {
-        let Some(paths) = self.rust().paths.clone() else { return };
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
         let mut sources = vec![json!({"label": "GUI Process Output", "path": "__gui__"})];
         for s in get_log_files(&paths, &self.selected_slug().to_string()) {
             sources.push(json!({"label": s.label, "path": s.path}));
         }
-        self.as_mut().set_log_sources_json(QString::from(Value::Array(sources).to_string().as_str()));
+        self.as_mut()
+            .set_log_sources_json(QString::from(Value::Array(sources).to_string().as_str()));
     }
 
-    pub fn update_preview(mut self: Pin<&mut Self>, players: i32, vertical_2p: bool, force_split: bool) {
+    pub fn update_preview(
+        mut self: Pin<&mut Self>,
+        players: i32,
+        vertical_2p: bool,
+        force_split: bool,
+    ) {
         let pl = players.clamp(1, 4) as u8;
         let sg = self.selected_slug().to_string();
-        let cfg = self.rust().games.iter().find(|(s, _)| s == &sg).map(|(_, c)| c.clone());
-        let slots = compute_layout(&self.rust().monitors, pl, vertical_2p, force_split, cfg.as_ref());
-        let def_profs = vec!["Player1".into(), "Player2".into(), "Player3".into(), "Player4".into()];
-        let profs = cfg.as_ref().and_then(|c| c.profiles.as_ref()).filter(|v| !v.is_empty()).unwrap_or(&def_profs);
+        let cfg = self
+            .rust()
+            .games
+            .iter()
+            .find(|(s, _)| s == &sg)
+            .map(|(_, c)| c.clone());
+        let slots = compute_layout(
+            &self.rust().monitors,
+            pl,
+            vertical_2p,
+            force_split,
+            cfg.as_ref(),
+        );
+        let def_profs = vec![
+            "Player1".into(),
+            "Player2".into(),
+            "Player3".into(),
+            "Player4".into(),
+        ];
+        let profs = cfg
+            .as_ref()
+            .and_then(|c| c.profiles.as_ref())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&def_profs);
         let mut lines = Vec::new();
         let mut sj = Vec::new();
         for (i, s) in slots.iter().enumerate() {
-            let pn = profs.get(i).cloned().unwrap_or_else(|| format!("Player{}", i + 1));
+            let pn = profs
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("Player{}", i + 1));
             let pi = self.rust().pad_order.get(i).copied().unwrap_or(i as i32);
             let (ps, pline) = if pi >= 0 && (pi as usize) < self.rust().pads.len() {
                 let pd = &self.rust().pads[pi as usize];
-                let cl = pd.get("name").and_then(Value::as_str).unwrap_or("kol").replace("wireless controller", "").replace("controller", "").trim().to_string();
-                let short = if cl.is_empty() { format!("Kol {pi}") } else { cl };
+                let cl = pd
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("kol")
+                    .replace("wireless controller", "")
+                    .replace("controller", "")
+                    .trim()
+                    .to_string();
+                let short = if cl.is_empty() {
+                    format!("Kol {pi}")
+                } else {
+                    cl
+                };
                 let ev = pd.get("event").and_then(Value::as_str).unwrap_or("");
                 (short.clone(), format!("{ev} · {short}"))
-            } else { ("no pad".into(), "unassigned".into()) };
+            } else {
+                ("no pad".into(), "unassigned".into())
+            };
             lines.push(format!("P{} ({pn}): {pline}", i + 1));
             sj.push(json!({"slot": s.slot, "x": s.x, "y": s.y, "w": s.w, "h": s.h, "iw": s.iw, "ih": s.ih, "stretch": s.stretch, "profile": pn, "pad_short": ps}));
         }
-        let ml = self.rust().monitors.iter().map(|m| format!("{}x{}", m.w, m.h)).collect::<Vec<_>>().join(" + ");
-        self.as_mut().set_preview_slots_json(QString::from(Value::Array(sj).to_string().as_str()));
-        self.as_mut().set_preview_mon_label(QString::from(ml.as_str()));
-        self.as_mut().set_pad_map_text(QString::from(lines.join("\n").as_str()));
+        let ml = self
+            .rust()
+            .monitors
+            .iter()
+            .map(|m| format!("{}x{}", m.w, m.h))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        self.as_mut()
+            .set_preview_slots_json(QString::from(Value::Array(sj).to_string().as_str()));
+        self.as_mut()
+            .set_preview_mon_label(QString::from(ml.as_str()));
+        self.as_mut()
+            .set_pad_map_text(QString::from(lines.join("\n").as_str()));
     }
 
-    pub fn swap_preview_pads(mut self: Pin<&mut Self>, a: i32, b: i32, players: i32, vertical_2p: bool, force_split: bool) {
-        if a < 0 || b < 0 { return; }
-        let need = (players.max(1) as usize).max(a as usize + 1).max(b as usize + 1);
+    pub fn swap_preview_pads(
+        mut self: Pin<&mut Self>,
+        a: i32,
+        b: i32,
+        players: i32,
+        vertical_2p: bool,
+        force_split: bool,
+    ) {
+        if a < 0 || b < 0 {
+            return;
+        }
+        let need = (players.max(1) as usize)
+            .max(a as usize + 1)
+            .max(b as usize + 1);
         {
             let mut r = self.as_mut().rust_mut();
-            while r.pad_order.len() < need { r.pad_order.push(-1); }
+            while r.pad_order.len() < need {
+                r.pad_order.push(-1);
+            }
             r.pad_order.swap(a as usize, b as usize);
         }
-        self.as_mut().update_preview(players, vertical_2p, force_split);
+        self.as_mut()
+            .update_preview(players, vertical_2p, force_split);
         let msg = format!("Launch controller order swapped: P{} <-> P{}", a + 1, b + 1);
-        self.as_mut().set_status_message(QString::from(msg.as_str()));
+        self.as_mut()
+            .set_status_message(QString::from(msg.as_str()));
     }
 
-    pub fn reset_launch_pads(mut self: Pin<&mut Self>, players: i32, vertical_2p: bool, force_split: bool) {
+    pub fn reset_launch_pads(
+        mut self: Pin<&mut Self>,
+        players: i32,
+        vertical_2p: bool,
+        force_split: bool,
+    ) {
         let count = self.rust().pads.len().max(4) as i32;
         self.as_mut().rust_mut().pad_order = (0..count).collect();
-        self.as_mut().update_preview(players, vertical_2p, force_split);
+        self.as_mut()
+            .update_preview(players, vertical_2p, force_split);
     }
 
-    pub fn launch_selected(mut self: Pin<&mut Self>, players: i32, vertical_2p: bool, force_split: bool, use_gamescope: bool, netns_cur: bool, dbus_ovr: &QString, wl_ovr: &QString, dev_ovr: &QString, wm_ovr: &QString, mon_ovr: i32) {
-        let Some(paths) = self.rust().paths.clone() else { return };
+    pub fn launch_selected(
+        mut self: Pin<&mut Self>,
+        players: i32,
+        vertical_2p: bool,
+        force_split: bool,
+        use_gamescope: bool,
+        netns_cur: bool,
+        dbus_ovr: &QString,
+        wl_ovr: &QString,
+        dev_ovr: &QString,
+        wm_ovr: &QString,
+        mon_ovr: i32,
+    ) {
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
         let sg = self.selected_slug().to_string();
-        let Some(cfg) = self.rust().games.iter().find(|(s, _)| s == &sg).map(|(_, c)| c.clone()) else { return };
+        let Some(cfg) = self
+            .rust()
+            .games
+            .iter()
+            .find(|(s, _)| s == &sg)
+            .map(|(_, c)| c.clone())
+        else {
+            return;
+        };
         let pl = players.clamp(1, 4) as u8;
         let netns_ovr = (netns_cur != cfg.netns.unwrap_or(false)).then_some(netns_cur);
         let def_pads: Vec<i32> = (0..pl as i32).collect();
-        let cur_pads: Vec<i32> = (0..pl as usize).map(|i| self.rust().pad_order.get(i).copied().unwrap_or(i as i32)).collect();
-        let pads_override = (cur_pads != def_pads || cfg.pads.as_ref().is_some_and(|p| !p.0.is_empty())).then_some(cur_pads);
-        let no_split = !force_split && cfg.single_monitor_split.unwrap_or(false) && self.rust().monitors.len() >= 2;
-        let tri = |s: &QString| match s.to_string().as_str() { "On" => Some(true), "Off" => Some(false), _ => None };
-        let cmd = build_launch_cmd(&paths, &LaunchArgs {
-            slug: sg.clone(), players: pl, vertical_2p, force_split, no_split, use_gamescope,
-            netns_ovr, iso_dbus_ovr: tri(dbus_ovr), exp_wl_ovr: tri(wl_ovr), iso_dev_ovr: tri(dev_ovr),
-            wm_ovr: wm_ovr.to_string(), mon_ovr: (mon_ovr >= 0).then_some(mon_ovr), pads_override,
-        });
+        let cur_pads: Vec<i32> = (0..pl as usize)
+            .map(|i| self.rust().pad_order.get(i).copied().unwrap_or(i as i32))
+            .collect();
+        let pads_override = (cur_pads != def_pads
+            || cfg.pads.as_ref().is_some_and(|p| !p.0.is_empty()))
+        .then_some(cur_pads);
+        let no_split = !force_split
+            && cfg.single_monitor_split.unwrap_or(false)
+            && self.rust().monitors.len() >= 2;
+        let tri = |s: &QString| match s.to_string().as_str() {
+            "On" => Some(true),
+            "Off" => Some(false),
+            _ => None,
+        };
+        let cmd = build_launch_cmd(
+            &paths,
+            &LaunchArgs {
+                slug: sg.clone(),
+                players: pl,
+                vertical_2p,
+                force_split,
+                no_split,
+                use_gamescope,
+                netns_ovr,
+                iso_dbus_ovr: tri(dbus_ovr),
+                exp_wl_ovr: tri(wl_ovr),
+                iso_dev_ovr: tri(dev_ovr),
+                wm_ovr: wm_ovr.to_string(),
+                mon_ovr: (mon_ovr >= 0).then_some(mon_ovr),
+                pads_override,
+            },
+        );
         self.as_mut().rust_mut().launch_guard_until = Some(Instant::now() + Duration::from_secs(5));
         let p_line = format!("> {}", cmd.join(" "));
-        self.as_mut().append_gui_log_line(&QString::from(p_line.as_str()));
-        spawn_cli(self.qt_thread(), Arc::clone(&self.rust().active_counter), format!("Launch: {sg}"), cmd, Vec::new(), "launch".into());
+        self.as_mut()
+            .append_gui_log_line(&QString::from(p_line.as_str()));
+        spawn_cli(
+            self.qt_thread(),
+            Arc::clone(&self.rust().active_counter),
+            format!("Launch: {sg}"),
+            cmd,
+            Vec::new(),
+            "launch".into(),
+        );
     }
 
     pub fn swap_live_screens(self: Pin<&mut Self>) {
-        let Some(paths) = self.rust().paths.clone() else { return };
-        let cmd = vec![paths.bin_dir().join("split-tile").to_string_lossy().into_owned(), "swap".into()];
-        spawn_cli(self.qt_thread(), Arc::clone(&self.rust().active_counter), "Swap screens".into(), cmd, Vec::new(), "tool".into());
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        let cmd = vec![
+            paths
+                .bin_dir()
+                .join("split-tile")
+                .to_string_lossy()
+                .into_owned(),
+            "swap".into(),
+        ];
+        spawn_cli(
+            self.qt_thread(),
+            Arc::clone(&self.rust().active_counter),
+            "Swap screens".into(),
+            cmd,
+            Vec::new(),
+            "tool".into(),
+        );
     }
 
     pub fn stop_selected(self: Pin<&mut Self>, debug_env: bool) {
-        let Some(paths) = self.rust().paths.clone() else { return };
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
         let sg = self.selected_slug().to_string();
-        if sg.is_empty() { return; }
-        let cmd = vec![paths.bin_dir().join("split-stop").to_string_lossy().into_owned(), sg.clone()];
-        let extra = if debug_env { vec![("SPLIT_DEBUG".into(), "1".into())] } else { Vec::new() };
-        spawn_cli(self.qt_thread(), Arc::clone(&self.rust().active_counter), format!("Stop: {sg}"), cmd, extra, "stop".into());
+        if sg.is_empty() {
+            return;
+        }
+        let cmd = vec![
+            paths
+                .bin_dir()
+                .join("split-stop")
+                .to_string_lossy()
+                .into_owned(),
+            sg.clone(),
+        ];
+        let extra = if debug_env {
+            vec![("SPLIT_DEBUG".into(), "1".into())]
+        } else {
+            Vec::new()
+        };
+        spawn_cli(
+            self.qt_thread(),
+            Arc::clone(&self.rust().active_counter),
+            format!("Stop: {sg}"),
+            cmd,
+            extra,
+            "stop".into(),
+        );
     }
 
     pub fn stop_all(self: Pin<&mut Self>, debug_env: bool) {
-        let Some(paths) = self.rust().paths.clone() else { return };
-        let cmd = vec![paths.bin_dir().join("split-stop").to_string_lossy().into_owned()];
-        let extra = if debug_env { vec![("SPLIT_DEBUG".into(), "1".into())] } else { Vec::new() };
-        spawn_cli(self.qt_thread(), Arc::clone(&self.rust().active_counter), "Stop all".into(), cmd, extra, "stop".into());
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        let cmd = vec![
+            paths
+                .bin_dir()
+                .join("split-stop")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let extra = if debug_env {
+            vec![("SPLIT_DEBUG".into(), "1".into())]
+        } else {
+            Vec::new()
+        };
+        spawn_cli(
+            self.qt_thread(),
+            Arc::clone(&self.rust().active_counter),
+            "Stop all".into(),
+            cmd,
+            extra,
+            "stop".into(),
+        );
     }
 
     pub fn run_tool_action(self: Pin<&mut Self>, label: &QString, args: &QStringList) {
-        let Some(paths) = self.rust().paths.clone() else { return };
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
         let parts: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let Some(first) = parts.first() else { return };
         let mut cmd = vec![paths.bin_dir().join(first).to_string_lossy().into_owned()];
         cmd.extend(parts.into_iter().skip(1));
-        spawn_cli(self.qt_thread(), Arc::clone(&self.rust().active_counter), label.to_string(), cmd, Vec::new(), "tool".into());
+        spawn_cli(
+            self.qt_thread(),
+            Arc::clone(&self.rust().active_counter),
+            label.to_string(),
+            cmd,
+            Vec::new(),
+            "tool".into(),
+        );
     }
 
     pub fn move_pad(self: Pin<&mut Self>, row: i32, delta: i32) {
         let len = self.rust().pads.len() as i32;
         let dst = row + delta;
-        if len < 2 || row < 0 || !(0..len).contains(&dst) { return; }
-        let Some(paths) = self.rust().paths.clone() else { return };
+        if len < 2 || row < 0 || !(0..len).contains(&dst) {
+            return;
+        }
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
         let mut order: Vec<i32> = (0..len).collect();
         order.swap(row as usize, dst as usize);
-        let cmd = vec![paths.bin_dir().join("split-wrap").to_string_lossy().into_owned(), "--set-order".into(), order.iter().map(i32::to_string).collect::<Vec<_>>().join(",")];
-        spawn_cli(self.qt_thread(), Arc::clone(&self.rust().active_counter), "Controller order".into(), cmd, Vec::new(), "pads".into());
+        let cmd = vec![
+            paths
+                .bin_dir()
+                .join("split-wrap")
+                .to_string_lossy()
+                .into_owned(),
+            "--set-order".into(),
+            order
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ];
+        spawn_cli(
+            self.qt_thread(),
+            Arc::clone(&self.rust().active_counter),
+            "Controller order".into(),
+            cmd,
+            Vec::new(),
+            "pads".into(),
+        );
     }
 
     pub fn swap_pad_order(self: Pin<&mut Self>) {
-        if self.rust().pads.len() < 2 { return; }
-        let Some(paths) = self.rust().paths.clone() else { return };
-        let cmd = vec![paths.bin_dir().join("split-wrap").to_string_lossy().into_owned(), "--swap-order".into()];
-        spawn_cli(self.qt_thread(), Arc::clone(&self.rust().active_counter), "Swap controllers".into(), cmd, Vec::new(), "pads".into());
+        if self.rust().pads.len() < 2 {
+            return;
+        }
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        let cmd = vec![
+            paths
+                .bin_dir()
+                .join("split-wrap")
+                .to_string_lossy()
+                .into_owned(),
+            "--swap-order".into(),
+        ];
+        spawn_cli(
+            self.qt_thread(),
+            Arc::clone(&self.rust().active_counter),
+            "Swap controllers".into(),
+            cmd,
+            Vec::new(),
+            "pads".into(),
+        );
     }
 
     pub fn reset_pad_order(self: Pin<&mut Self>) {
-        let Some(paths) = self.rust().paths.clone() else { return };
-        let cmd = vec![paths.bin_dir().join("split-wrap").to_string_lossy().into_owned(), "--reset-order".into()];
-        spawn_cli(self.qt_thread(), Arc::clone(&self.rust().active_counter), "Reset controller order".into(), cmd, Vec::new(), "pads".into());
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        let cmd = vec![
+            paths
+                .bin_dir()
+                .join("split-wrap")
+                .to_string_lossy()
+                .into_owned(),
+            "--reset-order".into(),
+        ];
+        spawn_cli(
+            self.qt_thread(),
+            Arc::clone(&self.rust().active_counter),
+            "Reset controller order".into(),
+            cmd,
+            Vec::new(),
+            "pads".into(),
+        );
     }
 
     pub fn toggle_assign_mode(mut self: Pin<&mut Self>) {
         if self.rust().pads.len() < 2 {
-            self.as_mut().set_pad_test_text(QString::from("Connect at least 2 controllers to assign order."));
+            self.as_mut().set_pad_test_text(QString::from(
+                "Connect at least 2 controllers to assign order.",
+            ));
             self.as_mut().set_pad_test_level(2);
             return;
         }
         let next = !*self.assign_mode();
         self.as_mut().rust_mut().assign_picked.clear();
         self.as_mut().set_assign_mode(next);
-        self.as_mut().set_pad_test_text(QString::from(if next { "Press a button on Player 1 controller..." } else { "Assignment cancelled." }));
+        self.as_mut().set_pad_test_text(QString::from(if next {
+            "Press a button on Player 1 controller..."
+        } else {
+            "Assignment cancelled."
+        }));
         self.as_mut().set_pad_test_level(if next { 2 } else { 0 });
     }
 
-    pub fn set_profile_steam_id(mut self: Pin<&mut Self>, name: &QString, sid: &QString) -> QString {
-        let Some(paths) = self.rust().paths.clone() else { return QString::from("Paths not initialized."); };
+    pub fn set_profile_steam_id(
+        mut self: Pin<&mut Self>,
+        name: &QString,
+        sid: &QString,
+    ) -> QString {
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths not initialized.");
+        };
         match set_profile_steamid(&paths, &name.to_string(), &sid.to_string()) {
             Ok(_) => {
-                if let Ok(pv) = serde_json::to_value(&get_profiles_info(&paths)) { crate::models::publish_profiles_from_value(&pv); }
+                if let Ok(pv) = serde_json::to_value(&get_profiles_info(&paths)) {
+                    crate::models::publish_profiles_from_value(&pv);
+                }
                 self.as_mut().profiles_model_updated();
                 let m = format!("SteamID64 updated for {}.", name);
                 self.as_mut().set_status_message(QString::from(m.as_str()));
@@ -612,51 +1237,114 @@ impl qobject::SplitApp {
         }
     }
 
-    pub fn set_sidebar_toggles(mut self: Pin<&mut Self>, hide_on_launch: bool, minimize_on_close: bool, pad_nav: bool) {
+    pub fn set_sidebar_toggles(
+        mut self: Pin<&mut Self>,
+        hide_on_launch: bool,
+        minimize_on_close: bool,
+        pad_nav: bool,
+    ) {
         self.as_mut().set_hide_on_launch(hide_on_launch);
         self.as_mut().set_minimize_on_close(minimize_on_close);
         self.as_mut().set_pad_nav(pad_nav);
         let js = {
             let mut r = self.as_mut().rust_mut();
-            r.ui_cfg.hide_on_launch = hide_on_launch; r.ui_cfg.minimize_on_close = minimize_on_close; r.ui_cfg.pad_nav = pad_nav;
+            r.ui_cfg.hide_on_launch = hide_on_launch;
+            r.ui_cfg.minimize_on_close = minimize_on_close;
+            r.ui_cfg.pad_nav = pad_nav;
             serde_json::to_string(&r.ui_cfg).unwrap_or_else(|_| "{}".into())
         };
         self.as_mut().set_ui_cfg_json(QString::from(js.as_str()));
     }
 
-    pub fn sync_gamepad(mut self: Pin<&mut Self>, test_on: bool, nav_wanted: bool, page_index: i32, window_active: bool, window_visible: bool) {
-        if *self.smoke_mode() { return; }
-        let guard = self.rust().launch_guard_until.is_some_and(|t| Instant::now() < t);
+    pub fn sync_gamepad(
+        mut self: Pin<&mut Self>,
+        test_on: bool,
+        nav_wanted: bool,
+        page_index: i32,
+        window_active: bool,
+        window_visible: bool,
+    ) {
+        if *self.smoke_mode() {
+            return;
+        }
+        let guard = self
+            .rust()
+            .launch_guard_until
+            .is_some_and(|t| Instant::now() < t);
         let eff_test = (test_on || *self.assign_mode()) && window_visible && page_index == 3;
         let eff_nav = nav_wanted && window_visible && window_active;
         let paused = *self.any_session_running() || guard || page_index != 0;
-        let paths: Vec<String> = self.rust().pads.iter().filter_map(|p| p.get("event").and_then(Value::as_str).map(str::to_string)).collect();
-        if let Some(gp) = &self.rust().gp_handle { gp.configure(eff_test, eff_nav, paused, paths); }
+        let paths: Vec<String> = self
+            .rust()
+            .pads
+            .iter()
+            .filter_map(|p| p.get("event").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        if let Some(gp) = &self.rust().gp_handle {
+            gp.configure(eff_test, eff_nav, paused, paths);
+        }
         if !eff_test && !test_on && !*self.assign_mode() {
-            self.as_mut().set_pad_test_text(QString::from("Test off. Enable and press a button to identify controllers."));
+            self.as_mut().set_pad_test_text(QString::from(
+                "Test off. Enable and press a button to identify controllers.",
+            ));
             self.as_mut().set_pad_test_level(0);
         }
     }
 
-    pub(crate) fn on_pad_event(mut self: Pin<&mut Self>, ev_path: &QString, _kind: &QString, label: &QString) {
+    pub(crate) fn on_pad_event(
+        mut self: Pin<&mut Self>,
+        ev_path: &QString,
+        _kind: &QString,
+        label: &QString,
+    ) {
         let (ep, lbl) = (ev_path.to_string(), label.to_string());
-        let found = self.rust().pads.iter().position(|p| p.get("event").and_then(Value::as_str) == Some(ep.as_str()));
-        if *self.assign_mode() && let Some(idx) = found {
+        let found = self
+            .rust()
+            .pads
+            .iter()
+            .position(|p| p.get("event").and_then(Value::as_str) == Some(ep.as_str()));
+        if *self.assign_mode()
+            && let Some(idx) = found
+        {
             let total = self.rust().pads.len();
             let done = {
                 let mut r = self.as_mut().rust_mut();
-                if !r.assign_picked.contains(&idx) { r.assign_picked.push(idx); }
+                if !r.assign_picked.contains(&idx) {
+                    r.assign_picked.push(idx);
+                }
                 if r.assign_picked.len() >= total {
-                    let s = r.assign_picked.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+                    let s = r
+                        .assign_picked
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
                     r.assign_picked.clear();
                     Some(s)
-                } else { None }
+                } else {
+                    None
+                }
             };
             if let Some(os) = done {
                 self.as_mut().set_assign_mode(false);
                 if let Some(paths) = self.rust().paths.clone() {
-                    let cmd = vec![paths.bin_dir().join("split-wrap").to_string_lossy().into_owned(), "--set-order".into(), os];
-                    spawn_cli(self.qt_thread(), Arc::clone(&self.rust().active_counter), "Controller order".into(), cmd, Vec::new(), "pads".into());
+                    let cmd = vec![
+                        paths
+                            .bin_dir()
+                            .join("split-wrap")
+                            .to_string_lossy()
+                            .into_owned(),
+                        "--set-order".into(),
+                        os,
+                    ];
+                    spawn_cli(
+                        self.qt_thread(),
+                        Arc::clone(&self.rust().active_counter),
+                        "Controller order".into(),
+                        cmd,
+                        Vec::new(),
+                        "pads".into(),
+                    );
                 }
             } else {
                 let n = self.rust().assign_picked.len();
@@ -668,7 +1356,10 @@ impl qobject::SplitApp {
         }
         if let Some(idx) = found {
             self.as_mut().set_selected_pad_row(idx as i32);
-            let nm = self.rust().pads[idx].get("name").and_then(Value::as_str).unwrap_or("");
+            let nm = self.rust().pads[idx]
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let m = format!("P{} · {ep} · {lbl} ({nm})", idx + 1);
             self.as_mut().set_pad_test_text(QString::from(m.as_str()));
         } else {
@@ -684,27 +1375,49 @@ impl qobject::SplitApp {
     }
 
     pub(crate) fn append_gui_log_line(mut self: Pin<&mut Self>, line: &QString) {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() % 86_400).unwrap_or(0);
-        let entry = format!("{:02}:{:02}:{:02}  {}", now / 3600, (now % 3600) / 60, now % 60, line);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() % 86_400)
+            .unwrap_or(0);
+        let entry = format!(
+            "{:02}:{:02}:{:02}  {}",
+            now / 3600,
+            (now % 3600) / 60,
+            now % 60,
+            line
+        );
         let joined = {
             let mut r = self.as_mut().rust_mut();
             r.gui_log.push(entry);
-            if r.gui_log.len() > 1500 { let d = r.gui_log.len() - 1000; r.gui_log.drain(0..d); }
+            if r.gui_log.len() > 1500 {
+                let d = r.gui_log.len() - 1000;
+                r.gui_log.drain(0..d);
+            }
             r.gui_log.join("\n")
         };
-        self.as_mut().set_gui_log_text(QString::from(joined.as_str()));
+        self.as_mut()
+            .set_gui_log_text(QString::from(joined.as_str()));
     }
 
     pub fn tail_log(mut self: Pin<&mut Self>, path: &QString) {
         let p = path.to_string();
-        if p.is_empty() || p == "__gui__" { return; }
+        if p.is_empty() || p == "__gui__" {
+            return;
+        }
         let fp = Path::new(&p);
         let Ok(meta) = fs::metadata(fp) else { return };
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
         let sig = (p.clone(), meta.len(), mtime);
-        if self.rust().last_log_sig.as_ref() == Some(&sig) { return; }
+        if self.rust().last_log_sig.as_ref() == Some(&sig) {
+            return;
+        }
         self.as_mut().rust_mut().last_log_sig = Some(sig);
-        self.as_mut().set_log_file_text(QString::from(read_log_tail(fp, 131_072).as_str()));
+        self.as_mut()
+            .set_log_file_text(QString::from(read_log_tail(fp, 131_072).as_str()));
     }
 
     pub fn clear_gui_log(mut self: Pin<&mut Self>) {
@@ -716,38 +1429,79 @@ impl qobject::SplitApp {
 
     pub fn copy_text(mut self: Pin<&mut Self>, text: &QString, toast: &QString) {
         qobject::sg_copy_to_clipboard(text);
-        if !toast.is_empty() { self.as_mut().set_status_message(toast.clone()); }
+        if !toast.is_empty() {
+            self.as_mut().set_status_message(toast.clone());
+        }
     }
 
     pub fn open_folder(self: Pin<&mut Self>, kind: &QString) {
-        let Some(paths) = self.rust().paths.clone() else { return };
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
         let sg = self.selected_slug().to_string();
         let target = match kind.to_string().as_str() {
             "base" => paths.split_root(),
             "run" => paths.run_dir(),
-            "handlers" => { let d = paths.handlers_dir(); let _ = fs::create_dir_all(&d); d }
-            "ui_json" => { let _ = fs::create_dir_all(paths.gui_config_dir()); let f = paths.ui_json(); if f.exists() { f } else { paths.gui_config_dir() } }
-            "saves" => {
-                let prof = self.rust().games.iter().find(|(s, _)| s == &sg).and_then(|(_, c)| c.profiles.as_ref()).and_then(|p| p.first()).map(String::as_str).unwrap_or("Player1");
-                let gs = paths.profiles_dir().join(prof).join("gamesaves").join(&sg);
-                if gs.is_dir() { gs } else { paths.profiles_dir().join(prof) }
+            "handlers" => {
+                let d = paths.handlers_dir();
+                let _ = fs::create_dir_all(&d);
+                d
             }
-            "overlay" => { let ov = paths.games_dir().join(&sg); if ov.is_dir() { ov } else { paths.games_dir() } }
+            "ui_json" => {
+                let _ = fs::create_dir_all(paths.gui_config_dir());
+                let f = paths.ui_json();
+                if f.exists() {
+                    f
+                } else {
+                    paths.gui_config_dir()
+                }
+            }
+            "saves" => {
+                let prof = self
+                    .rust()
+                    .games
+                    .iter()
+                    .find(|(s, _)| s == &sg)
+                    .and_then(|(_, c)| c.profiles.as_ref())
+                    .and_then(|p| p.first())
+                    .map(String::as_str)
+                    .unwrap_or("Player1");
+                let gs = paths.profiles_dir().join(prof).join("gamesaves").join(&sg);
+                if gs.is_dir() {
+                    gs
+                } else {
+                    paths.profiles_dir().join(prof)
+                }
+            }
+            "overlay" => {
+                let ov = paths.games_dir().join(&sg);
+                if ov.is_dir() { ov } else { paths.games_dir() }
+            }
             "game_json" => paths.game_json(&sg),
             _ => return,
         };
-        if target.exists() { let _ = qobject::sg_open_local_path(&QString::from(target.to_string_lossy().as_ref())); }
-        else { let m = format!("Not found: {}", target.display()); self.set_status_message(QString::from(m.as_str())); }
+        if target.exists() {
+            let _ = qobject::sg_open_local_path(&QString::from(target.to_string_lossy().as_ref()));
+        } else {
+            let m = format!("Not found: {}", target.display());
+            self.set_status_message(QString::from(m.as_str()));
+        }
     }
 
     pub fn open_path(self: Pin<&mut Self>, path: &QString) {
         let p = path.to_string();
-        if Path::new(&p).exists() { let _ = qobject::sg_open_local_path(path); }
-        else { let m = format!("Not found: {p}"); self.set_status_message(QString::from(m.as_str())); }
+        if Path::new(&p).exists() {
+            let _ = qobject::sg_open_local_path(path);
+        } else {
+            let m = format!("Not found: {p}");
+            self.set_status_message(QString::from(m.as_str()));
+        }
     }
 
     pub fn save_state(mut self: Pin<&mut Self>, width: i32, height: i32, log_open: bool) {
-        let Some(paths) = self.rust().paths.clone() else { return };
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
         let (cfg, had_err) = {
             let mut r = self.as_mut().rust_mut();
             r.ui_cfg.width = i64::from(width).clamp(1020, 7680);
@@ -758,67 +1512,142 @@ impl qobject::SplitApp {
             r.ui_cfg.pad_nav = r.pad_nav;
             (r.ui_cfg.clone(), r.ui_had_load_err)
         };
-        if cfg.save(&paths, had_err).is_ok() { self.as_mut().rust_mut().ui_had_load_err = false; }
+        if cfg.save(&paths, had_err).is_ok() {
+            self.as_mut().rust_mut().ui_had_load_err = false;
+        }
     }
 
     pub fn prepare_quit(mut self: Pin<&mut Self>) {
         self.rust().quitting.store(true, Ordering::Release);
         let mut r = self.as_mut().rust_mut();
-        r.gp_handle.take(); r.ipc_guard.take();
-        if let Some(th) = r.tray_handle.take() { th.shutdown(); }
+        r.gp_handle.take();
+        r.ipc_guard.take();
+        if let Some(th) = r.tray_handle.take() {
+            th.shutdown();
+        }
     }
 
-    pub fn show_tray_notify(self: Pin<&mut Self>, msg: &QString) { self.set_status_message(msg.clone()); }
+    pub fn show_tray_notify(self: Pin<&mut Self>, msg: &QString) {
+        self.set_status_message(msg.clone());
+    }
 
-    pub fn url_to_path(&self, url: &QString) -> QString { QString::from(file_url_to_local_path(&url.to_string()).as_str()) }
-    pub fn path_to_url(&self, path: &QString) -> QString { QString::from(path_to_file_url(&path.to_string()).as_str()) }
-    pub fn is_valid_slug(&self, slug: &QString) -> bool { valid_slug(&slug.to_string()) }
+    pub fn url_to_path(&self, url: &QString) -> QString {
+        QString::from(file_url_to_local_path(&url.to_string()).as_str())
+    }
+    pub fn path_to_url(&self, path: &QString) -> QString {
+        QString::from(path_to_file_url(&path.to_string()).as_str())
+    }
+    pub fn is_valid_slug(&self, slug: &QString) -> bool {
+        valid_slug(&slug.to_string())
+    }
 
     pub fn exe_relative_to_root(&self, exe_url: &QString, root_path: &QString) -> QString {
         let exe_s = file_url_to_local_path(&exe_url.to_string());
         let root_s = root_path.to_string();
-        if exe_s.is_empty() { return QString::from("{\"err\":\"Empty executable path.\"}"); }
+        if exe_s.is_empty() {
+            return QString::from("{\"err\":\"Empty executable path.\"}");
+        }
         let (exe_p, root_p) = (Path::new(&exe_s), Path::new(root_s.trim()));
         if !root_s.trim().is_empty() && root_p.is_dir() {
             if let Ok(rel) = exe_p.strip_prefix(root_p) {
-                return QString::from(json!({"exe": rel.to_string_lossy(), "root": root_s.trim()}).to_string().as_str());
+                return QString::from(
+                    json!({"exe": rel.to_string_lossy(), "root": root_s.trim()})
+                        .to_string()
+                        .as_str(),
+                );
             }
-            if let (Ok(ce), Ok(cr)) = (fs::canonicalize(exe_p), fs::canonicalize(root_p)) && let Ok(rel) = ce.strip_prefix(&cr) {
-                return QString::from(json!({"exe": rel.to_string_lossy(), "root": root_s.trim()}).to_string().as_str());
+            if let (Ok(ce), Ok(cr)) = (fs::canonicalize(exe_p), fs::canonicalize(root_p))
+                && let Ok(rel) = ce.strip_prefix(&cr)
+            {
+                return QString::from(
+                    json!({"exe": rel.to_string_lossy(), "root": root_s.trim()})
+                        .to_string()
+                        .as_str(),
+                );
             }
             return QString::from("{\"err\":\"Executable must be inside Game Root.\"}");
         }
-        let parent = exe_p.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let name = exe_p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let parent = exe_p
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = exe_p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         QString::from(json!({"exe": name, "root": parent}).to_string().as_str())
     }
 
     pub fn load_game_json(&self, slug: &QString) -> QString {
         let sg = slug.to_string();
-        let Some(paths) = &self.rust().paths else { return QString::from("{}") };
-        if !valid_slug(&sg) { return QString::from("{}"); }
-        let Ok(raw) = fs::read_to_string(paths.game_json(&sg)) else { return QString::from("{}") };
+        let Some(paths) = &self.rust().paths else {
+            return QString::from("{}");
+        };
+        if !valid_slug(&sg) {
+            return QString::from("{}");
+        }
+        let Ok(raw) = fs::read_to_string(paths.game_json(&sg)) else {
+            return QString::from("{}");
+        };
         match serde_json::from_str::<Value>(&raw) {
-            Ok(v) if v.is_object() => QString::from(serde_json::to_string_pretty(&v).unwrap_or(raw).as_str()),
+            Ok(v) if v.is_object() => {
+                QString::from(serde_json::to_string_pretty(&v).unwrap_or(raw).as_str())
+            }
             _ => QString::from("{}"),
         }
     }
 
-    pub fn save_game_json_inv(mut self: Pin<&mut Self>, slug: &QString, json_str: &QString) -> QString {
+    pub fn save_game_json_inv(
+        mut self: Pin<&mut Self>,
+        slug: &QString,
+        json_str: &QString,
+    ) -> QString {
         let sg = slug.to_string();
-        if !valid_slug(&sg) { return QString::from(json!({"err":"Invalid slug."}).to_string().as_str()); }
-        let Some(paths) = self.rust().paths.clone() else { return QString::from(json!({"err":"Paths unavailable."}).to_string().as_str()); };
-        let Value::Object(mut map) = serde_json::from_str::<Value>(&json_str.to_string()).unwrap_or(Value::Null) else {
-            return QString::from(json!({"err":"Root JSON must be an object (or invalid JSON)."}).to_string().as_str());
+        if !valid_slug(&sg) {
+            return QString::from(json!({"err":"Invalid slug."}).to_string().as_str());
+        }
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from(json!({"err":"Paths unavailable."}).to_string().as_str());
         };
-        if let Some(bc) = map.get("border_color").and_then(Value::as_str) && !bc.is_empty() && !valid_hex_color(bc) {
-            return QString::from(json!({"err":"border_color must be #RRGGBB."}).to_string().as_str());
+        let Value::Object(mut map) =
+            serde_json::from_str::<Value>(&json_str.to_string()).unwrap_or(Value::Null)
+        else {
+            return QString::from(
+                json!({"err":"Root JSON must be an object (or invalid JSON)."})
+                    .to_string()
+                    .as_str(),
+            );
+        };
+        if let Some(bc) = map.get("border_color").and_then(Value::as_str)
+            && !bc.is_empty()
+            && !valid_hex_color(bc)
+        {
+            return QString::from(
+                json!({"err":"border_color must be #RRGGBB."})
+                    .to_string()
+                    .as_str(),
+            );
         }
         if let Some(pv) = map.get("profiles") {
-            let Some(arr) = pv.as_array() else { return QString::from(json!({"err":"'profiles' must be a list."}).to_string().as_str()); };
-            let list: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            let Some(arr) = pv.as_array() else {
+                return QString::from(
+                    json!({"err":"'profiles' must be a list."})
+                        .to_string()
+                        .as_str(),
+                );
+            };
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
             match validate_profiles(&list) {
-                Ok(c) => { map.insert("profiles".into(), Value::Array(c.into_iter().map(Value::String).collect())); }
+                Ok(c) => {
+                    map.insert(
+                        "profiles".into(),
+                        Value::Array(c.into_iter().map(Value::String).collect()),
+                    );
+                }
                 Err(e) => return QString::from(json!({"err": e.to_string()}).to_string().as_str()),
             }
         }
@@ -827,7 +1656,9 @@ impl qobject::SplitApp {
                 for row in rows {
                     if let Some(evs) = row.as_array() {
                         for s in evs.iter().filter_map(Value::as_str) {
-                            if !valid_evdev_path(s) { return QString::from(json!({"err": format!("{key}: expected /dev/input/eventN, got {s}")}).to_string().as_str()); }
+                            if !valid_evdev_path(s) {
+                                return QString::from(json!({"err": format!("{key}: expected /dev/input/eventN, got {s}")}).to_string().as_str());
+                            }
                         }
                     }
                 }
@@ -836,90 +1667,231 @@ impl qobject::SplitApp {
         for key in ["kbd_events", "mouse_events"] {
             if let Some(Value::Array(evs)) = map.get(key) {
                 for s in evs.iter().filter_map(Value::as_str) {
-                    if !valid_evdev_path(s) { return QString::from(json!({"err": format!("{key}: expected /dev/input/eventN, got {s}")}).to_string().as_str()); }
+                    if !valid_evdev_path(s) {
+                        return QString::from(
+                            json!({"err": format!("{key}: expected /dev/input/eventN, got {s}")})
+                                .to_string()
+                                .as_str(),
+                        );
+                    }
                 }
             }
         }
-        let old: Map<String, Value> = fs::read_to_string(paths.game_json(&sg)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default();
-        fn sf<'a>(m: &'a Map<String, Value>, k: &str, fb: &'a str) -> &'a str { m.get(k).and_then(Value::as_str).unwrap_or(fb) }
-        let need_add = (sf(&map, "goldberg_mode", "none") != "none" && (sf(&map, "goldberg_mode", "none") != sf(&old, "goldberg_mode", "none") || sf(&map, "goldberg_variant", "experimental") != sf(&old, "goldberg_variant", "experimental")))
+        let old: Map<String, Value> = fs::read_to_string(paths.game_json(&sg))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        fn sf<'a>(m: &'a Map<String, Value>, k: &str, fb: &'a str) -> &'a str {
+            m.get(k).and_then(Value::as_str).unwrap_or(fb)
+        }
+        let need_add = (sf(&map, "goldberg_mode", "none") != "none"
+            && (sf(&map, "goldberg_mode", "none") != sf(&old, "goldberg_mode", "none")
+                || sf(&map, "goldberg_variant", "experimental")
+                    != sf(&old, "goldberg_variant", "experimental")))
             || (sf(&map, "eos_mode", "none") == "dll" && sf(&old, "eos_mode", "none") != "dll")
-            || (sf(&map, "galaxy_mode", "none") == "dll" && sf(&old, "galaxy_mode", "none") != "dll");
+            || (sf(&map, "galaxy_mode", "none") == "dll"
+                && sf(&old, "galaxy_mode", "none") != "dll");
         if let Err(e) = save_game_json(&paths, &sg, &Value::Object(map)) {
             return QString::from(json!({"err": e.to_string()}).to_string().as_str());
         }
         self.as_mut().rust_mut().pad_order.clear();
         self.as_mut().refresh_all();
         let msg = format!("{sg} settings saved (backup created).");
-        self.as_mut().set_status_message(QString::from(msg.as_str()));
+        self.as_mut()
+            .set_status_message(QString::from(msg.as_str()));
         self.as_mut().game_saved(slug.clone());
-        QString::from(json!({"ok": true, "need_add": need_add}).to_string().as_str())
+        QString::from(
+            json!({"ok": true, "need_add": need_add})
+                .to_string()
+                .as_str(),
+        )
     }
 
     pub fn refresh_editor_aux(mut self: Pin<&mut Self>) {
-        let Some(paths) = self.rust().paths.clone() else { return };
-        let sinks = serde_json::to_string(&list_audio_sinks(&paths)).unwrap_or_else(|_| "[]".into());
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        let sinks =
+            serde_json::to_string(&list_audio_sinks(&paths)).unwrap_or_else(|_| "[]".into());
         let kbm = serde_json::to_string(&list_kbm_devices()).unwrap_or_else(|_| "[]".into());
-        let runners = serde_json::to_string(&list_proton_runners(&paths)).unwrap_or_else(|_| "[]".into());
-        self.as_mut().set_audio_sinks_json(QString::from(sinks.as_str()));
-        self.as_mut().set_kbm_devices_json(QString::from(kbm.as_str()));
-        self.as_mut().set_runners_json(QString::from(runners.as_str()));
+        let runners =
+            serde_json::to_string(&list_proton_runners(&paths)).unwrap_or_else(|_| "[]".into());
+        self.as_mut()
+            .set_audio_sinks_json(QString::from(sinks.as_str()));
+        self.as_mut()
+            .set_kbm_devices_json(QString::from(kbm.as_str()));
+        self.as_mut()
+            .set_runners_json(QString::from(runners.as_str()));
     }
 
     pub fn load_emu_cfg_json(&self, slug: &QString) -> QString {
         let sg = slug.to_string();
-        let Some(paths) = &self.rust().paths else { return QString::from("{}") };
+        let Some(paths) = &self.rust().paths else {
+            return QString::from("{}");
+        };
         let ec = paths.bin_dir().join("split-emu-cfg");
-        if sg.is_empty() || !ec.is_file() { return QString::from("{}"); }
-        let Ok(r) = Command::new(ec).args(["--show", &sg]).env_clear().envs(clean_env()).stdout(Stdio::piped()).stderr(Stdio::null()).output() else { return QString::from("{}") };
-        if !r.status.success() { return QString::from("{}"); }
+        if sg.is_empty() || !ec.is_file() {
+            return QString::from("{}");
+        }
+        let Ok(r) = Command::new(ec)
+            .args(["--show", &sg])
+            .env_clear()
+            .envs(clean_env())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return QString::from("{}");
+        };
+        if !r.status.success() {
+            return QString::from("{}");
+        }
         let txt = String::from_utf8_lossy(&r.stdout);
-        if serde_json::from_str::<Value>(&txt).is_ok() { QString::from(txt.as_ref()) } else { QString::from("{}") }
+        if serde_json::from_str::<Value>(&txt).is_ok() {
+            QString::from(txt.as_ref())
+        } else {
+            QString::from("{}")
+        }
     }
 
     pub fn apply_emu_cfg(&self, slug: &QString, payload_json: &QString) -> QString {
         let sg = slug.to_string();
-        let Some(paths) = &self.rust().paths else { return QString::from("Paths unavailable."); };
+        let Some(paths) = &self.rust().paths else {
+            return QString::from("Paths unavailable.");
+        };
         let ec = paths.bin_dir().join("split-emu-cfg");
-        if sg.is_empty() || !ec.is_file() { return QString::from("split-emu-cfg not found."); }
-        let Ok(v) = serde_json::from_str::<Value>(&payload_json.to_string()) else { return QString::from("Invalid payload."); };
-        let s_or = |k: &str, fb: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fb).to_string();
-        let b_str = |k: &str| if v.get(k).and_then(Value::as_bool).unwrap_or(false) { "true" } else { "false" };
+        if sg.is_empty() || !ec.is_file() {
+            return QString::from("split-emu-cfg not found.");
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&payload_json.to_string()) else {
+            return QString::from("Invalid payload.");
+        };
+        let s_or = |k: &str, fb: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fb)
+                .to_string()
+        };
+        let b_str = |k: &str| {
+            if v.get(k).and_then(Value::as_bool).unwrap_or(false) {
+                "true"
+            } else {
+                "false"
+            }
+        };
         let mut cmds: Vec<Vec<String>> = Vec::new();
         if v.get("eos_mode").and_then(Value::as_str) == Some("dll") {
-            cmds.push(vec!["--set-eos".into(), sg.clone(), "--unlock-dlcs".into(), b_str("eos_dlcs").into(), "--voice".into(), b_str("eos_voice").into(), "--language".into(), s_or("eos_lang", "en"), "--appid".into(), s_or("eos_appid", &sg)]);
+            cmds.push(vec![
+                "--set-eos".into(),
+                sg.clone(),
+                "--unlock-dlcs".into(),
+                b_str("eos_dlcs").into(),
+                "--voice".into(),
+                b_str("eos_voice").into(),
+                "--language".into(),
+                s_or("eos_lang", "en"),
+                "--appid".into(),
+                s_or("eos_appid", &sg),
+            ]);
             if let Some(slots) = v.get("slots").and_then(Value::as_array) {
                 for (i, slot) in slots.iter().enumerate() {
-                    let epic = slot.get("epic").and_then(Value::as_str).unwrap_or("").trim();
-                    let puid = slot.get("puid").and_then(Value::as_str).unwrap_or("").trim();
+                    let epic = slot
+                        .get("epic")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let puid = slot
+                        .get("puid")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
                     if !epic.is_empty() || !puid.is_empty() {
                         let mut c = vec!["--set-eos-slot".into(), sg.clone(), (i + 1).to_string()];
-                        if !epic.is_empty() { c.extend(["--epic-id".into(), epic.into()]); }
-                        if !puid.is_empty() { c.extend(["--puid".into(), puid.into()]); }
+                        if !epic.is_empty() {
+                            c.extend(["--epic-id".into(), epic.into()]);
+                        }
+                        if !puid.is_empty() {
+                            c.extend(["--puid".into(), puid.into()]);
+                        }
                         cmds.push(c);
                     }
                 }
             }
         }
         if v.get("galaxy_mode").and_then(Value::as_str) == Some("dll") {
-            cmds.push(vec!["--set-galaxy".into(), sg.clone(), "--language".into(), s_or("gal_lang", "english"), "--product-id".into(), s_or("gal_pid", "0"), "--overlay".into(), b_str("gal_ovl").into()]);
+            cmds.push(vec![
+                "--set-galaxy".into(),
+                sg.clone(),
+                "--language".into(),
+                s_or("gal_lang", "english"),
+                "--product-id".into(),
+                s_or("gal_pid", "0"),
+                "--overlay".into(),
+                b_str("gal_ovl").into(),
+            ]);
             if let Some(slots) = v.get("slots").and_then(Value::as_array) {
                 for (i, slot) in slots.iter().enumerate() {
                     let gid = slot.get("gid").and_then(Value::as_str).unwrap_or("").trim();
-                    if !gid.is_empty() { cmds.push(vec!["--set-galaxy-slot".into(), sg.clone(), (i + 1).to_string(), "--galaxy-id".into(), gid.into()]); }
+                    if !gid.is_empty() {
+                        cmds.push(vec![
+                            "--set-galaxy-slot".into(),
+                            sg.clone(),
+                            (i + 1).to_string(),
+                            "--galaxy-id".into(),
+                            gid.into(),
+                        ]);
+                    }
                 }
             }
         }
         if v.get("gb_mode").and_then(Value::as_str).unwrap_or("none") != "none" {
             let port = v.get("gb_port").and_then(Value::as_i64).unwrap_or(47584);
-            cmds.push(vec!["--set-goldberg".into(), sg.clone(), "--unlock-all".into(), if v.get("gb_unlock").and_then(Value::as_bool).unwrap_or(false) { "1" } else { "0" }.into(), "--offline".into(), if v.get("gb_offline").and_then(Value::as_bool).unwrap_or(false) { "1" } else { "0" }.into(), "--listen-port".into(), port.to_string(), "--language".into(), s_or("gb_lang", "english")]);
+            cmds.push(vec![
+                "--set-goldberg".into(),
+                sg.clone(),
+                "--unlock-all".into(),
+                if v.get("gb_unlock").and_then(Value::as_bool).unwrap_or(false) {
+                    "1"
+                } else {
+                    "0"
+                }
+                .into(),
+                "--offline".into(),
+                if v.get("gb_offline")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "1"
+                } else {
+                    "0"
+                }
+                .into(),
+                "--listen-port".into(),
+                port.to_string(),
+                "--language".into(),
+                s_or("gb_lang", "english"),
+            ]);
         }
         for args in cmds {
-            match Command::new(&ec).args(&args).env_clear().envs(clean_env()).stdout(Stdio::piped()).stderr(Stdio::piped()).output() {
+            match Command::new(&ec)
+                .args(&args)
+                .env_clear()
+                .envs(clean_env())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+            {
                 Ok(r) if !r.status.success() => {
                     let err = String::from_utf8_lossy(&r.stderr);
                     let out = String::from_utf8_lossy(&r.stdout);
-                    return QString::from(if !err.trim().is_empty() { err.trim() } else { out.trim() });
+                    return QString::from(if !err.trim().is_empty() {
+                        err.trim()
+                    } else {
+                        out.trim()
+                    });
                 }
                 Err(e) => return QString::from(e.to_string().as_str()),
                 _ => {}
@@ -929,36 +1901,59 @@ impl qobject::SplitApp {
     }
 
     pub fn refresh_manager_data(mut self: Pin<&mut Self>) {
-        let Some(paths) = self.rust().paths.clone() else { return };
-        let lutris = serde_json::to_string(&list_lutris_games(&paths)).unwrap_or_else(|_| "[]".into());
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        let lutris =
+            serde_json::to_string(&list_lutris_games(&paths)).unwrap_or_else(|_| "[]".into());
         let handlers: Vec<Value> = list_handlers(&paths).into_iter().map(|h| json!({"name": h.name, "kind": h.kind, "size_fmt": fmt_size(h.size), "path": h.path})).collect();
         let mut usage = Map::new();
         for (sg, _) in &self.rust().games {
             let (ab, sb) = get_game_disk_usage(&paths, sg);
-            usage.insert(sg.clone(), json!({"app": fmt_size(ab), "saves": fmt_size(sb)}));
+            usage.insert(
+                sg.clone(),
+                json!({"app": fmt_size(ab), "saves": fmt_size(sb)}),
+            );
         }
-        self.as_mut().set_lutris_json(QString::from(lutris.as_str()));
-        self.as_mut().set_handlers_json(QString::from(Value::Array(handlers).to_string().as_str()));
-        self.as_mut().set_disk_usage_json(QString::from(Value::Object(usage).to_string().as_str()));
+        self.as_mut()
+            .set_lutris_json(QString::from(lutris.as_str()));
+        self.as_mut()
+            .set_handlers_json(QString::from(Value::Array(handlers).to_string().as_str()));
+        self.as_mut()
+            .set_disk_usage_json(QString::from(Value::Object(usage).to_string().as_str()));
     }
 
     pub fn list_plugins_json(&self, slug: &QString) -> QString {
-        let Some(paths) = &self.rust().paths else { return QString::from("[]") };
-        QString::from(Value::Array(list_overlay_plugins(paths, &slug.to_string())).to_string().as_str())
+        let Some(paths) = &self.rust().paths else {
+            return QString::from("[]");
+        };
+        QString::from(
+            Value::Array(list_overlay_plugins(paths, &slug.to_string()))
+                .to_string()
+                .as_str(),
+        )
     }
 
     pub fn create_handler_template(mut self: Pin<&mut Self>, slug: &QString) -> QString {
         let sg = slug.to_string();
-        if !valid_slug(&sg) { return QString::from("Invalid slug."); }
-        let Some(paths) = self.rust().paths.clone() else { return QString::from("Paths unavailable."); };
+        if !valid_slug(&sg) {
+            return QString::from("Invalid slug.");
+        }
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths unavailable.");
+        };
         let dir = paths.handlers_dir();
-        if let Err(e) = fs::create_dir_all(&dir) { return QString::from(e.to_string().as_str()); }
+        if let Err(e) = fs::create_dir_all(&dir) {
+            return QString::from(e.to_string().as_str());
+        }
         let op = dir.join(format!("{sg}.json"));
         if !op.exists() {
             let tpl = json!({"copy_files": [], "patches": [{"type": "ini", "file": "config.ini", "section": "Display", "key": "Width", "value": "{iw}"}], "delete_on_close": []});
             let mut body = serde_json::to_string_pretty(&tpl).unwrap_or_default();
             body.push('\n');
-            if let Err(e) = fs::write(&op, body) { return QString::from(e.to_string().as_str()); }
+            if let Err(e) = fs::write(&op, body) {
+                return QString::from(e.to_string().as_str());
+            }
         }
         self.as_mut().refresh_manager_data();
         let _ = qobject::sg_open_local_path(&QString::from(op.to_string_lossy().as_ref()));
@@ -966,79 +1961,190 @@ impl qobject::SplitApp {
     }
 
     pub fn delete_handler(mut self: Pin<&mut Self>, path: &QString) -> QString {
-        let Some(paths) = self.rust().paths.clone() else { return QString::from("Paths unavailable."); };
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths unavailable.");
+        };
         let path_s = path.to_string();
         let p = Path::new(&path_s);
-        let Ok(meta) = fs::symlink_metadata(p) else { return QString::from("File not found."); };
-        if meta.file_type().is_symlink() { return QString::from("Refusing to delete symlink."); }
-        let (Ok(br), Ok(rp)) = (fs::canonicalize(paths.handlers_dir()), fs::canonicalize(p)) else { return QString::from("Invalid path."); };
-        if !rp.starts_with(&br) || rp == br { return QString::from("Path outside handlers directory."); }
-        let res = if rp.is_dir() { fs::remove_dir_all(&rp) } else { fs::remove_file(&rp) };
-        if let Err(e) = res { return QString::from(e.to_string().as_str()); }
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            return QString::from("File not found.");
+        };
+        if meta.file_type().is_symlink() {
+            return QString::from("Refusing to delete symlink.");
+        }
+        let (Ok(br), Ok(rp)) = (fs::canonicalize(paths.handlers_dir()), fs::canonicalize(p)) else {
+            return QString::from("Invalid path.");
+        };
+        if !rp.starts_with(&br) || rp == br {
+            return QString::from("Path outside handlers directory.");
+        }
+        let res = if rp.is_dir() {
+            fs::remove_dir_all(&rp)
+        } else {
+            fs::remove_file(&rp)
+        };
+        if let Err(e) = res {
+            return QString::from(e.to_string().as_str());
+        }
         self.as_mut().refresh_manager_data();
         QString::default()
     }
 
     pub fn factory_ui_cfg_json(&self) -> QString {
-        QString::from(serde_json::to_string(&UiConfig::default()).unwrap_or_else(|_| "{}".into()).as_str())
+        QString::from(
+            serde_json::to_string(&UiConfig::default())
+                .unwrap_or_else(|_| "{}".into())
+                .as_str(),
+        )
     }
 
     pub fn save_global_settings(mut self: Pin<&mut Self>, json_str: &QString) -> QString {
-        let Some(paths) = self.rust().paths.clone() else { return QString::from("Paths unavailable."); };
-        let Value::Object(map) = serde_json::from_str::<Value>(&json_str.to_string()).unwrap_or(Value::Null) else {
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths unavailable.");
+        };
+        let Value::Object(map) =
+            serde_json::from_str::<Value>(&json_str.to_string()).unwrap_or(Value::Null)
+        else {
             return QString::from("Settings root must be an object.");
         };
-        let mut merged = serde_json::to_value(&self.rust().ui_cfg).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
-        for (k, v) in map { merged.insert(k, v); }
+        let mut merged = serde_json::to_value(&self.rust().ui_cfg)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        for (k, v) in map {
+            merged.insert(k, v);
+        }
         let cfg = UiConfig::from_json_map(merged);
-        if let Err(e) = validate_profiles(&cfg.default_profiles) { return QString::from(e.to_string().as_str()); }
-        if !cfg.default_border_color.is_empty() && !valid_hex_color(&cfg.default_border_color) { return QString::from("Border color must be #RRGGBB."); }
-        if !cfg.recipe_index_url.is_empty() && !cfg.recipe_index_url.to_lowercase().starts_with("https://") { return QString::from("Recipe index URL must start with https://"); }
-        if let Err(e) = cfg.save(&paths, self.rust().ui_had_load_err) { return QString::from(e.to_string().as_str()); }
+        if let Err(e) = validate_profiles(&cfg.default_profiles) {
+            return QString::from(e.to_string().as_str());
+        }
+        if !cfg.default_border_color.is_empty() && !valid_hex_color(&cfg.default_border_color) {
+            return QString::from("Border color must be #RRGGBB.");
+        }
+        if !cfg.recipe_index_url.is_empty()
+            && !cfg.recipe_index_url.to_lowercase().starts_with("https://")
+        {
+            return QString::from("Recipe index URL must start with https://");
+        }
+        if let Err(e) = cfg.save(&paths, self.rust().ui_had_load_err) {
+            return QString::from(e.to_string().as_str());
+        }
         let ui_js = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into());
         self.as_mut().set_ui_cfg_json(QString::from(ui_js.as_str()));
         self.as_mut().set_win_width(cfg.width as i32);
         self.as_mut().set_win_height(cfg.height as i32);
-        self.as_mut().set_ui_theme(QString::from(cfg.ui_theme.as_str()));
+        self.as_mut()
+            .set_ui_theme(QString::from(cfg.ui_theme.as_str()));
         self.as_mut().set_hide_on_launch(cfg.hide_on_launch);
         self.as_mut().set_minimize_on_close(cfg.minimize_on_close);
         self.as_mut().set_log_open_default(cfg.log_open);
         self.as_mut().set_pad_nav(cfg.pad_nav);
-        self.as_mut().set_default_use_gamescope(cfg.default_use_gamescope);
+        self.as_mut()
+            .set_default_use_gamescope(cfg.default_use_gamescope);
         self.as_mut().set_warn_unsaved_nav(cfg.warn_unsaved_nav);
-        self.as_mut().set_prune_backups_keep(cfg.prune_backups_keep as i32);
-        self.as_mut().set_recipe_index_url(QString::from(cfg.recipe_index_url.as_str()));
-        { let mut r = self.as_mut().rust_mut(); r.ui_cfg = cfg; r.ui_had_load_err = false; }
-        self.as_mut().set_status_message(QString::from("Global settings saved (~/.config/split-gui/ui.json)."));
+        self.as_mut()
+            .set_prune_backups_keep(cfg.prune_backups_keep as i32);
+        self.as_mut()
+            .set_recipe_index_url(QString::from(cfg.recipe_index_url.as_str()));
+        {
+            let mut r = self.as_mut().rust_mut();
+            r.ui_cfg = cfg;
+            r.ui_had_load_err = false;
+        }
+        self.as_mut().set_status_message(QString::from(
+            "Global settings saved (~/.config/split-gui/ui.json).",
+        ));
         QString::default()
     }
 
     pub fn apply_emergency_shortcut(&self, shortcut: &QString) -> QString {
-        let Some(paths) = &self.rust().paths else { return QString::from("Paths unavailable."); };
-        match update_desktop_shortcut(&paths.data_home.join("applications/split-stop.desktop"), &shortcut.to_string()) {
+        let Some(paths) = &self.rust().paths else {
+            return QString::from("Paths unavailable.");
+        };
+        match update_desktop_shortcut(
+            &paths.data_home.join("applications/split-stop.desktop"),
+            &shortcut.to_string(),
+        ) {
             Ok(()) => QString::default(),
             Err(e) => QString::from(e.as_str()),
         }
     }
 
+    pub fn scan_game_dir(&self, path_or_url: &QString) -> QString {
+        let raw = self.url_to_path(path_or_url).to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return QString::from(
+                json!({ "ok": false, "error": "Game directory path is empty." })
+                    .to_string()
+                    .as_str(),
+            );
+        }
+        let dir = Path::new(trimmed);
+        if !dir.is_dir() {
+            return QString::from(
+                json!({ "ok": false, "error": format!("Directory not found: {trimmed}") })
+                    .to_string()
+                    .as_str(),
+            );
+        }
+        use split_scan::{DefaultScanner, DefaultValidator, DirectoryScanner, ManifestValidator};
+        match DefaultScanner.scan(dir, 5) {
+            Ok(detected) => {
+                let validation_warnings = DefaultValidator
+                    .validate(&detected.draft)
+                    .unwrap_or_else(|e| vec![e.to_string()]);
+                QString::from(
+                    json!({
+                        "ok": true,
+                        "profile": detected,
+                        "validation_warnings": validation_warnings,
+                    })
+                    .to_string()
+                    .as_str(),
+                )
+            }
+            Err(e) => QString::from(
+                json!({ "ok": false, "error": e.to_string() })
+                    .to_string()
+                    .as_str(),
+            ),
+        }
+    }
+
     pub fn on_cli_done_refresh(mut self: Pin<&mut Self>, kind: &str, code: i32) {
         match kind {
-            "launch" => { if code != 0 { self.as_mut().rust_mut().launch_guard_until = None; } self.as_mut().poll_status(); self.as_mut().refresh_log_sources(); }
+            "launch" => {
+                if code != 0 {
+                    self.as_mut().rust_mut().launch_guard_until = None;
+                }
+                self.as_mut().poll_status();
+                self.as_mut().refresh_log_sources();
+            }
             "stop" => self.as_mut().poll_status(),
-            "pads" => if let Some(paths) = self.rust().paths.clone() {
-                let pads = get_pads(&paths);
-                crate::models::publish_pads_from_values(&pads);
-                let (pcount, order) = (pads.len() as i32, (0..pads.len().max(4) as i32).collect());
-                { let mut r = self.as_mut().rust_mut(); r.pads = pads; r.pad_order = order; }
-                self.as_mut().set_pad_count(pcount);
-                self.as_mut().pads_model_updated();
-                let (p, v, f) = self.current_game_defaults();
-                self.as_mut().update_preview(p, v, f);
-            },
+            "pads" => {
+                if let Some(paths) = self.rust().paths.clone() {
+                    let pads = get_pads(&paths);
+                    crate::models::publish_pads_from_values(&pads);
+                    let (pcount, order) =
+                        (pads.len() as i32, (0..pads.len().max(4) as i32).collect());
+                    {
+                        let mut r = self.as_mut().rust_mut();
+                        r.pads = pads;
+                        r.pad_order = order;
+                    }
+                    self.as_mut().set_pad_count(pcount);
+                    self.as_mut().pads_model_updated();
+                    let (p, v, f) = self.current_game_defaults();
+                    self.as_mut().update_preview(p, v, f);
+                }
+            }
             "tool" if code == 0 => self.as_mut().refresh_all(),
             _ => {}
         }
     }
 }
 
-pub fn set_app_icon() { qobject::sg_set_app_icon(); }
+pub fn set_app_icon() {
+    qobject::sg_set_app_icon();
+}
