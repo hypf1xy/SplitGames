@@ -2,7 +2,7 @@
 Type=Application
 Name=SplitGames
 GenericName=Split-Screen Game Launcher
-Comment=Split-screen game launcher for Linux (Rust + CXX-Qt)
+Comment=Split-screen game launcher for Linux
 Exec=split-gui-rs
 Icon=split-gui
 Terminal=false
