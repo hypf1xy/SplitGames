@@ -122,9 +122,9 @@ update-desktop-database ~/.local/share/applications
 Make sure `~/.local/bin` is in `PATH`. If you install manually instead of running `install.sh`, add the desktop icons too:
 
 ```bash
-install -Dm644 assets/icons/split-gui.svg ~/.local/share/icons/hicolor/scalable/apps/split-gui.svg
+install -Dm644 assets/icons/split-gui.svg ~/.local/share/icons/hicolor/scalable/apps/splitgames.svg
 for sz in 64 128 256; do
-  install -Dm644 "assets/icons/split-gui-${sz}.png" ~/.local/share/icons/hicolor/${sz}x${sz}/apps/split-gui.png
+  install -Dm644 "assets/icons/split-gui-${sz}.png" ~/.local/share/icons/hicolor/${sz}x${sz}/apps/splitgames.png
 done
 gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
 kbuildsycoca6 --noincremental 2>/dev/null || true

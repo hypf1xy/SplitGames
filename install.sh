@@ -91,9 +91,9 @@ for link in "${MULTICALL_LINKS[@]}"; do
 done
 
 echo "[install.sh] Installing icons and desktop entries..."
-install -Dm644 "$ROOT_DIR/assets/icons/split-gui.svg" "$ICON_DIR/scalable/apps/split-gui.svg"
+install -Dm644 "$ROOT_DIR/assets/icons/split-gui.svg" "$ICON_DIR/scalable/apps/splitgames.svg"
 for sz in 64 128 256; do
-  install -Dm644 "$ROOT_DIR/assets/icons/split-gui-${sz}.png" "$ICON_DIR/${sz}x${sz}/apps/split-gui.png"
+  install -Dm644 "$ROOT_DIR/assets/icons/split-gui-${sz}.png" "$ICON_DIR/${sz}x${sz}/apps/splitgames.png"
 done
 for df in "$ROOT_DIR"/desktop/*.desktop; do
   [ -f "$df" ] && install -Dm644 "$df" "$APP_DIR/$(basename "$df")"
