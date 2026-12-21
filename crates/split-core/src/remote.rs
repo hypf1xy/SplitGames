@@ -26,7 +26,13 @@ extern "C" fn on_sigterm(_: i32) {
 fn sink_name_for(slug: &str, slot: u8) -> String {
     let cleaned: String = slug
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     format!("split_{cleaned}_p{slot}")
 }
@@ -56,7 +62,13 @@ fn audio_bin_path() -> PathBuf {
     }
 }
 
-fn make_sunshine_stream_app(slug: &str, slot: u8, sink_name: &str, width: u32, height: u32) -> Value {
+fn make_sunshine_stream_app(
+    slug: &str,
+    slot: u8,
+    sink_name: &str,
+    width: u32,
+    height: u32,
+) -> Value {
     let run_bin = home_dir().join(".local/bin/split-run");
     let aud_bin = audio_bin_path();
     let run_q = shlex_quote(&run_bin.to_string_lossy());
@@ -219,17 +231,21 @@ fn handle_preview_client(mut stream: TcpStream, token: &str, fps: u32) {
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
     if method != "GET" {
-        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
         return;
     }
     let got_tok = extract_token_query(path);
     if !token_matches_ct(got_tok, token) {
-        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
     if path.starts_with("/stream") {
         let src_mode = std::env::var("SPLIT_REMOTE_SOURCE").unwrap_or_else(|_| "auto".to_string());
-        let pw_target = std::env::var("SPLIT_REMOTE_TARGET").unwrap_or_else(|_| "gamescope".to_string());
+        let pw_target =
+            std::env::var("SPLIT_REMOTE_TARGET").unwrap_or_else(|_| "gamescope".to_string());
         let child_res = spawn_preview_capture(&src_mode, &pw_target, fps);
         let Ok(mut child) = child_res else {
             let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -268,10 +284,13 @@ fn handle_preview_client(mut stream: TcpStream, token: &str, fps: u32) {
 
 fn run_mjpeg(bind: &str, port: u16, fps: u32, allow_lan: bool) -> i32 {
     let src_mode = std::env::var("SPLIT_REMOTE_SOURCE").unwrap_or_else(|_| "auto".to_string());
-    let pw_target = std::env::var("SPLIT_REMOTE_TARGET").unwrap_or_else(|_| "gamescope".to_string());
+    let pw_target =
+        std::env::var("SPLIT_REMOTE_TARGET").unwrap_or_else(|_| "gamescope".to_string());
     let pw_ok = has_pipewire_capture();
     if src_mode.eq_ignore_ascii_case("pipewire") && !pw_ok {
-        eprintln!("ERROR: gst-launch-1.0 with pipewiresrc + multipartmux required for PipeWire capture.");
+        eprintln!(
+            "ERROR: gst-launch-1.0 with pipewiresrc + multipartmux required for PipeWire capture."
+        );
         return 1;
     }
     if !pw_ok && which("ffmpeg").is_none() {
@@ -283,9 +302,14 @@ fn run_mjpeg(bind: &str, port: u16, fps: u32, allow_lan: bool) -> i32 {
         .eq_ignore_ascii_case("wayland")
     {
         if pw_ok && pipewire_target_present(&pw_target) {
-            println!("[split-remote] Using native PipeWire capture (target-object={pw_target}, vaapi={}).", has_vaapi_encoder());
+            println!(
+                "[split-remote] Using native PipeWire capture (target-object={pw_target}, vaapi={}).",
+                has_vaapi_encoder()
+            );
         } else {
-            eprintln!("[split-remote] WARN: Wayland session detected; falling back to x11grab unless PipeWire target '{pw_target}' is active.");
+            eprintln!(
+                "[split-remote] WARN: Wayland session detected; falling back to x11grab unless PipeWire target '{pw_target}' is active."
+            );
         }
     }
     if !is_loopback_bind(bind) && !allow_lan {
@@ -385,7 +409,9 @@ pub fn stream_cli_main(args: &[String]) -> i32 {
             let app = make_sunshine_stream_app(slug, slot, &sink, 1280, 720);
             println!("{}", serde_json::to_string_pretty(&app).unwrap_or_default());
             if !sink.is_empty() {
-                eprintln!("[split-stream] NOTE: Set 'audio_sink = {sink}' in sunshine.conf to prevent host audio bleed.");
+                eprintln!(
+                    "[split-stream] NOTE: Set 'audio_sink = {sink}' in sunshine.conf to prevent host audio bleed."
+                );
             }
             0
         }
@@ -412,7 +438,9 @@ pub fn remote_cli_main(args: &[String]) -> i32 {
     }
     match args[0].as_str() {
         "--check" => {
-            let uinput_rw = nix::unistd::access(Path::new("/dev/uinput"), nix::unistd::AccessFlags::W_OK).is_ok();
+            let uinput_rw =
+                nix::unistd::access(Path::new("/dev/uinput"), nix::unistd::AccessFlags::W_OK)
+                    .is_ok();
             let out = serde_json::json!({
                 "session_type": std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
                 "sunshine": which("sunshine").is_some(),
@@ -438,7 +466,10 @@ pub fn remote_cli_main(args: &[String]) -> i32 {
             let slot = raw_slot.clamp(1, 4) as u8;
             if cmd == "--export-sunshine" {
                 let entry = make_remote_app_entry(&args[1], slot, 1280, 720);
-                println!("{}", serde_json::to_string_pretty(&entry).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&entry).unwrap_or_default()
+                );
                 return 0;
             }
             let home = home_dir();
@@ -567,10 +598,38 @@ fn pipewire_target_present(target: &str) -> bool {
         .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(target))
 }
 
+const ALLOWED_PW_FORMATS: &[&str] = &["BGRx", "BGRA", "RGBx", "RGBA", "NV12", "I420"];
+
+fn validate_pw_format(fmt: &str) -> Result<&'static str, String> {
+    ALLOWED_PW_FORMATS
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(fmt.trim()))
+        .ok_or_else(|| format!("Unsupported PipeWire pixel format: {fmt:?}"))
+}
+
+fn default_pw_format() -> &'static str {
+    crate::pipewire_cfg::RECOMMENDED_CAPTURE_FORMAT
+}
+
 fn build_pipewire_mjpeg_args(target: &str, fps: u32) -> Result<Vec<String>, String> {
+    let fmt = std::env::var("SPLIT_REMOTE_PW_FORMAT").ok();
+    build_pipewire_mjpeg_args_with_format(
+        target,
+        fps,
+        fmt.as_deref().unwrap_or(default_pw_format()),
+    )
+}
+
+fn build_pipewire_mjpeg_args_with_format(
+    target: &str,
+    fps: u32,
+    pixel_format: &str,
+) -> Result<Vec<String>, String> {
     if !valid_pw_target(target) {
         return Err(format!("Invalid PipeWire target-object: {target:?}"));
     }
+    let fmt = validate_pw_format(pixel_format)?;
     let fps_c = fps.clamp(1, 60);
     Ok(vec![
         "-q".into(),
@@ -581,6 +640,8 @@ fn build_pipewire_mjpeg_args(target: &str, fps: u32) -> Result<Vec<String>, Stri
         "queue".into(),
         "leaky=downstream".into(),
         "max-size-buffers=2".into(),
+        "!".into(),
+        format!("video/x-raw,format={fmt}"),
         "!".into(),
         "videoconvert".into(),
         "!".into(),
@@ -605,9 +666,19 @@ fn build_pipewire_record_args(
     out_path: &Path,
     use_vaapi: bool,
 ) -> Result<Vec<String>, String> {
+    build_pipewire_record_args_with_format(target, out_path, use_vaapi, default_pw_format())
+}
+
+fn build_pipewire_record_args_with_format(
+    target: &str,
+    out_path: &Path,
+    use_vaapi: bool,
+    pixel_format: &str,
+) -> Result<Vec<String>, String> {
     if !valid_pw_target(target) {
         return Err(format!("Invalid PipeWire target-object: {target:?}"));
     }
+    let fmt = validate_pw_format(pixel_format)?;
     let enc = if use_vaapi { "vah264enc" } else { "x264enc" };
     let mut args = vec![
         "-e".into(),
@@ -616,6 +687,8 @@ fn build_pipewire_record_args(
         format!("target-object={target}"),
         "!".into(),
         "queue".into(),
+        "!".into(),
+        format!("video/x-raw,format={fmt}"),
         "!".into(),
         "videoconvert".into(),
         "!".into(),
@@ -646,9 +719,7 @@ fn spawn_preview_capture(
         "x11" => false,
         _ => has_pipewire_capture() && pipewire_target_present(pw_target),
     };
-    if use_pw
-        && let Ok(args) = build_pipewire_mjpeg_args(pw_target, fps)
-    {
+    if use_pw && let Ok(args) = build_pipewire_mjpeg_args(pw_target, fps) {
         return Command::new("gst-launch-1.0")
             .args(args)
             .stdout(Stdio::piped())
@@ -697,9 +768,27 @@ mod pipewire_tests {
         assert!(mj.contains(&"target-object=gamescope".to_string()));
         assert!(mj.contains(&"boundary=ffmpeg".to_string()));
 
+        assert!(mj.contains(&"video/x-raw,format=BGRx".to_string()));
+
         let va = build_pipewire_record_args("gamescope", Path::new("/tmp/out.mkv"), true).unwrap();
         assert!(va.contains(&"vah264enc".to_string()));
+        assert!(va.contains(&"video/x-raw,format=BGRx".to_string()));
         let sw = build_pipewire_record_args("gamescope", Path::new("/tmp/out.mkv"), false).unwrap();
         assert!(sw.contains(&"x264enc".to_string()));
+    }
+
+    #[test]
+    fn validates_pipewire_pixel_format_against_injection() {
+        assert_eq!(validate_pw_format("bgrx").unwrap(), "BGRx");
+        assert!(build_pipewire_mjpeg_args_with_format("gamescope", 30, "BGRx ! fakesink").is_err());
+        assert!(
+            build_pipewire_record_args_with_format(
+                "gamescope",
+                Path::new("/tmp/a.mkv"),
+                true,
+                "YUV!"
+            )
+            .is_err()
+        );
     }
 }

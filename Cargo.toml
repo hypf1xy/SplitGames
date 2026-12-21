@@ -8,6 +8,8 @@ members = [
     "crates/split-tui",
     "crates/split-net",
     "crates/split-scan",
+    "crates/split-net-shim",
+    "crates/split-padfwd",
 ]
 
 [workspace.package]

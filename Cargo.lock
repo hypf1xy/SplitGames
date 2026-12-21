@@ -3125,6 +3125,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "split-net-shim"
+version = "3.2.1"
+dependencies = [
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "split-padfwd"
+version = "3.2.1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "split-scan"
 version = "3.2.1"
 dependencies = [
