@@ -150,7 +150,7 @@ Kirigami.ApplicationWindow {
                     Controls.CheckBox { text: "Hide to tray on launch"; checked: appBackend.hideOnLaunch; onToggled: { appBackend.setSidebarToggles(checked, appBackend.minimizeOnClose, appBackend.padNav); root.syncGamepad() } }
                     Controls.CheckBox { text: "Minimize to tray on close"; checked: appBackend.minimizeOnClose; onToggled: appBackend.setSidebarToggles(appBackend.hideOnLaunch, checked, appBackend.padNav) }
                     Controls.CheckBox { text: "Gamepad UI navigation"; checked: appBackend.padNav; onToggled: { appBackend.setSidebarToggles(appBackend.hideOnLaunch, appBackend.minimizeOnClose, checked); root.syncGamepad() } }
-                    Text { Layout.leftMargin: 4; Layout.topMargin: 4; text: "v3.2 · CXX-Qt 0.10"; color: root.pal.sub; font.pixelSize: 11 }
+                    Text { Layout.leftMargin: 4; Layout.topMargin: 4; text: "v3.3.0 · CXX-Qt 0.10"; color: root.pal.sub; font.pixelSize: 11 }
                 }
             }
 
