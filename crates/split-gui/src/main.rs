@@ -31,6 +31,7 @@ fn main() {
 
     let mut app = QGuiApplication::new();
     QGuiApplication::set_desktop_file_name(&QString::from("split-gui"));
+    bridge::set_app_version(env!("CARGO_PKG_VERSION"));
     bridge::set_app_icon();
 
     if env::var_os("QT_QUICK_CONTROLS_STYLE").is_none() {

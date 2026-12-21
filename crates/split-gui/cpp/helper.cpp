@@ -2,6 +2,7 @@
 
 #include <QClipboard>
 #include <QColor>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QGuiApplication>
 #include <QIcon>
@@ -35,4 +36,8 @@ void sg_set_app_icon() {
     p.drawRoundedRect(QRect(34, 12, 20, 40), 5, 5);
     p.end();
     QGuiApplication::setWindowIcon(QIcon(pm));
+}
+
+void sg_set_app_version(const QString& version) {
+    QCoreApplication::setApplicationVersion(version);
 }

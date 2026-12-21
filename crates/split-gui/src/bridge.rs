@@ -11,6 +11,7 @@ pub mod qobject {
         fn sg_copy_to_clipboard(text: &QString);
         fn sg_open_local_path(path: &QString) -> bool;
         fn sg_set_app_icon();
+        fn sg_set_app_version(version: &QString);
     }
 
     extern "RustQt" {
@@ -2147,4 +2148,8 @@ impl qobject::SplitApp {
 
 pub fn set_app_icon() {
     qobject::sg_set_app_icon();
+}
+
+pub fn set_app_version(version: &str) {
+    qobject::sg_set_app_version(&cxx_qt_lib::QString::from(version));
 }
