@@ -2,9 +2,9 @@
 
 use crate::sysutil::{
     base_dir, copy_dir_recursive_symlinks, ensure_dir_0700, home_dir, is_executable_file,
-    path_basename, read_proc_comm, read_proc_stat_state_ppid, read_trimmed_lower,
-    realpath_lenient, remove_dir_force, resolve_goldberg_root, run_with_timeout, runtime_root,
-    split_run_dir, valid_evdev_path, valid_slug, which, write_atomic,
+    path_basename, read_proc_comm, read_proc_stat_state_ppid, read_trimmed_lower, realpath_lenient,
+    remove_dir_force, resolve_goldberg_root, run_with_timeout, runtime_root, split_run_dir,
+    valid_evdev_path, valid_slug, which, write_atomic,
 };
 use nix::unistd::getuid;
 use serde::Serialize;
@@ -340,8 +340,10 @@ fn find_gamescope_pid() -> i32 {
             .ok()
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
             .unwrap_or_default();
-        if matches!(comm.as_str(), "gamescope" | "gamescope-wl" | "gamescope-xwm")
-            || exe_bn == "gamescope"
+        if matches!(
+            comm.as_str(),
+            "gamescope" | "gamescope-wl" | "gamescope-xwm"
+        ) || exe_bn == "gamescope"
         {
             return pid;
         }
@@ -487,6 +489,26 @@ fn self_wrap_exec_prefix() -> (PathBuf, bool) {
     (PathBuf::from("split-wrap"), false)
 }
 
+fn append_pv_ro_path(env: &mut HashMap<String, String>, path: &Path) {
+    let p = path.to_string_lossy();
+    if p.is_empty() {
+        return;
+    }
+    let mut parts: Vec<String> = env
+        .get("PRESSURE_VESSEL_FILESYSTEMS_RO")
+        .map(|s| {
+            s.split(':')
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !parts.iter().any(|item| item == p.as_ref()) {
+        parts.push(p.into_owned());
+    }
+    env.insert("PRESSURE_VESSEL_FILESYSTEMS_RO".into(), parts.join(":"));
+}
+
 fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
     let sdir = split_run_dir();
     let env_user_map: Map<String, Value> = inst
@@ -508,7 +530,10 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
     let gs_pid = if use_gs { find_gamescope_pid() } else { 0 };
     if gs_pid > 1 && !gslug.is_empty() {
         let _ = ensure_dir_0700(&sdir);
-        let _ = fs::write(sdir.join(format!("gspid-{gslug}-{slot}")), gs_pid.to_string());
+        let _ = fs::write(
+            sdir.join(format!("gspid-{gslug}-{slot}")),
+            gs_pid.to_string(),
+        );
     }
 
     let allow_steam = inst_bool(inst, "allow_steam_input", false);
@@ -517,7 +542,8 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
 
     // Pure HashMap env construction avoids unsafe set_var/remove_var under Rust Edition 2024.
     let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.entry("SDL_JOYSTICK_HIDAPI".into()).or_insert_with(|| "0".into());
+    env.entry("SDL_JOYSTICK_HIDAPI".into())
+        .or_insert_with(|| "0".into());
     env.entry("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS".into())
         .or_insert_with(|| "0".into());
     env.entry("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS".into())
@@ -575,25 +601,48 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
     if let Some(v) = env_user_map.get("ENABLE_VKBASALT") {
         env.insert("ENABLE_VKBASALT".into(), json_val_to_str(v));
     }
-    let fps_limit = inst_i64(inst, "fps_limit", 0);
-    let mh_af = inst_i64(inst, "mangohud_af", 16);
-    if fps_limit > 0 || mh_af > 0 {
-        let mut mh_opts = vec!["no_display".to_string()];
-        if fps_limit > 0 {
-            mh_opts.push(format!("fps_limit={fps_limit}"));
+    let mut mh_config_path: Option<PathBuf> = None;
+    let user_overrides_mh = env_user_map.contains_key("MANGOHUD_CONFIG")
+        || env_user_map.contains_key("MANGOHUD_CONFIGFILE");
+    if user_overrides_mh {
+        for k in ["MANGOHUD", "MANGOHUD_CONFIG", "MANGOHUD_CONFIGFILE"] {
+            if let Some(v) = env_user_map.get(k) {
+                env.insert(k.into(), json_val_to_str(v));
+            }
         }
-        if mh_af > 0 {
-            mh_opts.push(format!("af={mh_af}"));
-        }
-        env.insert("MANGOHUD".into(), "1".into());
-        env.insert("MANGOHUD_CONFIG".into(), mh_opts.join(","));
     } else {
-        env.remove("MANGOHUD");
-        env.remove("MANGOHUD_CONFIG");
-    }
-    for k in ["MANGOHUD", "MANGOHUD_CONFIG"] {
-        if let Some(v) = env_user_map.get(k) {
-            env.insert(k.into(), json_val_to_str(v));
+        let fps_limit = inst_i64(inst, "fps_limit", 0);
+        let mh_af = inst_i64(inst, "mangohud_af", 16);
+        let mh_cfg = crate::mangohud::MangoHudConfig {
+            fps_limit: u32::try_from(fps_limit).ok().filter(|&v| v > 0),
+            anisotropic_filtering: u8::try_from(mh_af).ok().filter(|&v| v > 0),
+            no_display: true,
+            extra_options: Vec::new(),
+        };
+        let mh_lbl = if valid_slug(&gslug) {
+            gslug.as_str()
+        } else {
+            "app"
+        };
+        let mh_base = sdir.join(format!("mh-{mh_lbl}-{slot}"));
+        let _ = ensure_dir_0700(&sdir);
+        match crate::mangohud::write_config(&mh_base, &mh_cfg) {
+            Ok(plan) => {
+                plan.apply_to_env(&mut env);
+                if let Some(ref cfg_path) = plan.config_path {
+                    append_pv_ro_path(&mut env, cfg_path);
+                }
+                mh_config_path = plan.config_path;
+            }
+            Err(e) => {
+                eprintln!("[split-wrap] WARN: MangoHud config skipped: {e}");
+                env.remove("MANGOHUD");
+                env.remove("MANGOHUD_CONFIG");
+                env.remove("MANGOHUD_CONFIGFILE");
+            }
+        }
+        if let Some(v) = env_user_map.get("MANGOHUD") {
+            env.insert("MANGOHUD".into(), json_val_to_str(v));
         }
     }
 
@@ -701,6 +750,17 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
                 bwrap_args.extend(["--bind".into(), xauth_rt.clone(), xauth_rt]);
             }
         }
+        if let Some(ref mhp) = mh_config_path
+            && mhp.exists()
+        {
+            if let Ok(rel) = mhp.strip_prefix(&real_rt)
+                && let Some(par) = slot_rt.join(rel).parent()
+            {
+                let _ = ensure_dir_0700(par);
+            }
+            let mh_s = mhp.to_string_lossy().into_owned();
+            bwrap_args.extend(["--ro-bind".into(), mh_s.clone(), mh_s]);
+        }
         if exp_wl || !use_gs {
             let wdisp = env.get("WAYLAND_DISPLAY").cloned().unwrap_or_default();
             if !wdisp.is_empty() {
@@ -715,6 +775,16 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
                 }
             }
         }
+    }
+
+    if let Some(ref mhp) = mh_config_path
+        && mhp.exists()
+        && inst_bool(inst, "isolate_tmp", false)
+        && !inst_bool(inst, "isolate_dbus", false)
+        && mhp.starts_with("/tmp/")
+    {
+        let mh_s = mhp.to_string_lossy().into_owned();
+        bwrap_args.extend(["--ro-bind".into(), mh_s.clone(), mh_s]);
     }
 
     let mut keep_devs: HashSet<String> = HashSet::new();
@@ -774,9 +844,7 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
     {
         let wl_nodes: Vec<PathBuf> = keep_devs
             .iter()
-            .filter(|d| {
-                d.starts_with("/dev/input/event") || d.starts_with("/dev/input/js")
-            })
+            .filter(|d| d.starts_with("/dev/input/event") || d.starts_with("/dev/input/js"))
             .filter(|d| Path::new(d).exists())
             .map(PathBuf::from)
             .collect();
@@ -1112,7 +1180,8 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
                         let _ = fs::copy(&cc_ini, cc_stage.join(ini_nm));
                     }
                     if has_gse_st && let Some(st_src) = gse_st {
-                        let _ = copy_dir_recursive_symlinks(&st_src, &cc_stage.join("steam_settings"));
+                        let _ =
+                            copy_dir_recursive_symlinks(&st_src, &cc_stage.join("steam_settings"));
                     }
                     bwrap_args.extend([
                         "--ro-bind".into(),
@@ -1153,18 +1222,15 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
 
     let nb = inst_str(inst, "net_backend").to_ascii_lowercase();
     if nb == "pasta" && which("pasta").is_some() {
-        let phelp = run_with_timeout(
-            Command::new("pasta").arg("--help"),
-            Duration::from_secs(2),
-        )
-        .map(|o| {
-            format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            )
-        })
-        .unwrap_or_default();
+        let phelp = run_with_timeout(Command::new("pasta").arg("--help"), Duration::from_secs(2))
+            .map(|o| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_default();
         let mut pcmd = vec!["pasta".to_string(), "--config-net".into()];
         for pf in ["--no-map-gw", "--no-pidns"] {
             if phelp.contains(pf) {
@@ -1197,7 +1263,10 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             return 1;
         };
         if let Err(e) = write_atomic(&env_fp, &json_bytes, 0o600) {
-            eprintln!("[split-wrap] ERROR: failed to write {}: {e}", env_fp.display());
+            eprintln!(
+                "[split-wrap] ERROR: failed to write {}: {e}",
+                env_fp.display()
+            );
             return 1;
         }
         let mut c = Command::new("sudo");
@@ -1259,7 +1328,10 @@ pub fn cli_main(args: &[String]) -> i32 {
             };
             let mut seen = Vec::new();
             let mut v = Vec::new();
-            for ix in csv.split(',').filter_map(|x| x.trim().parse::<usize>().ok()) {
+            for ix in csv
+                .split(',')
+                .filter_map(|x| x.trim().parse::<usize>().ok())
+            {
                 if ix < cur.len() && !seen.contains(&ix) {
                     seen.push(ix);
                     v.push(&cur[ix]);
@@ -1313,6 +1385,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             "ENABLE_VKBASALT",
             "MANGOHUD",
             "MANGOHUD_CONFIG",
+            "MANGOHUD_CONFIGFILE",
             "MANGOHUD_DLSYM",
             "LD_PRELOAD",
             "VK_INSTANCE_LAYERS",
@@ -1408,25 +1481,25 @@ pub fn cli_main(args: &[String]) -> i32 {
             .filter(|p| valid_evdev_path(p))
             .collect();
         if !kbm_valid.is_empty() {
-            let has_evdev = run_with_timeout(
-                Command::new(&gs_bin).arg("--help"),
-                Duration::from_secs(2),
-            )
-            .map(|o| {
-                let txt = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                txt.contains("--evdev")
-            })
-            .unwrap_or(false);
+            let has_evdev =
+                run_with_timeout(Command::new(&gs_bin).arg("--help"), Duration::from_secs(2))
+                    .map(|o| {
+                        let txt = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&o.stdout),
+                            String::from_utf8_lossy(&o.stderr)
+                        );
+                        txt.contains("--evdev")
+                    })
+                    .unwrap_or(false);
             if has_evdev {
                 for ev in kbm_valid {
                     gs.extend(["--evdev".into(), ev]);
                 }
             } else {
-                eprintln!("[split-wrap] WARN: Installed gamescope lacks --evdev; skipping multi-KBM flags.");
+                eprintln!(
+                    "[split-wrap] WARN: Installed gamescope lacks --evdev; skipping multi-KBM flags."
+                );
             }
         }
         let mut final_cmd = prefix;
@@ -1441,7 +1514,10 @@ pub fn cli_main(args: &[String]) -> i32 {
         let mut c = Command::new(&final_cmd[0]);
         c.args(&final_cmd[1..]).env_clear().envs(&env);
         let err = c.exec();
-        eprintln!("[split-wrap] ERROR: exec {} failed: {err}", path_basename(&final_cmd[0]));
+        eprintln!(
+            "[split-wrap] ERROR: exec {} failed: {err}",
+            path_basename(&final_cmd[0])
+        );
         127
     } else if !prefix.is_empty() {
         let mut final_cmd = prefix;
@@ -1473,5 +1549,21 @@ mod tests {
         assert!(has_btn_south(&caps));
         assert!(!has_btn_south("0"));
         assert!(!has_btn_south("1 0 0 0"));
+    }
+
+    #[test]
+    fn pv_ro_path_appends_without_duplicates() {
+        let mut env = HashMap::new();
+        append_pv_ro_path(&mut env, Path::new("/run/user/1000/a.conf"));
+        assert_eq!(
+            env.get("PRESSURE_VESSEL_FILESYSTEMS_RO").map(String::as_str),
+            Some("/run/user/1000/a.conf")
+        );
+        append_pv_ro_path(&mut env, Path::new("/run/user/1000/a.conf"));
+        append_pv_ro_path(&mut env, Path::new("/run/user/1000/b.conf"));
+        assert_eq!(
+            env.get("PRESSURE_VESSEL_FILESYSTEMS_RO").map(String::as_str),
+            Some("/run/user/1000/a.conf:/run/user/1000/b.conf")
+        );
     }
 }
