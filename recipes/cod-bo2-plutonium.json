@@ -4,22 +4,51 @@
   "name": "Call of Duty: Black Ops II (Plutonium LAN)",
   "description": "Pre-flight checks, LAN flags, and multi-instance port guidance for Black Ops II under Plutonium.",
   "match": {
-    "steam_appids": [202970, 202990, 212910],
+    "steam_appids": [
+      202970,
+      202990,
+      212910
+    ],
     "gog_ids": [],
     "epic_ids": [],
-    "umu_ids": ["umu-202970", "umu-202990", "umu-212910"],
-    "exe_names": ["plutonium-bootstrapper-win32.exe", "t6mp.exe", "t6zm.exe"],
-    "pe_product_names": ["Call of Duty: Black Ops II", "Plutonium"],
-    "pe_original_filenames": ["plutonium-bootstrapper-win32.exe", "t6mp.exe", "t6zm.exe"],
-    "required_files": ["zone/all/common_mp.ff"],
-    "any_files": ["plutonium/info.json"],
-    "aliases": ["black ops 2", "black ops ii", "bo2", "cod bo2", "t6"]
+    "umu_ids": [
+      "umu-202970",
+      "umu-202990",
+      "umu-212910"
+    ],
+    "exe_names": [
+      "plutonium-bootstrapper-win32.exe",
+      "t6mp.exe",
+      "t6zm.exe"
+    ],
+    "pe_product_names": [
+      "Call of Duty: Black Ops II",
+      "Plutonium"
+    ],
+    "pe_original_filenames": [
+      "plutonium-bootstrapper-win32.exe",
+      "t6mp.exe",
+      "t6zm.exe"
+    ],
+    "required_files": [
+      "zone/all/common_mp.ff"
+    ],
+    "any_files": [
+      "plutonium/info.json"
+    ],
+    "aliases": [
+      "black ops 2",
+      "black ops ii",
+      "bo2",
+      "cod bo2",
+      "t6"
+    ]
   },
   "variants": [
     {
       "id": "mp",
       "label": "Multiplayer (t6mp)",
-      "args": "t6mp \"Z:{gameroot}\" -lan -name \"{profile}\" +set r_fullscreen 0 +set r_noborder 1 +set r_vsync 0",
+      "args": "t6mp \"Z:{gameroot}\" -lan -name \"{profile}\" +set r_fullscreen 0 +set r_noborder 1 +set r_vsync 0 +set net_port 498{slot}",
       "settings": {
         "netns": false,
         "wow64": true,
@@ -30,12 +59,12 @@
         "eos_mode": "none"
       },
       "env": {},
-      "notes": "Multiplayer mode (default ports: P1=4976, P2=4977, P3=4978, P4=4979)."
+      "notes": "Multiplayer mode (pinned ports: P1=4981, P2=4982, P3=4983, P4=4984)."
     },
     {
       "id": "zm",
       "label": "Zombies (t6zm)",
-      "args": "t6zm \"Z:{gameroot}\" -lan -name \"{profile}\" +set r_fullscreen 0 +set r_noborder 1 +set r_vsync 0 +set zombies_minplayers {players}",
+      "args": "t6zm \"Z:{gameroot}\" -lan -name \"{profile}\" +set r_fullscreen 0 +set r_noborder 1 +set r_vsync 0 +set zombies_minplayers {players} +set net_port 498{slot}",
       "settings": {
         "netns": false,
         "wow64": true,
@@ -46,7 +75,7 @@
         "eos_mode": "none"
       },
       "env": {},
-      "notes": "Zombies mode with automatic zombies_minplayers={players}."
+      "notes": "Zombies mode with zombies_minplayers={players} (pinned ports: P1=4981, P2=4982, P3=4983, P4=4984)."
     }
   ],
   "checks": [
@@ -79,5 +108,5 @@
   "copy_files": [],
   "patches": [],
   "delete_on_close": [],
-  "notes": "Use connect 127.0.0.1:4976 (P1), :4977 (P2), :4978 (P3), :4979 (P4) instead of bare 'localhost' on dual-stack Linux (RFC 6724 returns ::1 first). Set Party Privacy to Open (P). Keep plutonium-bootstrapper-win32.exe cwd in plutonium/."
+  "notes": "Ports are pinned per slot via +set net_port 498{slot}: P1=4981, P2=4982, P3=4983, P4=4984. Use console 'connect 127.0.0.1:4981' (or 'vstr j1'..'vstr j4') instead of bare 'localhost' on dual-stack Linux (RFC 6724 returns ::1 first). Set Party Privacy to Open (P). Keep plutonium-bootstrapper-win32.exe cwd in plutonium/."
 }
