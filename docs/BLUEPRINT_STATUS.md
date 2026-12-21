@@ -17,10 +17,20 @@ implementations in the workspace (zero new external crate dependencies added).
 | 2 | `split-core::virtual_pad` + `split-padfwd::RumbleScheduler` | `FF_RUMBLE` `replay.length` scheduler wired into `run_virtual_x360_bridge` (verified live on 8BitDo Ultimate 2C Wireless Controller) | `9b85c9e` |
 | 3 | `crates/split-scan` + CLI + GUI | `goblin 0.10` PE/ELF import inspection, engine/SDK detection, `ManifestValidator`, `splitgames scan <dir>`, `SplitApp::scanGameDir` | `0c7c4a3` |
 | 3 | `crates/split-gui/qml/EditorPage.qml` | **"Scan Folder"** button wired to `SplitApp.scanGameDir(...)` (verified in installed `split-gui-rs`) | `9b85c9e` |
-| 4 | `split-net::pasta_sync` | `parse_bwrap_info_pid`, `build_pasta_attach_args` (`--no-pidns`, `--dns-forward 169.254.1.1`), UDP source-port conflict warning | `5270ea4` |
+| 4 | `split-net::pasta_sync` | `parse_bwrap_info_pid`, `build_pasta_attach_args` (`--dns-forward 169.254.1.1`; rejects `--no-pidns` with `--netns`/PID per `passt(1)` in `v3.4.3`), UDP source-port conflict warning | `5270ea4` |
 | 4 | `crates/split-net-shim` | `NetworkMode`, 16-byte big-endian `RelayFrame`, `0o600` `UserspaceRelayBroker` with per-slot write serialization | `8074d90` |
 | 5 | `split-core::remote` | `BGRx` default PipeWire capture format filter against caps injection (`gamescope#2489`) | `8074d90` |
 | 5 | `crates/split-rtc` | GStreamer 1.28 `webrtcsink` pipeline (`keepalive-time=1000`, `BGRx`, VA-API/x264), one-time CSPRNG `SessionToken`, `PairingState` (TTL + 3-strike lockout), `RemoteInputMsg` schema | `0c7c4a3` |
+
+## Post-Blueprint Releases (`v3.3.2` – `v3.4.3`)
+
+| Version | Highlights | Commit(s) |
+| --- | --- | --- |
+| `v3.3.2` | Desktop icon renamed to `splitgames` (avoids Breeze split fallback), borderless SVG icon in `README.md`, Obsidian Peach UI/theme polish & release updates | `82da1b8`, `ee4adb7`, `ca8c66a`, `f2bad0e` |
+| `v3.4.0` | Layered game fix recognition, pre-flight checks, and `FixesPage.qml` tab (26 QML files total) | `55c8f8a` |
+| `v3.4.1` | Pinned BO2 Plutonium `net_port` per slot (`4981`–`4984`) | `c435f35` |
+| `v3.4.2` | Added `scripts/bo2-join` and `scripts/split-update`; synced docs and `PKGBUILD` to `v3.4.2` | `bc26fce` |
+| `v3.4.3` | Workspace P0/P1/P2 audit fixes (`pasta_sync`, `add`/`upgrade` SHA-256 & no-symlink walks, in-process `.tar.zst` + hardened `tar`/`7z` precheck, `handler.rs`, INI guards, `broker.rs` `Arc::ptr_eq` + sticky guard + `FrameReader` `WouldBlock` test, `virtual_pad.rs`, `save_guard.rs`, `wrap.rs`, `register.rs` XDG Exec quoting, `runner.rs` `ActiveGuard` + 64 KiB cap, `LibraryPage.qml` meta refresh), crisp pixel-aligned `16`–`256px` icons + multi-size `tray.rs`, pinned `build-appimage.sh` SHA-256s + `usr/lib/splitgames` ELF audit, `release.yml` test gate; GitHub CI & Release green | `40b3961`, `4a6123b`, `8cc116c` |
 
 ## Remaining Optional Follow-Ups
 - Optional: embed `str0m 0.25+` signaling server inside `split-rtc` if a GStreamer-free WebRTC path is desired.

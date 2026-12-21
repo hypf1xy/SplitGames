@@ -123,7 +123,7 @@ Make sure `~/.local/bin` is in `PATH`. If you install manually instead of runnin
 
 ```bash
 install -Dm644 assets/icons/split-gui.svg ~/.local/share/icons/hicolor/scalable/apps/splitgames.svg
-for sz in 64 128 256; do
+for sz in 16 22 24 32 48 64 128 256; do
   install -Dm644 "assets/icons/split-gui-${sz}.png" ~/.local/share/icons/hicolor/${sz}x${sz}/apps/splitgames.png
 done
 gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
@@ -396,7 +396,7 @@ cargo test -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split
 cargo audit
 ```
 
-CI runs on `ubuntu-26.04` with four jobs: `check-and-test` (the 9 non-GUI crates above), `shellcheck` on `system/sbin/`, `gui` (`cargo clippy --locked -p split-gui --all-targets -- -D warnings`, Qt 6 build without Kirigami, `qmllint` on all 25 QML files, and `QT_QPA_PLATFORM=offscreen ./target/debug/split-gui --smoke`), and `audit` (`cargo audit`).
+CI runs on `ubuntu-26.04` with four jobs: `check-and-test` (the 9 non-GUI crates above), `shellcheck` on `system/sbin/`, `gui` (`cargo clippy --locked -p split-gui --all-targets -- -D warnings`, Qt 6 build without Kirigami, `qmllint` on all 26 QML files, and `QT_QPA_PLATFORM=offscreen ./target/debug/split-gui --smoke`), and `audit` (`cargo audit`).
 
 ## Troubleshooting
 
