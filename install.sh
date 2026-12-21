@@ -5,9 +5,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 if [ "$PREFIX" != "$HOME/.local" ]; then
-  DATA_DIR="${XDG_DATA_HOME:-$PREFIX/share}"
+  DATA_DIR="${DATA_DIR:-$PREFIX/share}"
 else
-  DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+  DATA_DIR="${DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}}"
 fi
 ICON_DIR="$DATA_DIR/icons/hicolor"
 APP_DIR="$DATA_DIR/applications"

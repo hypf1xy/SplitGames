@@ -41,7 +41,7 @@ smithay-client-toolkit = "0.21"
 ratatui = "0.30"
 crossterm = "0.29"
 
-# CXX-Qt 0.10.0 + Kirigami + ksni (sadece split-gui)
+# CXX-Qt 0.10.0 + Qt Quick Controls (Basic) + ksni (sadece split-gui)
 cxx = "1.0"
 cxx-qt = "0.10"
 cxx-qt-lib = { version = "0.10", default-features = false, features = ["qt_gui", "qt_qml", "qt_quickcontrols"] }

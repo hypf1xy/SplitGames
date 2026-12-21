@@ -63,7 +63,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Qt 6 and Kirigami dependencies
+      - name: Install Qt 6 dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends \
             build-essential cmake pkg-config libgl-dev libxkbcommon-dev libwayland-dev \

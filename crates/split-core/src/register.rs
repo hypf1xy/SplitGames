@@ -170,22 +170,25 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
     let apps_dir = home.join(".local/share/applications");
     fs::create_dir_all(&apps_dir).map_err(|e| e.to_string())?;
     let desk_path = apps_dir.join(format!("split-{slug}.desktop"));
-    let rb = run_bin.display();
-    let tb = tile_bin.display();
-    let desk = [
-        "[Desktop Entry]".to_string(),
-        "Type=Application".to_string(),
-        format!("Name={}", title.replace(['\r', '\n'], " ")),
-        "Comment=Split-Screen (split-run)".to_string(),
+    let xdg_quote_exec = |s: String| -> String {
         format!(
-            "Exec=\"{}\" {q_slug}",
-            rb.to_string()
+            "\"{}\"",
+            s.replace(['\r', '\n'], "")
                 .replace('\\', "\\\\\\\\")
                 .replace('"', "\\\\\"")
                 .replace('$', "\\\\$")
                 .replace('`', "\\\\`")
                 .replace('%', "%%")
-        ),
+        )
+    };
+    let rb = xdg_quote_exec(run_bin.display().to_string());
+    let tb = xdg_quote_exec(tile_bin.display().to_string());
+    let desk = [
+        "[Desktop Entry]".to_string(),
+        "Type=Application".to_string(),
+        format!("Name={}", title.replace(['\r', '\n'], " ")),
+        "Comment=Split-Screen (split-run)".to_string(),
+        format!("Exec={rb} {q_slug}"),
         format!("Icon={icon}"),
         "Terminal=false".to_string(),
         "StartupNotify=false".to_string(),

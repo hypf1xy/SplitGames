@@ -331,11 +331,20 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
                 return Err("Archive exceeds maximum entry count".to_string());
             }
             let toks: Vec<&str> = line.split_whitespace().collect();
-            let sz = toks
-                .get(2)
-                .and_then(|s| s.parse::<u64>().ok())
-                .or_else(|| toks.get(4).and_then(|s| s.parse::<u64>().ok()))
-                .unwrap_or(0);
+            let parsed_sz = if toks.get(1).is_some_and(|t| t.contains('/')) {
+                // GNU tar: perms owner/group SIZE date time name
+                toks.get(2).and_then(|s| s.parse::<u64>().ok())
+            } else {
+                // bsdtar: perms nlinks user group SIZE ...
+                toks.get(4).and_then(|s| s.parse::<u64>().ok())
+            };
+            let sz = match parsed_sz {
+                Some(v) => v,
+                None if first == '-' => {
+                    return Err(format!("Cannot parse archive entry size: {line}"));
+                }
+                None => 0,
+            };
             if sz > ARCHIVE_MAX_FILE_BYTES {
                 return Err(format!("Archive entry too large: {sz} bytes"));
             }
@@ -396,8 +405,12 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
     if is_tar_ext && let Some(tool) = which("bsdtar").or_else(|| which("tar")) {
         extract_with_tar_tool(&tool)?;
     } else if !is_tar_ext && let Some(z7) = which("7z") {
+        let arc_abs = fs::canonicalize(archive_path).unwrap_or_else(|_| archive_path.to_path_buf());
         let ls = run_with_timeout(
-            Command::new(&z7).args(["l", "-slt", "-ba", "--"]).arg(archive_path),
+            Command::new(&z7)
+                .args(["l", "-slt", "-ba", "-p", "--"])
+                .arg(&arc_abs)
+                .stdin(std::process::Stdio::null()),
             Duration::from_secs(60),
         )
         .ok_or_else(|| "7z listing timed out".to_string())?;
@@ -410,8 +423,9 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
         let txt = String::from_utf8_lossy(&ls.stdout);
         let mut count = 0usize;
         let mut total = 0u64;
-        for block in txt.split("\n\n") {
-            let block = block.trim_matches('\r').trim();
+        let norm_txt = txt.replace("\r\n", "\n");
+        for block in norm_txt.split("\n\n") {
+            let block = block.trim();
             if block.is_empty() {
                 continue;
             }
@@ -432,10 +446,17 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
                         path_val = v;
                     }
                     "Size" => {
-                        sz_val = v.parse::<u64>().map_err(|_| "Invalid 7z entry Size".to_string())?;
+                        sz_val = if v.is_empty() {
+                            0
+                        } else {
+                            v.parse::<u64>().map_err(|_| "Invalid 7z entry Size".to_string())?
+                        };
                     }
                     "Symbolic Link" if !v.is_empty() => {
                         return Err(format!("7z symlink refused: {path_val}"));
+                    }
+                    "Hard Link" if !v.is_empty() => {
+                        return Err(format!("7z hardlink refused: {path_val}"));
                     }
                     "Attributes" if v.contains('l') || v.contains('L') => {
                         return Err(format!("7z link/reparse attribute refused: {path_val}"));
@@ -466,7 +487,12 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
         }
         let out_arg = format!("-o{}", dst_real.display());
         let ex = run_with_timeout(
-            Command::new(&z7).args(["x", "-y"]).arg(out_arg).arg("--").arg(archive_path),
+            Command::new(&z7)
+                .args(["x", "-y", "-p"])
+                .arg(out_arg)
+                .arg("--")
+                .arg(&arc_abs)
+                .stdin(std::process::Stdio::null()),
             Duration::from_secs(180),
         )
         .ok_or_else(|| "7z extraction timed out".to_string())?;

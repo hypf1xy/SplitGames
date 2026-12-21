@@ -291,6 +291,56 @@ impl FrameReader {
 mod tests {
     use super::*;
 
+    struct ChunkedWouldBlockReader {
+        bytes: Vec<u8>,
+        pos: usize,
+        toggle: bool,
+    }
+    impl Read for ChunkedWouldBlockReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.toggle = !self.toggle;
+            if self.toggle {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            if self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            let take = 3.min(buf.len()).min(self.bytes.len() - self.pos);
+            buf[..take].copy_from_slice(&self.bytes[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn frame_reader_preserves_state_across_would_block() {
+        let f = RelayFrame {
+            msg_type: MsgType::UdpBroadcast,
+            slot_id: 2,
+            dst_ipv4: [10, 200, 1, 255],
+            dst_port: 27015,
+            src_port: 4982,
+            payload: b"split-lan-test".to_vec(),
+        };
+        let encoded = f.encode().expect("encode");
+        let mut r = ChunkedWouldBlockReader {
+            bytes: encoded,
+            pos: 0,
+            toggle: false,
+        };
+        let mut fr = FrameReader::default();
+        let got = loop {
+            match fr.poll_frame(&mut r).expect("poll") {
+                ReadStatus::Frame(frame) => break frame,
+                ReadStatus::WouldBlock => continue,
+                ReadStatus::Eof => panic!("unexpected EOF"),
+            }
+        };
+        assert_eq!(got, f);
+        assert!(matches!(fr.poll_frame(&mut r), Ok(ReadStatus::WouldBlock)));
+        assert!(matches!(fr.poll_frame(&mut r), Ok(ReadStatus::Eof)));
+    }
+
     #[test]
     fn round_trips_frame_and_validates_bounds() {
         let frame = RelayFrame {

@@ -2,7 +2,7 @@
 pkgname=splitgames-git
 pkgver=3.4.2.r0.g0000000
 pkgrel=1
-pkgdesc="Split-screen game launcher for Linux Wayland (Rust + CXX-Qt / Kirigami + TUI)"
+pkgdesc="Split-screen game launcher for Linux Wayland (Rust + CXX-Qt / Qt Quick + TUI)"
 arch=('x86_64')
 url="https://github.com/hypf1xy/SplitGames"
 license=('MIT')

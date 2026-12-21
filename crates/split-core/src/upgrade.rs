@@ -581,8 +581,10 @@ fn upgrade_game(
                 let (_, sa) = detect_binary(&sop);
                 let src_so = gb_ld.join(sa).join("libsteam_api.so");
                 if src_so.is_file() && should_copy_sha256(&src_so, &sop) {
-                    let _ = fs::copy(&src_so, &sop);
-                    changes.push(format!("SO:{dn}"));
+                    match fs::copy(&src_so, &sop) {
+                        Ok(_) => changes.push(format!("SO:{dn}")),
+                        Err(e) => eprintln!("[split-upgrade] ERROR copying {dn}: {e}"),
+                    }
                 }
             }
         } else {
@@ -600,8 +602,10 @@ fn upgrade_game(
                     .join(if is64 { "x64" } else { "x86" })
                     .join(&dn);
                 if src_dll.is_file() && should_copy_sha256(&src_dll, &dllp) {
-                    let _ = fs::copy(&src_dll, &dllp);
-                    changes.push(format!("DLL:{dn}"));
+                    match fs::copy(&src_dll, &dllp) {
+                        Ok(_) => changes.push(format!("DLL:{dn}")),
+                        Err(e) => eprintln!("[split-upgrade] ERROR copying {dn}: {e}"),
+                    }
                 }
             }
         }
@@ -636,8 +640,10 @@ fn upgrade_game(
                 if let Some(sa) = scp.parent().and_then(Path::file_name).and_then(|n| n.to_str()) {
                     let src_sc = gb_ld.join(sa).join("steamclient.so");
                     if src_sc.is_file() && should_copy_sha256(&src_sc, &scp) {
-                        let _ = fs::copy(&src_sc, &scp);
-                        changes.push(format!("SC:{sa}"));
+                        match fs::copy(&src_sc, &scp) {
+                            Ok(_) => changes.push(format!("SC:{sa}")),
+                            Err(e) => eprintln!("[split-upgrade] ERROR copying steamclient.so ({sa}): {e}"),
+                        }
                     }
                 }
             }

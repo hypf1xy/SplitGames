@@ -70,7 +70,7 @@ Item {
         const row = lib.selectedRow
         if (row < 0) return
         const sg = lib.gameModel.slugAt(row)
-        if (sg === lastSlug) return
+        if (sg === lastSlug) { refreshSelectedMeta(sg); return }
         lastSlug = sg
         selMon = 0
         selPlayers = lib.gameModel.playersAt(row) || 2
@@ -146,6 +146,7 @@ Item {
     }
 
     onSelectedRowChanged: syncControlsFromSelected()
+    onVisibleChanged: if (visible && lib.selectedRow >= 0) refreshSelectedMeta(lib.gameModel.slugAt(lib.selectedRow))
     Component.onCompleted: syncControlsFromSelected()
 
     RowLayout {

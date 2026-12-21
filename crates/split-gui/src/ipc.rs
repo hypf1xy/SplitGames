@@ -55,7 +55,12 @@ pub fn spawn_server(sock: PathBuf, qt_thread: CxxQtThread<qobject::SplitApp>) ->
         if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
             return None;
         }
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { nix::libc::geteuid() };
+        let is_sticky = (pmeta.mode() & 0o1000) != 0;
+        if pmeta.uid() == my_uid && !is_sticky {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     if let Ok(meta) = fs::symlink_metadata(&sock) {
         if meta.file_type().is_symlink() || !meta.file_type().is_socket() {

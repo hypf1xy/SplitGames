@@ -185,7 +185,11 @@ impl UserspaceRelayBroker {
             if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
                 return Err(BrokerError::InvalidSocketPath(parent.display().to_string()));
             }
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            use std::os::unix::fs::MetadataExt;
+            let is_shared = (pmeta.mode() & 0o1002) != 0;
+            if !is_shared {
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
         }
         match fs::symlink_metadata(socket_path) {
             Ok(meta) if meta.file_type().is_socket() => {

@@ -612,7 +612,11 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         }
         if let Some(cf) = env.get("MANGOHUD_CONFIGFILE") {
             let p = PathBuf::from(cf);
-            if p.is_absolute() && p.is_file() {
+            if p.is_absolute()
+                && !cf.contains('\0')
+                && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                && p.is_file()
+            {
                 mh_config_path = Some(p);
             }
         }
