@@ -36,8 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
         run: |
-          cargo build --release -p split-cli -p split-backdrop -p split-tui -p split-net
-          cargo build --release -p split-gui
+          cargo build --release --locked -p split-cli -p split-backdrop -p split-tui -p split-net -p split-gui
       - name: Package tarball and AppImage
         run: |
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then

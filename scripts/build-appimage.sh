@@ -315,6 +315,7 @@ fi
 ARCH=x86_64 VERSION="$VERSION" "$TOOLS_DIR/appimagetool/usr/bin/appimagetool" \
   --no-appstream \
   --comp zstd \
+  --mksquashfs-opt -Xcompression-level --mksquashfs-opt 10 \
   --runtime-file "$RUNTIME_FILE" \
   "$APPDIR" \
   "$OUT_DIR/$APPIMAGE_NAME"
