@@ -429,7 +429,7 @@ The rest of SplitGames runs on these projects:
 - [fuse-overlayfs](https://github.com/containers/fuse-overlayfs) layers per-player writes over a shared game directory.
 - [Lutris](https://github.com/lutris/lutris) supplies runner paths and game library metadata.
 - [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) launches non-Steam Windows games through Proton inside the Steam Linux Runtime.
-- [Goldberg Steam Emulator](https://gitlab.com/Mr_Goldberg/goldberg_emulator) by Mr_Goldberg and [gbe_fork](https://github.com/Detanup01/gbe_fork) by Detanup01 handle local Steam LAN emulation.
+- [gbe_fork](https://github.com/Detanup01/gbe_fork) by Detanup01 handle local Steam LAN emulation.
 - [CXX-Qt](https://github.com/KDAB/cxx-qt) and [Qt 6](https://www.qt.io/) (`QtQuick.Controls.Basic` and `QtQuick.Templates`) form the desktop UI.
 
 ## License
