@@ -81,11 +81,11 @@ package() {
   done
 
   install -Dm644 assets/icons/split-gui.svg \
-    "$pkgdir/usr/share/icons/hicolor/scalable/apps/split-gui.svg"
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/splitgames.svg"
   local sz
   for sz in 64 128 256; do
     install -Dm644 "assets/icons/split-gui-${sz}.png" \
-      "$pkgdir/usr/share/icons/hicolor/${sz}x${sz}/apps/split-gui.png"
+      "$pkgdir/usr/share/icons/hicolor/${sz}x${sz}/apps/splitgames.png"
   done
   install -Dm644 desktop/split-gui.desktop "$pkgdir/usr/share/applications/split-gui.desktop"
   install -Dm644 desktop/split-stop.desktop "$pkgdir/usr/share/applications/split-stop.desktop"

@@ -111,7 +111,7 @@ export NO_STRIP=1
   --executable "$APPDIR/usr/bin/split-tui" \
   --desktop-file "$DESKTOP_TMP" \
   --icon-file "$ROOT_DIR/assets/icons/split-gui-256.png" \
-  --icon-filename "split-gui" \
+  --icon-filename "splitgames" \
   --plugin qt
 
 # 5) Kirigami + org.kde.desktop + Wayland eklentilerini eksiksiz kopyala
@@ -217,7 +217,7 @@ install -m 0755 "$ROOT_DIR/target/release/split-lan-relay" "$APPDIR/usr/lib/spli
 install -m 0755 "$ROOT_DIR/system/sbin/split-net-setup" "$APPDIR/usr/lib/splitgames/split-net-setup"
 install -m 0755 "$ROOT_DIR/system/sbin/split-net-diag" "$APPDIR/usr/lib/splitgames/split-net-diag"
 cp -a "$ROOT_DIR/system" "$APPDIR/usr/lib/splitgames/system"
-install -m 0644 "$ROOT_DIR/assets/icons/split-gui.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/split-gui.svg"
+install -m 0644 "$ROOT_DIR/assets/icons/split-gui.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/splitgames.svg"
 
 # 8) Ozel AppRun (once linuxdeploy symlink'ini sil; yoksa split-gui-rs ustune yazar!)
 rm -f "$APPDIR/AppRun"
@@ -271,8 +271,8 @@ if [ "$DESKTOP_COUNT" -ne 1 ]; then
 fi
 desktop-file-validate "$APPDIR"/*.desktop
 if [ ! -e "$APPDIR/.DirIcon" ]; then
-  if [ -e "$APPDIR/split-gui.png" ]; then
-    ln -sfn split-gui.png "$APPDIR/.DirIcon"
+  if [ -e "$APPDIR/splitgames.png" ]; then
+    ln -sfn splitgames.png "$APPDIR/.DirIcon"
   else
     cp -a "$ROOT_DIR/assets/icons/split-gui-256.png" "$APPDIR/.DirIcon"
   fi
