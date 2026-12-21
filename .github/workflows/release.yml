@@ -41,6 +41,8 @@ jobs:
             qml6-module-qtqml-models
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build release binaries
         run: |
           cargo build --release --locked -p split-cli -p split-backdrop -p split-tui -p split-net -p split-gui
