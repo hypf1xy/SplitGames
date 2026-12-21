@@ -8,7 +8,7 @@
 
 ## Workspace Layout
 - `crates/split-core`: Pure Rust core library (no Qt dependency).
-- `crates/split-cli`: Multicall binary `splitgames`, symlinked in `~/.local/bin/` as `split-run`, `split-wrap`, `split-tile`, `split-stop`, `split-audio`, `split-chord`, `split-add`, `split-register`, `split-remove`, `split-upgrade`, `split-handler`, `split-handler.py`, `split-steam-shortcut`, `split-emu-cfg`, `split-modpack`, `split-recipe`, `split-deps`, `split-stream`, `split-remote`.
+- `crates/split-cli`: Multicall binary `splitgames`, symlinked in `~/.local/bin/` as `split-run`, `split-wrap`, `split-tile`, `split-stop`, `split-audio`, `split-chord`, `split-add`, `split-register`, `split-remove`, `split-upgrade`, `split-handler`, `split-handler.py`, `split-steam-shortcut`, `split-emu-cfg`, `split-modpack`, `split-recipe`, `split-deps`, `split-stream`, `split-remote`, `split-backup`, `split-pad`, `split-scan`.
 - `crates/split-gui`: Built as `target/release/split-gui`, installed as `~/.local/bin/split-gui-rs`. Opens in fullscreen `--gamepad` mode by default (`--windowed` or `F11` switches to windowed mode). Sets `desktopFileName=split-gui`. Supports English and Turkish (`I18n.qml`), five themes (`obsidian`, `slate`, `moss`, `paper`, `system`), a built-in wallpaper (`WallpaperArt.qml`) or a custom image, `kdialog`/`zenity` file dialogs (`src/picker.rs`), and atomic writes for `gui-prefs.json` (`src/prefs.rs`).
 - `crates/split-backdrop`: Wayland `zwlr_layer_shell_v1` black backdrop helper.
 - `crates/split-tui`: Terminal UI (`split-tui`).

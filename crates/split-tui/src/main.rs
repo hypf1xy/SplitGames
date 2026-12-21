@@ -5,7 +5,7 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
-use split_core::config::{GameConfig, load_all_games};
+use split_core::config::{GameConfig, load_all_games_with_warnings};
 use split_core::paths::SplitPaths;
 use std::collections::BTreeSet;
 use std::fs;
@@ -61,7 +61,10 @@ struct App {
 
 impl App {
     fn new(paths: SplitPaths) -> Self {
-        let games = load_all_games(&paths).unwrap_or_default();
+        let (games, load_warns) = load_all_games_with_warnings(&paths);
+        for w in &load_warns {
+            eprintln!("[split-tui] WARN: {w}");
+        }
         let mut app = Self {
             paths,
             games,
@@ -110,7 +113,11 @@ impl App {
             KeyCode::Char('w') => self.wm_i = (self.wm_i + 1) % WMS.len(),
             KeyCode::Char('p') => self.swap_p = !self.swap_p,
             KeyCode::Char('r') => {
-                self.games = load_all_games(&self.paths).unwrap_or_default();
+                let (games, load_warns) = load_all_games_with_warnings(&self.paths);
+                for w in &load_warns {
+                    eprintln!("[split-tui] WARN: {w}");
+                }
+                self.games = games;
                 if !self.games.is_empty() {
                     self.sel = self.sel.min(self.games.len() - 1);
                 } else {
@@ -193,7 +200,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     if args.iter().any(|a| a == "--smoke") {
-        let games = load_all_games(&paths).unwrap_or_default();
+        let (games, load_warns) = load_all_games_with_warnings(&paths);
+        for w in &load_warns {
+            eprintln!("[split-tui] WARN: {w}");
+        }
         println!("split-tui OK ({} games)", games.len());
         return ExitCode::SUCCESS;
     }

@@ -474,11 +474,32 @@ fn check_heroic_manifests(home: &Path, probe: &mut GameProbe) {
 }
 
 /// Parses an offline `umu-database.csv` snapshot to enrich `umu_ids` by codename or exe string.
+fn parse_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.trim_end_matches('\r').chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if in_quotes && chars.peek() == Some(&'"') => {
+                chars.next();
+                cur.push('"');
+            }
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => fields.push(std::mem::take(&mut cur)),
+            other => cur.push(other),
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
 pub fn enrich_from_umu_csv(csv_text: &str, probe: &mut GameProbe) {
     let mut lines = csv_text.lines();
     let _header = lines.next();
     for line in lines {
-        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        let owned_cols: Vec<String> = parse_csv_line(line);
+        let cols: Vec<&str> = owned_cols.iter().map(|s| s.trim()).collect();
         if cols.len() < 4 {
             continue;
         }

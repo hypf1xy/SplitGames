@@ -16,32 +16,64 @@ impl SplitTray {
     pub fn new(qt_thread: CxxQtThread<qobject::SplitApp>, is_tr: Arc<AtomicBool>) -> Self {
         Self {
             qt_thread,
-            icon_cache: vec![build_tray_icon_32()],
+            icon_cache: build_tray_icons(),
             is_tr,
         }
     }
 }
 
-fn build_tray_icon_32() -> Icon {
-    const S: usize = 32;
-    const SS: usize = 2;
-    let mut data = Vec::with_capacity(S * S * 4);
-    let inv = 1.0_f32 / (S as f32);
+fn build_tray_icons() -> Vec<Icon> {
+    // (size, pad, box_sz, radius, bar_px, diag_half_w)
+    const SPECS: &[(usize, f32, f32, f32, usize, f32)] = &[
+        (16, 1.0, 14.0, 3.0, 1, 0.65),
+        (22, 1.0, 20.0, 5.0, 2, 0.90),
+        (24, 2.0, 20.0, 5.0, 2, 0.90),
+        (32, 2.0, 28.0, 7.0, 2, 1.05),
+        (48, 3.0, 42.0, 10.0, 2, 1.30),
+        (64, 4.0, 56.0, 14.0, 4, 2.00),
+    ];
+    SPECS
+        .iter()
+        .map(|&(sz, pad, box_sz, rad, bar, diag_hw)| {
+            build_tray_icon_crisp(sz, pad, box_sz, rad, bar, diag_hw)
+        })
+        .collect()
+}
 
-    for y in 0..S {
-        for x in 0..S {
+fn build_tray_icon_crisp(
+    sz: usize,
+    pad: f32,
+    box_sz: f32,
+    rad: f32,
+    bar: usize,
+    diag_hw: f32,
+) -> Icon {
+    const SS: usize = 4;
+    let mut data = Vec::with_capacity(sz * sz * 4);
+    let b_start = if bar % 2 == 1 {
+        sz / 2 - 1
+    } else {
+        sz / 2 - bar / 2
+    };
+    let b_end = b_start + bar;
+    let sz_f = sz as f32;
+
+    for y in 0..sz {
+        for x in 0..sz {
+            let on_h = y >= b_start && y < b_end;
+            let on_v = y < b_end && x >= b_start && x < b_end;
             let (mut aa, mut ar, mut ag, mut ab) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
             for sy in 0..SS {
                 for sx in 0..SS {
-                    let px = (x as f32 + (sx as f32 + 0.5) / SS as f32) * inv * 64.0;
-                    let py = (y as f32 + (sy as f32 + 0.5) / SS as f32) * inv * 64.0;
-                    if in_rounded_rect(px, py, 4.0, 4.0, 56.0, 56.0, 14.0) {
-                        let on_h = (py - 32.0).abs() <= 1.6;
-                        let on_v = py <= 32.0 && (px - 32.0).abs() <= 1.6;
-                        let on_d = (px + py - 64.0).abs() <= 2.25;
+                    let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    if in_rounded_rect(px, py, pad, pad, box_sz, box_sz, rad) {
+                        // Diagonal distance to line x + y = sz
+                        let d_dist = (px + py - sz_f).abs() * std::f32::consts::FRAC_1_SQRT_2;
+                        let on_d = d_dist <= diag_hw;
                         let (r, g, b) = if on_h || on_v || on_d {
                             (17.0_f32, 18.0_f32, 20.0_f32)
-                        } else if px + py < 64.0 {
+                        } else if px + py < sz_f {
                             (240.0_f32, 241.0_f32, 244.0_f32)
                         } else {
                             (235.0_f32, 195.0_f32, 166.0_f32)
@@ -68,8 +100,8 @@ fn build_tray_icon_32() -> Icon {
     }
 
     Icon {
-        width: S as i32,
-        height: S as i32,
+        width: sz as i32,
+        height: sz as i32,
         data,
     }
 }
@@ -91,6 +123,10 @@ impl Tray for SplitTray {
 
     fn title(&self) -> String {
         "SplitGames".to_string()
+    }
+
+    fn icon_name(&self) -> String {
+        "splitgames".to_string()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {

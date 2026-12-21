@@ -154,10 +154,20 @@ fn validate_rel_key(rel: &str) -> Result<PathBuf, SaveGuardError> {
 }
 
 fn read_regular_file_checked(path: &Path) -> Result<(Vec<u8>, u32), SaveGuardError> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(SaveGuardError::SymlinkRefused(path.to_path_buf()));
-    }
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(nix::libc::ELOOP) {
+                SaveGuardError::SymlinkRefused(path.to_path_buf())
+            } else {
+                SaveGuardError::from(e)
+            }
+        })?;
+    let meta = f.metadata()?;
     if !meta.file_type().is_file() {
         return Err(SaveGuardError::UnsupportedFileType(path.to_path_buf()));
     }
@@ -170,7 +180,15 @@ fn read_regular_file_checked(path: &Path) -> Result<(Vec<u8>, u32), SaveGuardErr
         });
     }
     let mode = (meta.permissions().mode() & 0o777) | 0o600;
-    let data = fs::read(path)?;
+    let mut data = Vec::with_capacity(size.min(64 * 1024) as usize);
+    f.take(MAX_SAVE_FILE_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_SAVE_FILE_BYTES {
+        return Err(SaveGuardError::FileTooLarge {
+            path: path.to_path_buf(),
+            size: data.len() as u64,
+            limit: MAX_SAVE_FILE_BYTES,
+        });
+    }
     Ok((data, mode))
 }
 
@@ -339,6 +357,15 @@ pub fn create_snapshot(
     let entries = collect_dir_entries(source_dir)?;
     let created_unix = unix_timestamp();
     let snap_dir = allocate_snapshot_dir(snapshots_root, game_id, created_unix)?;
+    struct PartialSnapGuard(Option<PathBuf>);
+    impl Drop for PartialSnapGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+    }
+    let mut cleanup_guard = PartialSnapGuard(Some(snap_dir.clone()));
     let files_dir = snap_dir.join(FILES_DIR_NAME);
     fs::create_dir_all(&files_dir)?;
 
@@ -361,6 +388,7 @@ pub fn create_snapshot(
         files: entries,
     };
     atomic_write_json(&snap_dir.join(MANIFEST_FILE_NAME), &manifest, 0o600)?;
+    cleanup_guard.0 = None;
     Ok((snap_dir, manifest))
 }
 
@@ -407,6 +435,18 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<SnapshotManifest, SaveGuar
                 expected: expected.sha256.clone(),
                 actual,
             });
+        }
+    }
+    if fs::symlink_metadata(&files_dir).is_ok() {
+        let actual_entries = collect_dir_entries(&files_dir)?;
+        for extra_key in actual_entries.keys() {
+            if !manifest.files.contains_key(extra_key) {
+                return Err(SaveGuardError::IntegrityMismatch {
+                    path: extra_key.clone(),
+                    expected: "<absent>".to_owned(),
+                    actual: "<unexpected extra file>".to_owned(),
+                });
+            }
         }
     }
     Ok(manifest)

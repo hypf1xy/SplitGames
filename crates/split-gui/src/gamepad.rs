@@ -105,6 +105,7 @@ fn run_loop(
     let mut last_want: BTreeSet<String> = BTreeSet::new();
     let mut last_nav: HashMap<&'static str, Instant> = HashMap::new();
     let mut drain = [0u8; 64];
+    let mut consecutive_poll_errs: u32 = 0;
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -171,8 +172,19 @@ fn run_loop(
                     fds.push(PollFd::new(d.dev.as_fd(), PollFlags::POLLIN));
                 }
             }
-            if poll(&mut fds, PollTimeout::NONE).is_err() {
-                continue;
+            match poll(&mut fds, PollTimeout::NONE) {
+                Ok(_) => consecutive_poll_errs = 0,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => {
+                    consecutive_poll_errs += 1;
+                    eprintln!("[gamepad] poll error ({consecutive_poll_errs}): {e}");
+                    if consecutive_poll_errs >= 5 {
+                        emit_status(&qt_thread, format!("Controller monitor stopped: {e}"));
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
             }
             if fds[0].revents().is_some_and(|r| !r.is_empty()) {
                 while wake_rx.read(&mut drain).is_ok_and(|n| n > 0) {}

@@ -3,7 +3,7 @@
 //! Uses a dedicated per-slot `Arc<Mutex<UnixStream>>` writer so concurrent broadcasts
 //! never interleave partial frames on a recipient socket. Dead peers are pruned cleanly.
 
-use crate::protocol::{FrameIoError, MsgType, RelayFrame, read_frame, write_frame};
+use crate::protocol::{FrameReader, MsgType, ReadStatus, RelayFrame, write_frame};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -52,7 +52,12 @@ fn send_to_peer(peers: &PeerMap, target_slot: u8, frame: &RelayFrame) {
         Ok(mut stream) => write_frame(&mut *stream, frame).is_err(),
         Err(_) => true,
     };
-    if failed && let Ok(mut guard) = peers.lock() {
+    if failed
+        && let Ok(mut guard) = peers.lock()
+        && guard
+            .get(&target_slot)
+            .is_some_and(|p| Arc::ptr_eq(&p.writer, &w))
+    {
         guard.remove(&target_slot);
     }
 }
@@ -94,11 +99,12 @@ fn route_frame(peers: &PeerMap, sender_slot: u8, frame: &RelayFrame) {
 fn handle_client(mut stream: UnixStream, peers: PeerMap, stop: Arc<AtomicBool>) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    let mut registered_slot: Option<u8> = None;
+    let mut registered: Option<(u8, Arc<Mutex<UnixStream>>)> = None;
+    let mut reader = FrameReader::default();
 
     while !stop.load(Ordering::Relaxed) {
-        match read_frame(&mut stream) {
-            Ok(Some(frame)) => match frame.msg_type {
+        match reader.poll_frame(&mut stream) {
+            Ok(ReadStatus::Frame(frame)) => match frame.msg_type {
                 MsgType::RegisterSlot => {
                     if frame.slot_id == 0 || frame.slot_id > MAX_SLOTS {
                         break;
@@ -111,9 +117,14 @@ fn handle_client(mut stream: UnixStream, peers: PeerMap, stop: Arc<AtomicBool>) 
                     } else {
                         frame.dst_ipv4
                     };
-                    if let Some(old_id) = registered_slot.replace(frame.slot_id)
+                    let writer = Arc::new(Mutex::new(cloned));
+                    if let Some((old_id, old_writer)) =
+                        registered.replace((frame.slot_id, Arc::clone(&writer)))
                         && old_id != frame.slot_id
                         && let Ok(mut guard) = peers.lock()
+                        && guard
+                            .get(&old_id)
+                            .is_some_and(|p| Arc::ptr_eq(&p.writer, &old_writer))
                     {
                         guard.remove(&old_id);
                     }
@@ -122,33 +133,31 @@ fn handle_client(mut stream: UnixStream, peers: PeerMap, stop: Arc<AtomicBool>) 
                             frame.slot_id,
                             PeerEntry {
                                 virtual_ip: vip,
-                                writer: Arc::new(Mutex::new(cloned)),
+                                writer,
                             },
                         );
                     }
                 }
                 MsgType::UdpBroadcast | MsgType::UdpUnicast | MsgType::Heartbeat => {
-                    if let Some(slot_id) = registered_slot {
-                        let routed = RelayFrame { slot_id, ..frame };
-                        route_frame(&peers, slot_id, &routed);
+                    if let Some((slot_id, _)) = &registered {
+                        let routed = RelayFrame {
+                            slot_id: *slot_id,
+                            ..frame
+                        };
+                        route_frame(&peers, *slot_id, &routed);
                     }
                 }
             },
-            Ok(None) => break,
-            Err(FrameIoError::Io(ref e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => break,
+            Ok(ReadStatus::WouldBlock) => continue,
+            Ok(ReadStatus::Eof) | Err(_) => break,
         }
     }
 
-    if let Some(slot_id) = registered_slot
+    if let Some((slot_id, my_writer)) = registered
         && let Ok(mut guard) = peers.lock()
+        && guard
+            .get(&slot_id)
+            .is_some_and(|p| Arc::ptr_eq(&p.writer, &my_writer))
     {
         guard.remove(&slot_id);
     }
@@ -172,6 +181,11 @@ impl UserspaceRelayBroker {
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
+            let pmeta = fs::symlink_metadata(parent)?;
+            if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+                return Err(BrokerError::InvalidSocketPath(parent.display().to_string()));
+            }
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
         match fs::symlink_metadata(socket_path) {
             Ok(meta) if meta.file_type().is_socket() => {
@@ -195,6 +209,11 @@ impl UserspaceRelayBroker {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        workers.retain(|h| !h.is_finished());
+                        if workers.len() >= 32 {
+                            drop(stream);
+                            continue;
+                        }
                         let p = Arc::clone(&peers);
                         let s = Arc::clone(&stop_bg);
                         workers.push(thread::spawn(move || handle_client(stream, p, s)));
@@ -245,6 +264,7 @@ impl Drop for UserspaceRelayBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{FrameIoError, read_frame};
 
     fn connect_and_register(sock: &Path, slot_id: u8) -> UnixStream {
         let mut s = UnixStream::connect(sock).expect("connect");

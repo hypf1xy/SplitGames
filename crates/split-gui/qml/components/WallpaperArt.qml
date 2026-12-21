@@ -64,7 +64,7 @@ Item {
                 + "<line x1='1594' y1='60' x2='1594' y2='1080' stroke='url(#v2)' stroke-width='1.2'/>"
                 + "<line x1='1184' y1='1080' x2='1920' y2='384' stroke='url(#diag)' stroke-width='1.35'/>"
                 + "</svg>"
-            return Qt.url("data:image/svg+xml;utf8," + svg)
+            return Qt.url("data:image/svg+xml;utf8," + encodeURIComponent(svg))
         }
         opacity: art.darkMode ? 0.94 : 0.14
     }

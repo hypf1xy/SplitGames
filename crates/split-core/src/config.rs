@@ -320,6 +320,59 @@ pub fn load_all_games(paths: &SplitPaths) -> Result<Vec<(String, GameConfig)>, L
     Ok(out)
 }
 
+/// Tek bozuk JSON dosyasi tum kutuphaneyi bosaltmadan yukleme yapar.
+pub fn load_all_games_with_warnings(paths: &SplitPaths) -> (Vec<(String, GameConfig)>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    let dir = paths.games_dir();
+    if !dir.is_dir() {
+        return (out, warnings);
+    }
+    let rd = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            warnings.push(format!("Cannot read {}: {e}", dir.display()));
+            return (out, warnings);
+        }
+    };
+    for entry in rd {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                warnings.push(format!("Dir entry error in {}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") || !path.is_file() {
+            continue;
+        }
+        let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !valid_slug(slug) {
+            continue;
+        }
+        let raw = match fs::read(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                warnings.push(format!("Cannot read {}: {e}", path.display()));
+                continue;
+            }
+        };
+        match serde_json::from_slice::<GameConfig>(&raw) {
+            Ok(cfg) => out.push((slug.to_string(), cfg)),
+            Err(e) => warnings.push(format!("Corrupt game JSON {} skipped: {e}", path.display())),
+        }
+    }
+    out.sort_by(|a, b| {
+        a.1.display_name(&a.0)
+            .to_lowercase()
+            .cmp(&b.1.display_name(&b.0).to_lowercase())
+    });
+    (out, warnings)
+}
+
 pub fn load_pad_order(paths: &SplitPaths) -> Result<PadOrder, LoadError> {
     let fp = paths.pad_order_json();
     if !fp.is_file() {
@@ -619,6 +672,8 @@ impl UiConfig {
                 .into_iter()
                 .filter_map(|(k, v)| match v {
                     Value::String(s) => Some((k, s)),
+                    Value::Bool(b) => Some((k, if b { "1" } else { "0" }.to_string())),
+                    Value::Number(n) => Some((k, n.to_string())),
                     _ => None,
                 })
                 .collect();

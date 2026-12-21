@@ -227,6 +227,32 @@ pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
     Ok(sha256_hex(&bytes))
 }
 
+/// Her iki dosya da okunabilip eslesirse true; okuma hatasinda false (overlay DLL silinmez).
+pub(crate) fn files_match_sha256(a: &Path, b: &Path) -> bool {
+    matches!(
+        (file_sha256(a), file_sha256(b)),
+        (Ok(ref ha), Ok(ref hb)) if ha == hb
+    )
+}
+
+/// Kaynak okunamiyorsa kopyalamayi iptal eder; hedef okunamiyorsa uyarip yeniler.
+pub(crate) fn should_copy_sha256(src: &Path, dst: &Path) -> bool {
+    let hs = match file_sha256(src) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[sha256] WARN: {e}; skipping copy");
+            return false;
+        }
+    };
+    match file_sha256(dst) {
+        Ok(hd) => hs != hd,
+        Err(e) => {
+            eprintln!("[sha256] WARN: {e}; refreshing from source");
+            true
+        }
+    }
+}
+
 fn is_ue_root(d: &Path) -> bool {
     d.join("Engine/Binaries").is_dir() || d.join("Engine/Content").is_dir()
 }
@@ -392,16 +418,25 @@ pub(crate) fn find_nucleus_eos_dll(
         cands: &mut Vec<PathBuf>,
         skipped: &mut Vec<PathBuf>,
     ) {
+        let depth = cur.strip_prefix(sr).map(|p| p.components().count()).unwrap_or(0);
+        if depth > MAX_WALK_DEPTH {
+            return;
+        }
         let Ok(rd) = fs::read_dir(cur) else { return };
         for entry in rd.flatten() {
             let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
             let nm = entry.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
+            if ft.is_dir() {
                 if is_gb_root && cur == sr && (nm == "nucleus" || nm.contains(".bak.")) {
                     continue;
                 }
                 walk(sr, is_gb_root, &p, target, is_linux, cands, skipped);
-            } else if nm.eq_ignore_ascii_case(target) {
+            } else if ft.is_file() && nm.eq_ignore_ascii_case(target) {
                 if is_valid_eos_bin(&p, is_linux) {
                     cands.push(p);
                 } else {
@@ -412,7 +447,7 @@ pub(crate) fn find_nucleus_eos_dll(
     }
 
     for sr in &roots {
-        if !sr.is_dir() {
+        if !is_real_dir(sr) {
             continue;
         }
         walk(
@@ -1434,45 +1469,65 @@ fn write_steam_settings(
     Ok(())
 }
 
+const MAX_WALK_DEPTH: usize = 10;
+
+pub(crate) fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+}
+
 fn find_files_matching(root: &Path, pred: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    fn rec(dir: &Path, pred: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
+    fn rec(dir: &Path, depth: usize, pred: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
+        if depth > MAX_WALK_DEPTH {
+            return;
+        }
         let Ok(rd) = fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_dir() {
-                rec(&p, pred, out);
-            } else if let Some(nm) = p.file_name().and_then(|n| n.to_str())
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                rec(&p, depth + 1, pred, out);
+            } else if ft.is_file()
+                && let Some(nm) = p.file_name().and_then(|n| n.to_str())
                 && pred(&nm.to_lowercase())
             {
                 out.push(p);
             }
         }
     }
-    if root.is_dir() {
-        rec(root, pred, &mut out);
+    if is_real_dir(root) {
+        rec(root, 0, pred, &mut out);
     }
     out.sort();
     out
 }
 
 fn remove_steam_settings_dirs(root: &Path) {
-    fn rec(dir: &Path) {
+    fn rec(dir: &Path, depth: usize) {
+        if depth > MAX_WALK_DEPTH {
+            return;
+        }
         let Ok(rd) = fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let p = e.path();
-            if !p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            let ft = meta.file_type();
+            if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
             if p.file_name().and_then(|n| n.to_str()) == Some("steam_settings") {
                 let _ = fs::remove_dir_all(&p);
             } else {
-                rec(&p);
+                rec(&p, depth + 1);
             }
         }
     }
-    if root.is_dir() {
-        rec(root);
+    if is_real_dir(root) {
+        rec(root, 0);
     }
 }
 
@@ -2487,7 +2542,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                     .as_ref()
                     .filter(|p| p.is_file())
                     .is_some_and(|op| {
-                        file_sha256(&se).ok() == file_sha256(op).ok()
+                        files_match_sha256(&se, op)
                     });
                 if matches_orig {
                     eos_stats.push("matches game file (skipped)");
@@ -2674,7 +2729,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                 let matches = orig_g_file
                     .as_ref()
                     .filter(|p| p.is_file())
-                    .is_some_and(|op| file_sha256(&sg).ok() == file_sha256(op).ok());
+                    .is_some_and(|op| files_match_sha256(&sg, op));
                 if matches {
                     gal_stats.push("matches game file (skipped)");
                     if ovl_g_file.is_file() {

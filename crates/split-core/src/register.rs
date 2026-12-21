@@ -152,13 +152,7 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
             params![title, "", lslug, "Linux", "linux", "", 1i64, ts, cp, 0i64, 0i64, 0i64, 0.0f64],
         )
         .map_err(|e| e.to_string())?;
-        let id: i64 = con
-            .query_row(
-                "SELECT id FROM games WHERE slug = ?1",
-                params![lslug],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
+        let id: i64 = con.last_insert_rowid();
         (id, cp)
     };
 
@@ -181,9 +175,17 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
     let desk = [
         "[Desktop Entry]".to_string(),
         "Type=Application".to_string(),
-        format!("Name={title}"),
+        format!("Name={}", title.replace(['\r', '\n'], " ")),
         "Comment=Split-Screen (split-run)".to_string(),
-        format!("Exec={rb} {q_slug}"),
+        format!(
+            "Exec=\"{}\" {q_slug}",
+            rb.to_string()
+                .replace('\\', "\\\\\\\\")
+                .replace('"', "\\\\\"")
+                .replace('$', "\\\\$")
+                .replace('`', "\\\\`")
+                .replace('%', "%%")
+        ),
         format!("Icon={icon}"),
         "Terminal=false".to_string(),
         "StartupNotify=false".to_string(),

@@ -110,7 +110,7 @@ jobs:
             printf '%s\n' "$QML_FILTERED" >&2
             exit 1
           fi
-          if [ "$QML_RC" -ne 0 ] && ! grep -q 'is listed as component in .*qmldir but does not exist|not declared as singleton in qmldir' "$QML_OUT"; then
+          if [ "$QML_RC" -ne 0 ] && ! grep -qE 'is listed as component in .*qmldir but does not exist|not declared as singleton in qmldir' "$QML_OUT"; then
             cat "$QML_OUT" >&2
             exit "$QML_RC"
           fi

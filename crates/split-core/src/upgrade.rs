@@ -1,7 +1,7 @@
 //! `split-upgrade` implementation: safe Goldberg/AppImage upgrades with rollback,
 //! SHA256 DLL/SO sync, EOS/Galaxy/Goldberg config sync, steamuser symlink fix, backup pruning.
 
-use crate::add::{detect_binary, file_sha256, find_nucleus_eos_dll, is_valid_eos_bin, update_configs_main_file};
+use crate::add::{detect_binary, files_match_sha256, find_nucleus_eos_dll, is_real_dir, is_valid_eos_bin, should_copy_sha256, update_configs_main_file};
 use crate::archive::safe_extract_archive;
 use crate::atomic::unix_timestamp;
 use crate::emu_cfg::walk_find_ci;
@@ -46,21 +46,30 @@ fn is_running_or_mounted(base: &Path, slug: &str) -> bool {
 
 fn find_files_pred(root: &Path, pred: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    fn rec(dir: &Path, pred: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
+    fn rec(dir: &Path, depth: usize, pred: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
+        if depth > 10 {
+            return;
+        }
         let Ok(rd) = fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_dir() {
-                rec(&p, pred, out);
-            } else if let Some(nm) = p.file_name().and_then(|n| n.to_str())
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                rec(&p, depth + 1, pred, out);
+            } else if ft.is_file()
+                && let Some(nm) = p.file_name().and_then(|n| n.to_str())
                 && pred(&nm.to_lowercase())
             {
                 out.push(p);
             }
         }
     }
-    if root.is_dir() {
-        rec(root, pred, &mut out);
+    if is_real_dir(root) {
+        rec(root, 0, pred, &mut out);
     }
     out.sort();
     out
@@ -83,9 +92,15 @@ fn find_gameroot_eos(root: &Path, is_native: bool) -> Vec<PathBuf> {
         let Ok(rd) = fs::read_dir(cur) else { return };
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 rec(root, &p, is_native, hits);
-            } else if let Some(nm) = p.file_name().and_then(|n| n.to_str()) {
+            } else if ft.is_file()
+                && let Some(nm) = p.file_name().and_then(|n| n.to_str()) {
                 let low = nm.to_lowercase();
                 let matched = if is_native {
                     low.starts_with("libeossdk-linux") && low.ends_with("-shipping.so")
@@ -565,7 +580,7 @@ fn upgrade_game(
                 let dn = sop.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let (_, sa) = detect_binary(&sop);
                 let src_so = gb_ld.join(sa).join("libsteam_api.so");
-                if src_so.is_file() && file_sha256(&src_so).ok() != file_sha256(&sop).ok() {
+                if src_so.is_file() && should_copy_sha256(&src_so, &sop) {
                     let _ = fs::copy(&src_so, &sop);
                     changes.push(format!("SO:{dn}"));
                 }
@@ -584,7 +599,7 @@ fn upgrade_game(
                     .join(wv)
                     .join(if is64 { "x64" } else { "x86" })
                     .join(&dn);
-                if src_dll.is_file() && file_sha256(&src_dll).ok() != file_sha256(&dllp).ok() {
+                if src_dll.is_file() && should_copy_sha256(&src_dll, &dllp) {
                     let _ = fs::copy(&src_dll, &dllp);
                     changes.push(format!("DLL:{dn}"));
                 }
@@ -620,7 +635,7 @@ fn upgrade_game(
             {
                 if let Some(sa) = scp.parent().and_then(Path::file_name).and_then(|n| n.to_str()) {
                     let src_sc = gb_ld.join(sa).join("steamclient.so");
-                    if src_sc.is_file() && file_sha256(&src_sc).ok() != file_sha256(&scp).ok() {
+                    if src_sc.is_file() && should_copy_sha256(&src_sc, &scp) {
                         let _ = fs::copy(&src_sc, &scp);
                         changes.push(format!("SC:{sa}"));
                     }
@@ -675,12 +690,12 @@ fn upgrade_game(
                 } else {
                     gr_path.join(&rel_e)
                 };
-                if orig_e.is_file() && file_sha256(&orig_e).ok() == file_sha256(&src_e).ok() {
+                if orig_e.is_file() && files_match_sha256(&orig_e, &src_e) {
                     if edll.is_file() {
                         let _ = fs::remove_file(&edll);
                         changes.push(format!("EOS-dedup:{dn}"));
                     }
-                } else if !edll.is_file() || file_sha256(&src_e).ok() != file_sha256(&edll).ok() {
+                } else if !edll.is_file() || should_copy_sha256(&src_e, &edll) {
                     if let Some(p) = edll.parent() {
                         let _ = fs::create_dir_all(p);
                     }
@@ -1060,18 +1075,8 @@ pub fn cli_main(args: &[String]) -> i32 {
             println!("ERROR: Active game detected ({live:?}); network not restarted. Run split-stop first.");
             return 1;
         }
-        println!("[split-upgrade] Restarting split-net and split-lan-relay...");
-        let st = Command::new("sudo")
-            .args([
-                "systemctl",
-                "restart",
-                "split-net.service",
-                "split-lan-relay.service",
-            ])
-            .status();
-        if !st.is_ok_and(|s| s.success()) {
-            return 1;
-        }
+        println!("[split-upgrade] NOTE: split-cli does not execute sudo directly.");
+        println!("[split-upgrade] Run manually: ./install.sh --with-net && sudo systemctl restart split-net.service split-lan-relay.service");
     }
 
     let explicit = !targets.is_empty();

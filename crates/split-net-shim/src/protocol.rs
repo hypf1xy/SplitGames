@@ -167,6 +167,126 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<RelayFrame>, FrameIo
     }))
 }
 
+#[derive(Debug)]
+pub enum ReadStatus {
+    Frame(RelayFrame),
+    WouldBlock,
+    Eof,
+}
+
+/// Durumlu cerceve okuyucu: header veya payload ortasinda WouldBlock/TimedOut gelirse
+/// okunan byte'lari kaybetmeden bir sonraki cagirda kaldigi yerden devam eder.
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    header: [u8; HEADER_LEN],
+    hdr_pos: usize,
+    payload: Vec<u8>,
+    payload_pos: usize,
+    pending_msg: Option<(MsgType, usize)>,
+}
+
+impl FrameReader {
+    fn reset(&mut self) {
+        self.hdr_pos = 0;
+        self.payload.clear();
+        self.payload_pos = 0;
+        self.pending_msg = None;
+    }
+
+    pub fn poll_frame<R: Read>(&mut self, reader: &mut R) -> Result<ReadStatus, FrameIoError> {
+        while self.hdr_pos < HEADER_LEN {
+            match reader.read(&mut self.header[self.hdr_pos..]) {
+                Ok(0) => {
+                    if self.hdr_pos == 0 {
+                        return Ok(ReadStatus::Eof);
+                    }
+                    let got = self.hdr_pos;
+                    self.reset();
+                    return Err(FrameIoError::Protocol(ProtocolError::TruncatedHeader(got)));
+                }
+                Ok(n) => self.hdr_pos += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                {
+                    return Ok(ReadStatus::WouldBlock);
+                }
+                Err(e) => {
+                    self.reset();
+                    return Err(FrameIoError::Io(e));
+                }
+            }
+        }
+
+        let (msg_type, payload_len) = match self.pending_msg {
+            Some(v) => v,
+            None => {
+                if self.header[0] != PROTO_VERSION {
+                    let v = self.header[0];
+                    self.reset();
+                    return Err(FrameIoError::Protocol(ProtocolError::UnsupportedVersion(v)));
+                }
+                let msg_type = match MsgType::try_from(self.header[1]) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.reset();
+                        return Err(e.into());
+                    }
+                };
+                let payload_len = u16::from_be_bytes([self.header[12], self.header[13]]) as usize;
+                if payload_len > MAX_PAYLOAD_LEN {
+                    self.reset();
+                    return Err(FrameIoError::Protocol(ProtocolError::PayloadTooLarge(
+                        payload_len,
+                    )));
+                }
+                self.payload.resize(payload_len, 0);
+                self.payload_pos = 0;
+                self.pending_msg = Some((msg_type, payload_len));
+                (msg_type, payload_len)
+            }
+        };
+
+        while self.payload_pos < payload_len {
+            match reader.read(&mut self.payload[self.payload_pos..payload_len]) {
+                Ok(0) => {
+                    self.reset();
+                    return Err(FrameIoError::Io(io::Error::from(
+                        io::ErrorKind::UnexpectedEof,
+                    )));
+                }
+                Ok(n) => self.payload_pos += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                {
+                    return Ok(ReadStatus::WouldBlock);
+                }
+                Err(e) => {
+                    self.reset();
+                    return Err(FrameIoError::Io(e));
+                }
+            }
+        }
+
+        let frame = RelayFrame {
+            msg_type,
+            slot_id: self.header[2],
+            dst_ipv4: [
+                self.header[4],
+                self.header[5],
+                self.header[6],
+                self.header[7],
+            ],
+            dst_port: u16::from_be_bytes([self.header[8], self.header[9]]),
+            src_port: u16::from_be_bytes([self.header[10], self.header[11]]),
+            payload: std::mem::take(&mut self.payload),
+        };
+        self.reset();
+        Ok(ReadStatus::Frame(frame))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -28,7 +28,29 @@ pub fn spawn_cli(
             .set_status_message(QString::from(start_label.as_str()));
     });
 
+    struct ActiveGuard {
+        counter: Arc<AtomicI32>,
+        released: bool,
+    }
+    impl ActiveGuard {
+        fn release(&mut self) -> i32 {
+            self.released = true;
+            self.counter.fetch_sub(1, Ordering::AcqRel) - 1
+        }
+    }
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            if !self.released {
+                self.counter.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
     thread::spawn(move || {
+        let mut active_guard = ActiveGuard {
+            counter: active_counter,
+            released: false,
+        };
         let mut command = Command::new(&cmd[0]);
         if cmd.len() > 1 {
             command.args(&cmd[1..]);
@@ -76,7 +98,7 @@ pub fn spawn_cli(
             }
         };
 
-        let left = active_counter.fetch_sub(1, Ordering::AcqRel) - 1;
+        let left = active_guard.release();
         let fin_line = format!("[{label}] finished (code={code})");
         let st_msg = if code == 0 {
             format!("{label} done.")
@@ -96,17 +118,41 @@ pub fn spawn_cli(
 }
 
 fn pipe_lines<R: Read>(reader: R, label: String, qt_thread: CxxQtThread<qobject::SplitApp>) {
+    const MAX_LINE_BYTES: usize = 64 * 1024;
     let mut br = BufReader::new(reader);
     let mut buf = Vec::with_capacity(512);
     loop {
         buf.clear();
-        match br.read_until(b'\n', &mut buf) {
+        match br
+            .by_ref()
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+        {
             Ok(0) | Err(_) => break,
             Ok(_) => {
+                let truncated = buf.len() > MAX_LINE_BYTES && !buf.ends_with(b"\n");
+                if truncated {
+                    buf.truncate(MAX_LINE_BYTES);
+                    while let Ok(avail) = br.fill_buf() {
+                        if avail.is_empty() {
+                            break;
+                        }
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            br.consume(pos + 1);
+                            break;
+                        }
+                        let len = avail.len();
+                        br.consume(len);
+                    }
+                }
                 let s = String::from_utf8_lossy(&buf);
                 let trimmed = s.trim_end_matches(['\r', '\n']);
                 if !trimmed.is_empty() {
-                    let line = format!("[{label}] {trimmed}");
+                    let line = if truncated {
+                        format!("[{label}] {trimmed} ... [truncated]")
+                    } else {
+                        format!("[{label}] {trimmed}")
+                    };
                     let _ = qt_thread.queue(move |mut q| {
                         q.as_mut()
                             .append_gui_log_line(&QString::from(line.as_str()));

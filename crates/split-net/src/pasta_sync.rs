@@ -1,6 +1,6 @@
 //! Race-free `bwrap` (`--unshare-user --unshare-net --block-fd --info-fd`) + `pasta` helpers.
 //!
-//! Verified against `passt(1)` (2026-09+ `--no-pidns`) and `bwrap --info-fd` JSON format.
+//! Note: `passt(1)` forbids `--no-pidns` together with `--netns` or a target PID.
 
 use serde_json::Value;
 use std::fmt;
@@ -30,7 +30,7 @@ impl PastaAttachConfig {
             dns_forward: DEFAULT_PASTA_DNS_FORWARD.to_owned(),
             pasta_pid_file,
             no_map_gw: true,
-            no_pidns: true,
+            no_pidns: false,
         }
     }
 }
@@ -42,6 +42,7 @@ pub enum PastaSyncError {
     InvalidChildPid(String),
     InvalidDnsForward(String),
     InvalidPidFile(String),
+    IncompatibleNoPidns,
 }
 
 impl fmt::Display for PastaSyncError {
@@ -52,6 +53,7 @@ impl fmt::Display for PastaSyncError {
             Self::InvalidChildPid(v) => write!(f, "gecersiz child-pid degeri: {v}"),
             Self::InvalidDnsForward(v) => write!(f, "gecersiz --dns-forward IP adresi: {v}"),
             Self::InvalidPidFile(v) => write!(f, "gecersiz --pid dosya yolu: {v}"),
+            Self::IncompatibleNoPidns => f.write_str("--no-pidns --netns veya hedef PID ile birlikte kullanilamaz"),
         }
     }
 }
@@ -109,7 +111,7 @@ pub fn build_pasta_attach_args(cfg: &PastaAttachConfig) -> Result<Vec<String>, P
         args.push("--no-map-gw".to_owned());
     }
     if cfg.no_pidns {
-        args.push("--no-pidns".to_owned());
+        return Err(PastaSyncError::IncompatibleNoPidns);
     }
     args.extend([
         "--pid".to_owned(),
@@ -161,7 +163,6 @@ mod tests {
                 "--dns-forward",
                 "169.254.1.1",
                 "--no-map-gw",
-                "--no-pidns",
                 "--pid",
                 "/run/user/1000/pasta-1.pid",
                 "--userns",
@@ -198,6 +199,13 @@ mod tests {
         assert!(matches!(
             build_pasta_attach_args(&cfg),
             Err(PastaSyncError::InvalidPidFile(_))
+        ));
+
+        cfg.pasta_pid_file = PathBuf::from("/run/user/1000/p.pid");
+        cfg.no_pidns = true;
+        assert!(matches!(
+            build_pasta_attach_args(&cfg),
+            Err(PastaSyncError::IncompatibleNoPidns)
         ));
     }
 

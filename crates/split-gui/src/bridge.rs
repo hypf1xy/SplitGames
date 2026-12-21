@@ -352,7 +352,7 @@ use cxx_qt_lib::{QString, QStringList};
 use ksni::blocking::Handle as TrayHandle;
 use serde_json::{Map, Value, json};
 use split_core::atomic::save_game_json;
-use split_core::config::{GameConfig, UiConfig, load_all_games};
+use split_core::config::{GameConfig, UiConfig, load_all_games_with_warnings};
 use split_core::layout::{MonitorRect, compute_layout};
 use split_core::paths::SplitPaths;
 use split_core::status::{
@@ -648,7 +648,10 @@ impl qobject::SplitApp {
             gp.reset_retry();
         }
         let monitors = get_monitors();
-        let games = load_all_games(&paths).unwrap_or_default();
+        let (games, load_warns) = load_all_games_with_warnings(&paths);
+        for w in &load_warns {
+            eprintln!("[split-gui] WARN: {w}");
+        }
         let pads = get_pads(&paths);
         let profiles = get_profiles_info(&paths);
         let runners = list_proton_runners(&paths);
@@ -2577,18 +2580,41 @@ impl qobject::SplitApp {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let check_env_key = |k: &str| -> bool {
+            const BLOCKED_PREFIXES: &[&str] = &[
+                "LD_", "PYTHON", "BASH_", "PERL", "RUBY", "NODE_OPTIONS",
+                "JAVA_TOOL_OPTIONS", "SPLIT_GAMESCOPE_BIN", "SPLIT_BWRAP_BIN", "SPLIT_NETEXEC",
+            ];
+            const BLOCKED_KEYS: &[&str] = &[
+                "PATH", "ENV", "IFS", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                "XDG_RUNTIME_DIR", "SHELL", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+            ];
+            !k.is_empty()
+                && !k.starts_with(|c: char| c.is_ascii_digit())
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !BLOCKED_KEYS.contains(&k)
+                && !BLOCKED_PREFIXES.iter().any(|p| k.starts_with(p))
+        };
         for (ek, ev) in &recipe.env {
             let k = ek.trim();
-            if !k.is_empty() && !k.contains('\0') && !ev.contains('\0') {
-                env_obj.insert(k.to_owned(), Value::String(ev.clone()));
+            if k.is_empty() || k.contains('\0') || ev.contains('\0') {
+                continue;
             }
+            if !check_env_key(k) {
+                return QString::from(json!({"err": format!("Disallowed env key in recipe: {k}")}).to_string().as_str());
+            }
+            env_obj.insert(k.to_owned(), Value::String(ev.clone()));
         }
         if let Some(cv) = chosen_var {
             for (ek, ev) in &cv.env {
                 let k = ek.trim();
-                if !k.is_empty() && !k.contains('\0') && !ev.contains('\0') {
-                    env_obj.insert(k.to_owned(), Value::String(ev.clone()));
+                if k.is_empty() || k.contains('\0') || ev.contains('\0') {
+                    continue;
                 }
+                if !check_env_key(k) {
+                    return QString::from(json!({"err": format!("Disallowed env key in recipe variant: {k}")}).to_string().as_str());
+                }
+                env_obj.insert(k.to_owned(), Value::String(ev.clone()));
             }
         }
         map.insert("env".into(), Value::Object(env_obj));
@@ -2613,11 +2639,16 @@ impl qobject::SplitApp {
             });
             let mut hbytes = serde_json::to_vec_pretty(&handler).unwrap_or_default();
             hbytes.push(b'\n');
-            if let Err(e) = split_core::atomic::atomic_write_bytes(
-                &paths.handlers_dir().join(format!("{sg}.json")),
-                &hbytes,
-                0o644,
-            ) {
+            let handler_path = paths.handlers_dir().join(format!("{sg}.json"));
+            if handler_path.is_file() {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let bak = paths.handlers_dir().join(format!("{sg}.json.bak.{ts}"));
+                let _ = std::fs::copy(&handler_path, &bak);
+            }
+            if let Err(e) = split_core::atomic::atomic_write_bytes(&handler_path, &hbytes, 0o644) {
                 return QString::from(json!({"err": e.to_string()}).to_string().as_str());
             }
         }

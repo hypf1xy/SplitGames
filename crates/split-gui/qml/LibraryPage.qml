@@ -21,6 +21,7 @@ Item {
     property bool moreOpen: false
     property bool drawerOpen: false
     property string lastSlug: ""
+    property string cfgNetBackend: "none"
     property int cfgFps: 0
     property bool cfgNoOverlay: false
     property string cfgGbMode: "none"
@@ -48,20 +49,9 @@ Item {
     GameListModel { id: filteredGamesModel }
     function syncFiltered() { filteredGamesModel.syncFromStore() }
 
-    function syncControlsFromSelected() {
-        const row = lib.selectedRow
-        if (row < 0) return
-        const sg = lib.gameModel.slugAt(row)
-        if (sg === lastSlug) return
-        lastSlug = sg
-        selPlayers = lib.gameModel.playersAt(row) || 2
-        selVert = lib.gameModel.vertical2pAt(row)
-        selForceSplit = lib.gameModel.singleMonitorSplitAt(row)
-        selGamescope = lib.backend.defaultUseGamescope
-        selNetns = lib.gameModel.netnsAt(row)
-
-        // Read compact summary metadata (FPS Limit / Save mode / Emulator tag)
-        cfgFps = 0; cfgNoOverlay = false; cfgGbMode = "none"; cfgEosMode = "none"
+    function refreshSelectedMeta(sg) {
+        if (!sg) return
+        cfgFps = 0; cfgNoOverlay = false; cfgGbMode = "none"; cfgEosMode = "none"; cfgNetBackend = "none"
         try {
             const d = JSON.parse(lib.backend.loadGameJson(sg) || "{}")
             if (d && typeof d === "object") {
@@ -69,8 +59,27 @@ Item {
                 cfgNoOverlay = !!d.no_overlay
                 cfgGbMode = String(d.goldberg_mode || "none")
                 cfgEosMode = String(d.eos_mode || "none")
+                cfgNetBackend = String(d.net_backend || "none").toLowerCase()
             }
         } catch (e) {}
+    }
+
+    onMonitorsChanged: if (selMon > monitors.length) selMon = 0
+
+    function syncControlsFromSelected() {
+        const row = lib.selectedRow
+        if (row < 0) return
+        const sg = lib.gameModel.slugAt(row)
+        if (sg === lastSlug) return
+        lastSlug = sg
+        selMon = 0
+        selPlayers = lib.gameModel.playersAt(row) || 2
+        selVert = lib.gameModel.vertical2pAt(row)
+        selForceSplit = lib.gameModel.singleMonitorSplitAt(row)
+        selGamescope = lib.backend.defaultUseGamescope
+        selNetns = lib.gameModel.netnsAt(row)
+
+        refreshSelectedMeta(sg)
 
         lib.clearPickRequested()
         lib.backend.updatePreview(selPlayers, selVert, selForceSplit)
@@ -419,14 +428,6 @@ Item {
                             border.color: Theme.border
                             clip: true
 
-                            readonly property string thumbUrl: {
-                                if (lib.selectedRow < 0) return ""
-                                try {
-                                    // Retrieve artwork via hidden helper or keep initial fallback
-                                    return ""
-                                } catch (e) { return "" }
-                            }
-
                             SgIcon {
                                 anchors.centerIn: parent
                                 name: "gamepad"
@@ -572,7 +573,7 @@ Item {
                                 Text { text: I18n.t("lib.network"); color: Theme.textMuted; font.pixelSize: Theme.fontMd }
                                 Item { Layout.fillWidth: true }
                                 Text {
-                                    text: lib.selNetns ? I18n.t("lib.network_netns") : I18n.t("lib.network_userspace")
+                                    text: lib.selNetns ? I18n.t("lib.network_netns") : (lib.cfgNetBackend === "none" ? I18n.t("lib.network_host") : I18n.t("lib.network_userspace"))
                                     color: lib.selNetns ? Theme.accent : Theme.text
                                     font.pixelSize: Theme.fontMd
                                     font.weight: Font.Medium

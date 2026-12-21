@@ -271,26 +271,93 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
         let f = File::open(archive_path).map_err(|e| e.to_string())?;
         return safe_extract_tar_reader(MultiGzDecoder::new(f), &dst_real);
     }
+    if low.ends_with(".tar.zst") || low.ends_with(".tzst") {
+        let f = File::open(archive_path).map_err(|e| e.to_string())?;
+        let mut dec = zstd::stream::read::Decoder::new(f)
+            .map_err(|e| format!("zstd init failed: {e}"))?;
+        dec.window_log_max(27)
+            .map_err(|e| format!("zstd window_log_max failed: {e}"))?;
+        return safe_extract_tar_reader(dec, &dst_real);
+    }
+
+    const ARCHIVE_MAX_ENTRIES: usize = 50_000;
+    const ARCHIVE_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    const ARCHIVE_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
     let is_tar_ext = low.ends_with(".tar.bz2")
         || low.ends_with(".tbz2")
         || low.ends_with(".tar.xz")
-        || low.ends_with(".txz")
-        || low.ends_with(".tar.zst");
+        || low.ends_with(".txz");
 
     let check_names = |names: &[String]| -> Result<(), String> {
+        if names.len() > ARCHIVE_MAX_ENTRIES {
+            return Err("Archive exceeds maximum entry count".to_string());
+        }
         for nm in names {
             validate_rel_path(nm)?;
         }
         Ok(())
     };
 
-    if is_tar_ext && let Some(tool) = which("bsdtar").or_else(|| which("tar")) {
-        let ls = run_with_timeout(
-            Command::new(&tool).arg("-tf").arg(archive_path),
-            Duration::from_secs(60),
-        )
-        .ok_or_else(|| format!("{} -tf failed or timed out", tool.display()))?;
+    let check_tar_tvf = |tool: &Path| -> Result<(), String> {
+        let mut cmd = Command::new(tool);
+        cmd.arg("-tvf");
+        if tool.file_name().and_then(|n| n.to_str()) == Some("tar") {
+            cmd.arg("--force-local");
+        }
+        cmd.arg(archive_path);
+        let tv = run_with_timeout(&mut cmd, Duration::from_secs(60))
+            .ok_or_else(|| format!("{} -tvf failed or timed out", tool.display()))?;
+        if !tv.status.success() {
+            return Err(format!(
+                "{} verbose listing failed: {}",
+                tool.display(),
+                String::from_utf8_lossy(&tv.stderr).trim()
+            ));
+        }
+        let txt = String::from_utf8_lossy(&tv.stdout);
+        let mut count = 0usize;
+        let mut total = 0u64;
+        for line in txt.lines() {
+            let Some(first) = line.chars().next() else { continue };
+            if first != '-' && first != 'd' {
+                return Err(format!("Unsafe archive entry mode refused: {line}"));
+            }
+            if line.contains(" -> ") || line.contains(" link to ") {
+                return Err(format!("Archive link entry refused: {line}"));
+            }
+            count += 1;
+            if count > ARCHIVE_MAX_ENTRIES {
+                return Err("Archive exceeds maximum entry count".to_string());
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            let sz = toks
+                .get(2)
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| toks.get(4).and_then(|s| s.parse::<u64>().ok()))
+                .unwrap_or(0);
+            if sz > ARCHIVE_MAX_FILE_BYTES {
+                return Err(format!("Archive entry too large: {sz} bytes"));
+            }
+            total = total
+                .checked_add(sz)
+                .ok_or_else(|| "Archive total size overflow".to_string())?;
+            if total > ARCHIVE_MAX_TOTAL_BYTES {
+                return Err("Archive exceeds maximum total size".to_string());
+            }
+        }
+        Ok(())
+    };
+
+    let extract_with_tar_tool = |tool: &Path| -> Result<(), String> {
+        let mut lcmd = Command::new(tool);
+        lcmd.arg("-tf");
+        if tool.file_name().and_then(|n| n.to_str()) == Some("tar") {
+            lcmd.arg("--force-local");
+        }
+        lcmd.arg(archive_path);
+        let ls = run_with_timeout(&mut lcmd, Duration::from_secs(60))
+            .ok_or_else(|| format!("{} -tf failed or timed out", tool.display()))?;
         if !ls.status.success() {
             return Err(format!(
                 "{} listing failed: {}",
@@ -303,11 +370,19 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
             .map(str::to_string)
             .collect();
         check_names(&names)?;
-        let ex = run_with_timeout(
-            Command::new(&tool).arg("-xf").arg(archive_path).arg("-C").arg(&dst_real),
-            Duration::from_secs(180),
-        )
-        .ok_or_else(|| format!("{} -xf failed or timed out", tool.display()))?;
+        check_tar_tvf(tool)?;
+
+        let mut ecmd = Command::new(tool);
+        ecmd.arg("-xf");
+        if tool.file_name().and_then(|n| n.to_str()) == Some("tar") {
+            ecmd.arg("--force-local");
+        }
+        ecmd.arg(archive_path)
+            .arg("-C")
+            .arg(&dst_real)
+            .args(["--no-same-permissions", "--no-same-owner"]);
+        let ex = run_with_timeout(&mut ecmd, Duration::from_secs(180))
+            .ok_or_else(|| format!("{} -xf failed or timed out", tool.display()))?;
         if !ex.status.success() {
             return Err(format!(
                 "{} extraction failed: {}",
@@ -315,9 +390,14 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
                 String::from_utf8_lossy(&ex.stderr).trim()
             ));
         }
+        Ok(())
+    };
+
+    if is_tar_ext && let Some(tool) = which("bsdtar").or_else(|| which("tar")) {
+        extract_with_tar_tool(&tool)?;
     } else if !is_tar_ext && let Some(z7) = which("7z") {
         let ls = run_with_timeout(
-            Command::new(&z7).args(["l", "-slt"]).arg(archive_path),
+            Command::new(&z7).args(["l", "-slt", "-ba", "--"]).arg(archive_path),
             Duration::from_secs(60),
         )
         .ok_or_else(|| "7z listing timed out".to_string())?;
@@ -327,15 +407,66 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
                 String::from_utf8_lossy(&ls.stderr).trim()
             ));
         }
-        let names: Vec<String> = String::from_utf8_lossy(&ls.stdout)
-            .lines()
-            .filter_map(|ln| ln.strip_prefix("Path = ").map(str::to_string))
-            .skip(1)
-            .collect();
-        check_names(&names)?;
+        let txt = String::from_utf8_lossy(&ls.stdout);
+        let mut count = 0usize;
+        let mut total = 0u64;
+        for block in txt.split("\n\n") {
+            let block = block.trim_matches('\r').trim();
+            if block.is_empty() {
+                continue;
+            }
+            let mut seen_path = false;
+            let mut path_val = "";
+            let mut sz_val = 0u64;
+            for raw_ln in block.lines() {
+                let ln = raw_ln.trim_end_matches('\r');
+                let Some((k, v)) = ln.split_once(" = ") else {
+                    return Err(format!("Unexpected 7z -slt line refused: {ln}"));
+                };
+                match k {
+                    "Path" => {
+                        if seen_path {
+                            return Err("Duplicate Path = field in 7z listing".to_string());
+                        }
+                        seen_path = true;
+                        path_val = v;
+                    }
+                    "Size" => {
+                        sz_val = v.parse::<u64>().map_err(|_| "Invalid 7z entry Size".to_string())?;
+                    }
+                    "Symbolic Link" if !v.is_empty() => {
+                        return Err(format!("7z symlink refused: {path_val}"));
+                    }
+                    "Attributes" if v.contains('l') || v.contains('L') => {
+                        return Err(format!("7z link/reparse attribute refused: {path_val}"));
+                    }
+                    "Mode" if v.starts_with(['l', 'c', 'b', 'p']) => {
+                        return Err(format!("7z special entry mode refused: {path_val}"));
+                    }
+                    _ => {}
+                }
+            }
+            if !seen_path {
+                return Err("7z listing block missing Path = field".to_string());
+            }
+            validate_rel_path(path_val)?;
+            count += 1;
+            if count > ARCHIVE_MAX_ENTRIES {
+                return Err("7z archive exceeds maximum entry count".to_string());
+            }
+            if sz_val > ARCHIVE_MAX_FILE_BYTES {
+                return Err(format!("7z entry too large: {sz_val} bytes"));
+            }
+            total = total
+                .checked_add(sz_val)
+                .ok_or_else(|| "7z total size overflow".to_string())?;
+            if total > ARCHIVE_MAX_TOTAL_BYTES {
+                return Err("7z archive exceeds maximum total size".to_string());
+            }
+        }
         let out_arg = format!("-o{}", dst_real.display());
         let ex = run_with_timeout(
-            Command::new(&z7).args(["x", "-y"]).arg(out_arg).arg(archive_path),
+            Command::new(&z7).args(["x", "-y"]).arg(out_arg).arg("--").arg(archive_path),
             Duration::from_secs(180),
         )
         .ok_or_else(|| "7z extraction timed out".to_string())?;
@@ -346,33 +477,7 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
             ));
         }
     } else if let Some(bsdtar) = which("bsdtar") {
-        let ls = run_with_timeout(
-            Command::new(&bsdtar).arg("-tf").arg(archive_path),
-            Duration::from_secs(60),
-        )
-        .ok_or_else(|| "bsdtar listing timed out".to_string())?;
-        if !ls.status.success() {
-            return Err(format!(
-                "bsdtar listing failed: {}",
-                String::from_utf8_lossy(&ls.stderr).trim()
-            ));
-        }
-        let names: Vec<String> = String::from_utf8_lossy(&ls.stdout)
-            .lines()
-            .map(str::to_string)
-            .collect();
-        check_names(&names)?;
-        let ex = run_with_timeout(
-            Command::new(&bsdtar).arg("-xf").arg(archive_path).arg("-C").arg(&dst_real),
-            Duration::from_secs(180),
-        )
-        .ok_or_else(|| "bsdtar extraction timed out".to_string())?;
-        if !ex.status.success() {
-            return Err(format!(
-                "bsdtar extraction failed: {}",
-                String::from_utf8_lossy(&ex.stderr).trim()
-            ));
-        }
+        extract_with_tar_tool(&bsdtar)?;
     } else {
         return Err(format!(
             "No safe archive extractor available for: {}",

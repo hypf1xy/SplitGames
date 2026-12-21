@@ -938,16 +938,19 @@ pub fn set_profile_steamid(
         .profiles_dir()
         .join(prof)
         .join("steam/settings/configs.user.ini");
-    let lines: Vec<String> = fs::read(&ini)
-        .map(|b| {
-            let t = String::from_utf8_lossy(&b);
+    let lines: Vec<String> = match fs::read(&ini) {
+        Ok(b) => {
+            let t = String::from_utf8(b)
+                .map_err(|e| format!("Refusing to overwrite non-UTF-8 {}: {e}", ini.display()))?;
             t.strip_prefix('\u{feff}')
                 .unwrap_or(&t)
                 .lines()
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("Cannot read {}: {e}", ini.display())),
+    };
 
     let mut out = Vec::with_capacity(lines.len() + 4);
     let mut sec = String::new();

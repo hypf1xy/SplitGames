@@ -4,7 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+if [ "$PREFIX" != "$HOME/.local" ]; then
+  DATA_DIR="${XDG_DATA_HOME:-$PREFIX/share}"
+else
+  DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+fi
 ICON_DIR="$DATA_DIR/icons/hicolor"
 APP_DIR="$DATA_DIR/applications"
 
@@ -92,7 +96,7 @@ done
 
 echo "[install.sh] Installing icons and desktop entries..."
 install -Dm644 "$ROOT_DIR/assets/icons/split-gui.svg" "$ICON_DIR/scalable/apps/splitgames.svg"
-for sz in 64 128 256; do
+for sz in 16 22 24 32 48 64 128 256; do
   install -Dm644 "$ROOT_DIR/assets/icons/split-gui-${sz}.png" "$ICON_DIR/${sz}x${sz}/apps/splitgames.png"
 done
 for df in "$ROOT_DIR"/desktop/*.desktop; do
@@ -110,6 +114,17 @@ if [ "$WITH_NET" -eq 1 ]; then
   echo "  sudo systemctl restart split-lan-relay.service"
 else
   echo "[install.sh] Skipped root helpers. To install/update /usr/local/sbin/split-{netexec,lan-relay}, re-run with --with-net."
+  for helper in split-netexec split-lan-relay; do
+    inst="/usr/local/sbin/$helper"
+    built="$SRC_BIN/$helper"
+    if [ -f "$inst" ] && [ -f "$built" ]; then
+      h_inst="$(sha256sum "$inst" | awk '{print $1}')"
+      h_built="$(sha256sum "$built" | awk '{print $1}')"
+      if [ "$h_inst" != "$h_built" ]; then
+        echo "[install.sh] WARN: $inst is OUTDATED vs $built! Run: ./install.sh --with-net && sudo systemctl restart split-lan-relay.service" >&2
+      fi
+    fi
+  done
 fi
 
 echo "[install.sh] Installation complete."

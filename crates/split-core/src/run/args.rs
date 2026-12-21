@@ -99,19 +99,15 @@ pub(super) fn compute_inst_res(
 ) -> (i32, i32, i32, i32, bool) {
     let (mw, mh) = (mons[0].2, mons[0].3);
     let (hw, hh) = (mw / 2, mh / 2);
-    let pmons: Vec<usize> = cfg
+    let pmons: Vec<Option<usize>> = cfg
         .get("player_monitors")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_u64().map(|u| u as usize))
-                .collect()
-        })
+        .map(|a| a.iter().map(|v| v.as_u64().map(|u| u as usize)).collect())
         .unwrap_or_default();
     let lmode = cfg_str(cfg, "layout_mode").to_ascii_lowercase();
     let div = cfg_i64(cfg, "divider_px", 0).clamp(0, 16) as i32;
 
-    let (mut ow, mut oh) = if let Some(&pm) = pmons.get(idx)
+    let (mut ow, mut oh) = if let Some(&Some(pm)) = pmons.get(idx)
         && pm < mons.len()
     {
         (mons[pm].2, mons[pm].3)

@@ -188,7 +188,7 @@ Item {
                 anchors.fill: parent; anchors.leftMargin: 24; anchors.rightMargin: 24; spacing: 10
                 Text { text: I18n.t("nav.settings"); color: Theme.text; font.pixelSize: Theme.fontXl; font.weight: Font.DemiBold }
                 Rectangle {
-                    visible: st.hasUnsavedChanges()
+                    visible: st.dirty || st.hasUnsavedChanges()
                     Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.accent
                 }
                 Item { Layout.fillWidth: true }
@@ -304,8 +304,6 @@ Item {
 
                                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
 
-                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
-
                                 SgSettingRow {
                                     label: I18n.tr("Background Wallpaper", "Arka Plan Görseli")
                                     helpText: I18n.tr("PNG, JPG, or WebP displayed softly behind the entire interface (max 25 MB).", "Tüm arayüzün arkasında yumuşak perdeyle gösterilen PNG, JPG veya WebP görseli (maks 25 MB).")
@@ -350,7 +348,7 @@ Item {
                                             }
                                             MouseArea {
                                                 id: swMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                                onClicked: { st.chosenTheme = swCard.modelData.id; Theme.themeId = swCard.modelData.id }
+                                                onClicked: { st.chosenTheme = swCard.modelData.id; Theme.themeId = swCard.modelData.id; st.dirty = st.hasUnsavedChanges() }
                                             }
                                         }
                                     }
@@ -513,7 +511,7 @@ Item {
     Basic.Dialog {
         id: factoryDlg; title: I18n.tr("Modern 2026 Defaults", "Modern 2026 Varsayılanları"); modal: true; anchors.centerIn: parent; implicitWidth: 380; width: Math.min(380, st.width - 40)
         standardButtons: Basic.Dialog.Yes | Basic.Dialog.No
-        onAccepted: st.loadFromJson(st.backend.factoryUiCfgJson())
+        onAccepted: { const prevSnap = st.loadedSnap; st.loadFromJson(st.backend.factoryUiCfgJson()); st.loadedSnap = prevSnap; st.dirty = st.hasUnsavedChanges() }
         contentItem: Text { text: I18n.tr("Load recommended modern 2026 defaults into the form? Click Save afterwards to apply.", "Önerilen modern 2026 varsayılanları forma yüklensin mi? Uygulamak için ardından Kaydet düğmesine basın."); color: Theme.text; font.pixelSize: Theme.fontMd; wrapMode: Text.WordWrap }
         background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
     }

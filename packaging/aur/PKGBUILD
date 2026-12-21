@@ -26,7 +26,8 @@ optdepends=(
   'bubblewrap: filesystem/input sandboxing'
   'wireplumber: per-player audio routing'
   'iproute2: optional netns virtual LAN isolation'
-  'nftables: optional netns firewall rules'
+  'iptables: optional netns firewall rules'
+  'fuse-overlayfs: per-player isolated overlay filesystem'
   'umu-launcher: Proton/Wine game execution'
   'ffmpeg: optional split-remote capture'
 )
@@ -61,7 +62,8 @@ check() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   cargo test --frozen -p split-core --lib
-  cargo test --frozen -p split-net
+  cargo test --frozen -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-gui
+  QT_QPA_PLATFORM=offscreen ./target/release/split-gui --smoke
 }
 
 package() {
@@ -83,7 +85,7 @@ package() {
   install -Dm644 assets/icons/split-gui.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/splitgames.svg"
   local sz
-  for sz in 64 128 256; do
+  for sz in 16 22 24 32 48 64 128 256; do
     install -Dm644 "assets/icons/split-gui-${sz}.png" \
       "$pkgdir/usr/share/icons/hicolor/${sz}x${sz}/apps/splitgames.png"
   done
@@ -97,6 +99,10 @@ package() {
   install -Dm755 system/sbin/split-net-diag "$pkgdir/usr/lib/splitgames/split-net-diag"
   install -Dm644 system/etc/sudoers.d/split-net.example \
     "$pkgdir/usr/share/doc/splitgames/split-net.sudoers.example"
+  if [ -d system/etc/systemd/system ]; then
+    install -Dm644 system/etc/systemd/system/* \
+      -t "$pkgdir/usr/share/doc/splitgames/systemd/"
+  fi
   install -Dm644 README.md "$pkgdir/usr/share/doc/splitgames/README.md"
   install -Dm644 SECURITY.md "$pkgdir/usr/share/doc/splitgames/SECURITY.md"
   if [ -f LICENSE ]; then

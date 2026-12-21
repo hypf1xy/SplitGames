@@ -15,18 +15,53 @@ use std::process::Command;
 
 const MAX_XML_BYTES: u64 = 8 * 1024 * 1024;
 
-pub fn render_vars(val: &str, ctx: &serde_json::Map<String, Value>) -> String {
-    let mut s = val.to_string();
-    for (k, v) in ctx {
-        let rep = match v {
-            Value::String(st) => st.clone(),
-            Value::Null => "None".to_string(),
-            Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-            other => other.to_string(),
-        };
-        s = s.replace(&format!("{{{k}}}"), &rep);
+fn ensure_no_symlink_under(root: &Path, target: &Path) -> Result<(), String> {
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| format!("Path escapes root: {}", target.display()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("Refusing symlink path component: {}", cur.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("symlink_metadata {}: {e}", cur.display())),
+        }
     }
-    s
+    Ok(())
+}
+
+pub fn render_vars(val: &str, ctx: &serde_json::Map<String, Value>) -> String {
+    let mut out = String::with_capacity(val.len());
+    let mut rest = val;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let key = &after_open[..close];
+            if let Some(v) = ctx.get(key) {
+                let rep = match v {
+                    Value::String(st) => st.clone(),
+                    Value::Null => "None".to_string(),
+                    Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+                    other => other.to_string(),
+                };
+                out.push_str(&rep);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+            out.push('{');
+            rest = after_open;
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,7 +241,7 @@ pub fn apply_text_replace_with_encoding(
     let (txt, detected_enc) = decode_text_bytes(&raw, enc_hint)?;
     let out = if use_regex {
         let re = Regex::new(pattern).map_err(|e| format!("Invalid regex {pattern:?}: {e}"))?;
-        re.replace_all(&txt, repl).into_owned()
+        re.replace_all(&txt, regex::NoExpand(repl)).into_owned()
     } else {
         txt.replace(pattern, repl)
     };
@@ -300,11 +335,17 @@ fn xpath_matches_stack(steps: &[XPathStep], stack: &[(String, Vec<(String, Strin
     if steps.is_empty() || stack.is_empty() {
         return false;
     }
-    // Python ElementTree `root.find(xpath)` searches children relative to root (skip root element itself).
-    let path = &stack[1..];
-    if path.is_empty() {
+    // `/root/child` gibi kok ogeyi iceren tam XPath'leri de destekle; digerlerinde ElementTree uyumu icin stack[1..].
+    let path = if steps.len() >= 2
+        && !steps[0].descendant
+        && step_matches(&steps[0], &stack[0].0, &stack[0].1)
+    {
+        stack
+    } else if stack.len() > 1 {
+        &stack[1..]
+    } else {
         return false;
-    }
+    };
     fn rec(steps: &[XPathStep], path: &[(String, Vec<(String, String)>)], si: usize, pi: usize) -> bool {
         if si == steps.len() {
             return pi == path.len();
@@ -354,6 +395,15 @@ pub fn apply_xml_patch(
         return Ok(());
     }
     let raw = fs::read(path).map_err(|e| e.to_string())?;
+    let xml_enc = if raw.starts_with(&[0xFF, 0xFE]) {
+        TextEncoding::Utf16LeBom
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        TextEncoding::Utf16BeBom
+    } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        TextEncoding::Utf8Bom
+    } else {
+        TextEncoding::Utf8
+    };
     let xml = decode_xml_bytes(&raw);
     let low = xml.to_lowercase();
     if low.contains("<!doctype") || low.contains("<!entity") {
@@ -386,6 +436,9 @@ pub fn apply_xml_patch(
                 let tag = e.name().into_inner().to_string();
                 let attrs = collect_attrs(&e)?;
                 stack.push((tag.clone(), attrs.clone()));
+                if replace_text_depth.is_some_and(|d| stack.len() > d) {
+                    continue;
+                }
                 if !patched && xpath_matches_stack(&steps, &stack) {
                     patched = true;
                     if let Some(target_attr) = attr_opt {
@@ -422,6 +475,9 @@ pub fn apply_xml_patch(
                 }
             }
             Event::Empty(e) => {
+                if replace_text_depth.is_some() {
+                    continue;
+                }
                 let tag = e.name().into_inner().to_string();
                 let attrs = collect_attrs(&e)?;
                 stack.push((tag.clone(), attrs.clone()));
@@ -466,6 +522,10 @@ pub fn apply_xml_patch(
                 stack.pop();
             }
             Event::End(e) => {
+                if replace_text_depth.is_some_and(|d| stack.len() > d) {
+                    stack.pop();
+                    continue;
+                }
                 if replace_text_depth == Some(stack.len()) {
                     replace_text_depth = None;
                     wrote_replacement_text = false;
@@ -476,7 +536,7 @@ pub fn apply_xml_patch(
                 stack.pop();
             }
             Event::Text(e) => {
-                if !(replace_text_depth == Some(stack.len()) && wrote_replacement_text) {
+                if !(replace_text_depth.is_some_and(|d| stack.len() >= d) && wrote_replacement_text) {
                     writer
                         .write_event(Event::Text(e.into_owned()))
                         .map_err(|er| er.to_string())?;
@@ -484,8 +544,9 @@ pub fn apply_xml_patch(
             }
             Event::Eof => break,
             other => {
-                if !(replace_text_depth == Some(stack.len())
-                    && matches!(other, Event::CData(_) | Event::GeneralRef(_)))
+                if !replace_text_depth.is_some_and(|d| stack.len() > d)
+                    && !(replace_text_depth == Some(stack.len())
+                        && matches!(other, Event::CData(_) | Event::GeneralRef(_)))
                 {
                     writer
                         .write_event(other.into_owned())
@@ -497,7 +558,13 @@ pub fn apply_xml_patch(
 
     if patched {
         let out = writer.into_inner().into_inner();
-        write_atomic(path, &out, 0o644).map_err(|e| e.to_string())?;
+        let out_bytes = if xml_enc == TextEncoding::Utf8 {
+            out
+        } else {
+            let s = String::from_utf8_lossy(&out);
+            encode_text(&s, xml_enc)
+        };
+        write_atomic(path, &out_bytes, 0o644).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -532,6 +599,7 @@ pub fn apply_handler(
                 let dst_rel = obj.get("dst").and_then(Value::as_str).unwrap_or("");
                 let src = safe_join(base_root, &render_vars(src_rel, ctx))?;
                 let dst = safe_join(upperdir, &render_vars(dst_rel, ctx))?;
+                ensure_no_symlink_under(upperdir, &dst)?;
                 let overwrite = obj.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
                 if src.is_file() && (overwrite || !dst.exists()) {
                     if let Some(p) = dst.parent() {
@@ -549,6 +617,7 @@ pub fn apply_handler(
                 let file_raw = obj.get("file").and_then(Value::as_str).unwrap_or("");
                 let rel = render_vars(file_raw, ctx);
                 let target = safe_join(upperdir, &rel)?;
+                ensure_no_symlink_under(upperdir, &target)?;
                 let base_src = safe_join(base_root, &rel)?;
                 if !target.exists() && base_src.is_file() {
                     if let Some(p) = target.parent() {
@@ -621,6 +690,11 @@ pub fn apply_handler(
             for rel_v in dels {
                 let rel = rel_v.as_str().unwrap_or("");
                 let tp = safe_join(upperdir, &render_vars(rel, ctx))?;
+                if let Some(par) = tp.parent()
+                    && par.starts_with(upperdir)
+                {
+                    ensure_no_symlink_under(upperdir, par)?;
+                }
                 if let Ok(meta) = fs::symlink_metadata(&tp) {
                     if meta.file_type().is_symlink() || meta.is_file() {
                         let _ = fs::remove_file(&tp);

@@ -127,7 +127,10 @@ pub fn cli_main(args: &[String]) -> i32 {
     }
 
     // In-process stop (no subprocess fork)
-    let _ = stop::cli_main(std::slice::from_ref(&slug));
+    let stop_rc = stop::cli_main(std::slice::from_ref(&slug));
+    if stop_rc != 0 {
+        eprintln!("[split-remove] WARN: stop returned exit code {stop_rc} for {slug}");
+    }
 
     let tmp_str = tmp_slug.to_string_lossy().into_owned();
     let mnt_pref = format!("{tmp_str}/");
@@ -174,7 +177,14 @@ pub fn cli_main(args: &[String]) -> i32 {
             }
         }
         for (gid, cfgname) in rows {
-            if let Some(cn) = cfgname.filter(|s| !s.is_empty()) {
+            if let Some(cn) = cfgname.filter(|s| {
+                !s.is_empty()
+                    && !s.contains('/')
+                    && !s.contains('\\')
+                    && !s.contains('\0')
+                    && !s.contains("..")
+                    && !s.starts_with('.')
+            }) {
                 for yml in [
                     lutris_games.join(format!("{cn}.yml")),
                     lutris_games.join(format!("{cn}.yml.bak")),

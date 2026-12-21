@@ -236,7 +236,9 @@ fn ensure_obj<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<
 fn update_ini_files(base: &Path, paths: &[PathBuf], section: &str, updates: &[(&str, &str)]) -> Result<usize, String> {
     let mut n = 0usize;
     for p in paths {
-        let text = fs::read_to_string(p).unwrap_or_default();
+        let bytes = fs::read(p).map_err(|e| format!("Cannot read {}: {e}", p.display()))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| format!("Refusing to overwrite non-UTF-8 {}: {e}", p.display()))?;
         let mut ini = OrderedIni::parse(&text);
         for (k, v) in updates {
             ini.set(section, k, v);

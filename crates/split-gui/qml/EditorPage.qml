@@ -190,7 +190,7 @@ Item {
         d.eos_mode = cbEos.currentText; d.steam_runtime = cbSrt.currentText; d.args = edArgs.text.trim(); d.netns = cbNetns.checked
         d.isolate_tmp = cbIsoTmp.checked; d.isolate_dbus = cbIsoDbus.checked; d.expose_wayland = cbExpWl.checked; d.isolate_dev = cbIsoDev.checked
         d.no_overlay = cbNoOvl.checked; d.exe = edExe.text.trim(); d.gameroot = edRoot.text.trim()
-        const pmons = parseInts(edPmons.text, 0, "player_monitors", validate); if (pmons === null) return null
+        const pmons = parseInts(edPmons.text, -1, "player_monitors", validate); if (pmons === null) return null
         const pads = parseInts(edPads.text, -1, "pads", validate); if (pads === null) return null
         opt("scaler", cbScaler.currentText, ""); opt("layout_mode", cbLayoutMode.currentText, "auto"); opt("divider_px", spDivider.value, 0)
         opt("border_color", edBcolor.text.trim(), ""); opt("player_monitors", pmons, []); opt("hide_panels", cbHidePanels.checked, false)
@@ -219,7 +219,7 @@ Item {
     function hasUnsavedChanges() { if (!slug) return false; if (jsonDirty) return true; const cur = collectDict(false); return cur ? JSON.stringify(cur) !== loadedSnap : false }
     function saveCurrent() {
         if (!slug) return
-        let payload = ""; if (tabIdx === 6 && jsonDirty) payload = jsonEdit.text; else { const d = collectDict(true); if (!d) return; payload = JSON.stringify(d) }
+        let payload = ""; if (jsonDirty) payload = jsonEdit.text; else { const d = collectDict(true); if (!d) return; payload = JSON.stringify(d) }
         let res = {}; try { res = JSON.parse(backend.saveGameJson(slug, payload) || "{}") } catch (e) { showMsg("Save Error", String(e)); return }
         if (res.err) { showMsg("Save Error", res.err); return }
         loadGame(slug)

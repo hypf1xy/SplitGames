@@ -8,11 +8,11 @@
     "gog_ids": [],
     "epic_ids": [],
     "umu_ids": [],
-    "exe_names": ["apprun", "prismlauncher", "elyhorizon"],
+    "exe_names": ["prismlauncher", "elyhorizon"],
     "pe_product_names": [],
     "pe_original_filenames": [],
     "required_files": [],
-    "any_files": ["AppRun", "usr/bin/prismlauncher"],
+    "any_files": ["usr/bin/prismlauncher"],
     "aliases": ["minecraft", "elyhorizon", "prism launcher"]
   },
   "variants": [],

@@ -40,12 +40,14 @@ fi
 
 # 2) AppImage araclarini ve static type2-runtime dosyasini indir
 fetch_and_extract() {
-  local name="$1" url="$2" bin_rel="$3"
+  local name="$1" url="$2" bin_rel="$3" expected_sha="$4"
   local dir="$TOOLS_DIR/$name"
-  if [ ! -x "$dir/$bin_rel" ]; then
+  local stamp="$dir/.sha256"
+  if [ ! -x "$dir/$bin_rel" ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "$expected_sha" ]; then
     rm -rf "$dir"
     local img="$TOOLS_DIR/${name}.AppImage"
-    curl -fsSL --retry 3 --retry-delay 2 -o "$img" "$url"
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$img" "$url"
+    echo "${expected_sha}  ${img}" | sha256sum --check --strict -
     chmod 0755 "$img"
     (
       cd "$TOOLS_DIR"
@@ -55,23 +57,29 @@ fetch_and_extract() {
       rm -f "$img"
     )
     [ -x "$dir/$bin_rel" ] || { echo "ERROR: Missing $dir/$bin_rel after extract" >&2; exit 1; }
+    printf '%s\n' "$expected_sha" > "$stamp"
   fi
 }
 
 fetch_and_extract "linuxdeploy" \
-  "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage" \
-  "usr/bin/linuxdeploy"
+  "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage" \
+  "usr/bin/linuxdeploy" \
+  "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d"
 fetch_and_extract "linuxdeploy-plugin-qt" \
-  "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage" \
-  "usr/bin/linuxdeploy-plugin-qt"
+  "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-x86_64.AppImage" \
+  "usr/bin/linuxdeploy-plugin-qt" \
+  "15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724"
 fetch_and_extract "appimagetool" \
-  "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
-  "usr/bin/appimagetool"
+  "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" \
+  "usr/bin/appimagetool" \
+  "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 
 RUNTIME_FILE="$TOOLS_DIR/runtime-x86_64"
-if [ ! -s "$RUNTIME_FILE" ]; then
-  curl -fsSL --retry 3 --retry-delay 2 -o "$RUNTIME_FILE" \
-    "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
+RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+if [ ! -s "$RUNTIME_FILE" ] || ! echo "${RUNTIME_SHA256}  ${RUNTIME_FILE}" | sha256sum --check --status -; then
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$RUNTIME_FILE" \
+    "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
+  echo "${RUNTIME_SHA256}  ${RUNTIME_FILE}" | sha256sum --check --strict -
 fi
 
 # 3) Desktop + ikilileri stage et
@@ -172,7 +180,7 @@ for sub in ("usr/bin", "usr/qml", "usr/plugins", "usr/lib"):
     for p in sorted(base.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
-        if sub == "usr/bin" or p.name.endswith(".so") or ".so." in p.name:
+        if sub in ("usr/bin", "usr/lib/splitgames") or p.name.endswith(".so") or ".so." in p.name:
             targets.append(p)
 
 sensitive = re.compile(r"^(libQt6|libKF6|libKirigami|libicu)")
@@ -200,7 +208,7 @@ if errors:
 print(f"OK: Audited {len(targets)} ELF/plugin file(s); zero missing or leaked Qt6/KF6/Kirigami/ICU libs.")
 AUDIT
 
-# 6) 21 multicall symlink
+# 6) 22 multicall symlink
 MULTICALL_LINKS=(
   split-run split-wrap split-tile split-stop split-audio split-chord
   split-add split-register split-remove split-upgrade split-handler
@@ -218,6 +226,9 @@ install -m 0755 "$ROOT_DIR/system/sbin/split-net-setup" "$APPDIR/usr/lib/splitga
 install -m 0755 "$ROOT_DIR/system/sbin/split-net-diag" "$APPDIR/usr/lib/splitgames/split-net-diag"
 cp -a "$ROOT_DIR/system" "$APPDIR/usr/lib/splitgames/system"
 install -m 0644 "$ROOT_DIR/assets/icons/split-gui.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/splitgames.svg"
+for sz in 16 22 24 32 48 64 128 256; do
+  install -Dm644 "$ROOT_DIR/assets/icons/split-gui-${sz}.png" "$APPDIR/usr/share/icons/hicolor/${sz}x${sz}/apps/splitgames.png"
+done
 
 # 8) Ozel AppRun (once linuxdeploy symlink'ini sil; yoksa split-gui-rs ustune yazar!)
 rm -f "$APPDIR/AppRun"

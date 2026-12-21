@@ -10,17 +10,23 @@ mod runner;
 mod tray;
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQuickStyle, QString, QUrl};
-use split_core::config::load_all_games;
+use split_core::config::load_all_games_with_warnings;
 use split_core::paths::SplitPaths;
 use std::env;
 
 fn main() {
-    let smoke = env::args().any(|a| a == "--smoke");
+    let smoke = env::args_os().any(|a| a == "--smoke");
     if smoke {
         let count = SplitPaths::from_env()
             .ok()
-            .and_then(|p| load_all_games(&p).ok())
-            .map_or(0, |g| g.len());
+            .map(|p| {
+                let (games, warns) = load_all_games_with_warnings(&p);
+                for w in warns {
+                    eprintln!("[split-gui] WARN: {w}");
+                }
+                games.len()
+            })
+            .unwrap_or(0);
         println!("split-gui OK ({count} games)");
         return;
     }

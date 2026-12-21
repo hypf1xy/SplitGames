@@ -83,7 +83,12 @@ pub(super) fn sync_user_ini(path: &Path, pname: &str, steamid: u64) -> Result<()
         );
         return write_ini_atomic(path, &body);
     }
-    let raw = fs::read_to_string(path).unwrap_or_default();
+    let raw = match fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map_err(|e| format!("Refusing to overwrite non-UTF-8 {}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+    };
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let mut out: Vec<String> = Vec::new();
     let mut sec = String::new();

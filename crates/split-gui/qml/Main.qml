@@ -130,7 +130,7 @@ Window {
         I18n.setLang(appBackend.uiLang)
         root.lastNormalW = Math.max(760, appBackend.normalWidth)
         root.lastNormalH = Math.max(520, appBackend.normalHeight)
-        root.lastWindowMode = appBackend.windowMode
+        root.lastWindowMode = root.windowedFlag ? "normal" : appBackend.windowMode
         root.width = root.lastNormalW
         root.height = root.lastNormalH
 
@@ -209,9 +209,9 @@ Window {
     Timer { interval: 2500; running: !appBackend.smokeMode; repeat: true; onTriggered: appBackend.pollStatus() }
     Timer { interval: 800; running: !appBackend.smokeMode && logDrawer.opened; repeat: true; onTriggered: logDrawer.pollIfOpen() }
 
-    Shortcut { sequence: "Ctrl+L"; onActivated: libPage.doLaunch() }
-    Shortcut { sequence: "Ctrl+K"; onActivated: appBackend.stopSelected(libPage.selDebug) }
-    Shortcut { sequence: "Ctrl+T"; onActivated: appBackend.swapLiveScreens() }
+    Shortcut { sequence: "Ctrl+L"; enabled: root.pageIndex === 0; onActivated: libPage.doLaunch() }
+    Shortcut { sequence: "Ctrl+K"; enabled: root.pageIndex === 0; onActivated: appBackend.stopSelected(libPage.selDebug) }
+    Shortcut { sequence: "Ctrl+T"; enabled: root.pageIndex === 0; onActivated: appBackend.swapLiveScreens() }
     Shortcut { sequence: "Ctrl+R"; onActivated: appBackend.refreshAll() }
     Shortcut {
         sequence: "F11"

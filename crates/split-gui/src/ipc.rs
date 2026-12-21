@@ -1,3 +1,4 @@
+use std::os::unix::fs::FileTypeExt;
 use crate::bridge::qobject;
 use cxx_qt::CxxQtThread;
 use split_core::paths::SplitPaths;
@@ -46,7 +47,22 @@ impl Drop for IpcGuard {
 }
 
 pub fn spawn_server(sock: PathBuf, qt_thread: CxxQtThread<qobject::SplitApp>) -> Option<IpcGuard> {
-    let _ = fs::remove_file(&sock);
+    if let Some(parent) = sock.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).ok()?;
+        let pmeta = fs::symlink_metadata(parent).ok()?;
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+            return None;
+        }
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&sock) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return None;
+        }
+        let _ = fs::remove_file(&sock);
+    }
     let listener = UnixListener::bind(&sock).ok()?;
     let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
 
@@ -59,6 +75,7 @@ pub fn spawn_server(sock: PathBuf, qt_thread: CxxQtThread<qobject::SplitApp>) ->
                 break;
             }
             if let Ok(mut s) = conn {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
                 let mut buf = [0u8; 32];
                 let _ = s.read(&mut buf);
                 if stop_bg.load(Ordering::Acquire) {

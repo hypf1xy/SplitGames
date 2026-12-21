@@ -1,5 +1,7 @@
 #!/usr/bin/bash
 set -e
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export LC_ALL=C
 
 STATE_DIR="/run/split-net"
 FORCE=0
@@ -65,6 +67,9 @@ case "$CMD" in
     ip link add name br-split type bridge stp_state 0 forward_delay 0 mcast_snooping 0
     ip addr add 10.200.1.254/24 brd 10.200.1.255 dev br-split
     ip link set br-split up
+    if [[ -w /proc/sys/net/ipv6/conf/br-split/disable_ipv6 ]]; then
+      echo 1 > /proc/sys/net/ipv6/conf/br-split/disable_ipv6 2>/dev/null || echo "UYARI: br-split IPv6 kapatilamadi." >&2
+    fi
 
     ms="$(cat /sys/class/net/br-split/bridge/multicast_snooping 2>/dev/null || true)"
     if [[ "$ms" != "0" ]]; then
@@ -80,7 +85,8 @@ case "$CMD" in
       cur_bnf="$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || true)"
       if [[ -n "$cur_bnf" && "$cur_bnf" != "0" ]]; then
         printf '%s\n' "$cur_bnf" > "$STATE_DIR/prev_bridge_nf_iptables"
-        sysctl -q -w net.bridge.bridge-nf-call-iptables=0 2>/dev/null || true
+        # Not: Docker kullanan sistemlerde global bridge-nf-call-iptables=0 trafigi etkileyebilir.
+        sysctl -q -w net.bridge.bridge-nf-call-iptables=0 2>/dev/null || echo "UYARI: bridge-nf-call-iptables=0 ayarlanamadi." >&2
       fi
     fi
 
@@ -96,9 +102,18 @@ case "$CMD" in
       ip -n "split-p$i" route replace 224.0.0.0/4 dev "sp$i" 2>/dev/null || true
       ip netns exec "split-p$i" sysctl -q -w net.ipv4.conf.lo.route_localnet=1
       ip netns exec "split-p$i" sysctl -q -w net.ipv4.conf.all.route_localnet=1
-      for k in 1 2 3 4; do
-        ip netns exec "split-p$i" iptables -A INPUT -i lo -d "127.0.0.1$k" -j DROP 2>/dev/null || true
-      done
+      if [[ -w "/proc/sys/net/ipv6/conf/veth-sp$i/disable_ipv6" ]]; then
+        echo 1 > "/proc/sys/net/ipv6/conf/veth-sp$i/disable_ipv6" 2>/dev/null || echo "UYARI: veth-sp$i IPv6 kapatilamadi." >&2
+      fi
+      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
+      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.lo.disable_ipv6=1 2>/dev/null || true
+      if command -v iptables >/dev/null 2>&1; then
+        for k in 1 2 3 4; do
+          if ! ip netns exec "split-p$i" iptables -A INPUT -i lo -d "127.0.0.1$k" -j DROP 2>/dev/null; then
+            echo "UYARI: split-p$i iptables lo 127.0.0.1$k DROP eklenemedi." >&2
+          fi
+        done
+      fi
     done
 
     if command -v iptables >/dev/null 2>&1; then

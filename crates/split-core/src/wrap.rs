@@ -241,7 +241,7 @@ pub fn get_pads(allow_steam: bool, apply_saved: bool) -> Vec<PadInfo> {
             "touchpad",
             "accelerometer",
             "gyro",
-            "imu",
+            " imu",
             "keyboard",
             "mouse",
         ]
@@ -610,6 +610,12 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
                 env.insert(k.into(), json_val_to_str(v));
             }
         }
+        if let Some(cf) = env.get("MANGOHUD_CONFIGFILE") {
+            let p = PathBuf::from(cf);
+            if p.is_absolute() && p.is_file() {
+                mh_config_path = Some(p);
+            }
+        }
     } else {
         let fps_limit = inst_i64(inst, "fps_limit", 0);
         let mh_af = inst_i64(inst, "mangohud_af", 16);
@@ -933,19 +939,35 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             ] {
                 let bp = inst_str(inst, bkey);
                 let bpp = Path::new(&bp);
-                if !bp.is_empty() && bpp.is_dir() && bpp.starts_with(&real_home) {
+                if !bp.is_empty()
+                    && bpp.is_dir()
+                    && realpath_lenient(bpp).starts_with(realpath_lenient(&real_home))
+                {
                     bwrap_args.extend([bflag.into(), bp.clone(), bp]);
                 }
             }
         }
+        let is_valid_host_bind = |raw: &str| -> bool {
+            let p = Path::new(raw);
+            !raw.is_empty()
+                && !raw.contains('\0')
+                && !raw.contains('\n')
+                && p.is_absolute()
+                && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                && p.exists()
+        };
         for bp in inst_str_list(inst, "host_ro_binds") {
-            if !bp.is_empty() && Path::new(&bp).exists() {
+            if is_valid_host_bind(&bp) {
                 bwrap_args.extend(["--ro-bind".into(), bp.clone(), bp]);
+            } else if !bp.is_empty() {
+                eprintln!("[split-wrap] WARN: unsafe or missing host_ro_bind skipped: {bp}");
             }
         }
         for bp in inst_str_list(inst, "host_binds") {
-            if !bp.is_empty() && Path::new(&bp).exists() {
+            if is_valid_host_bind(&bp) {
                 bwrap_args.extend(["--bind".into(), bp.clone(), bp]);
+            } else if !bp.is_empty() {
+                eprintln!("[split-wrap] WARN: unsafe or missing host_bind skipped: {bp}");
             }
         }
         if inst_str(inst, "goldberg_mode") == "steamclient" {
@@ -1199,6 +1221,18 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         }
     }
 
+    // Pop LD_PRELOAD BEFORE dbus-run-session so dbus-daemon never inherits game hooks.
+    if let Some(ld_preload_val) = env.remove("LD_PRELOAD")
+        && !ld_preload_val.is_empty()
+    {
+        let env_bin = which("env")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/usr/bin/env".into());
+        let mut wrapped = vec![env_bin, format!("LD_PRELOAD={ld_preload_val}")];
+        wrapped.extend(inner_cmd);
+        inner_cmd = wrapped;
+    }
+
     if inst_bool(inst, "isolate_dbus", false)
         && let Some(dbus_bin) = which("dbus-run-session")
     {
@@ -1209,19 +1243,13 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         inner_cmd = wrapped;
     }
 
-    // Pop LD_PRELOAD from outer process env and inject exclusively inside bwrap.
-    if let Some(ld_preload_val) = env.remove("LD_PRELOAD")
-        && !ld_preload_val.is_empty()
-    {
-        bwrap_args.extend(["--setenv".into(), "LD_PRELOAD".into(), ld_preload_val]);
-    }
-
     let mut final_cmd = bwrap_args;
     final_cmd.push("--".into());
     final_cmd.extend(inner_cmd);
 
     let nb = inst_str(inst, "net_backend").to_ascii_lowercase();
     if nb == "pasta" && which("pasta").is_some() {
+        eprintln!("[split-wrap] WARN: 'pasta' isolates each player netns; split-lan-relay LAN discovery will NOT see guest broadcasts.");
         let phelp = run_with_timeout(Command::new("pasta").arg("--help"), Duration::from_secs(2))
             .map(|o| {
                 format!(

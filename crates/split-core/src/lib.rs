@@ -28,7 +28,7 @@ pub mod wrap;
 
 pub use config::{
     GameConfig, HidrawMode, LayoutMode, LosslessFlag, PadOrder, StringListOrCsv, UiConfig,
-    load_all_games, load_pad_order,
+    load_all_games, load_all_games_with_warnings, load_pad_order,
 };
 pub use layout::{MonitorRect, SlotRect, compute_layout};
 pub use paths::SplitPaths;

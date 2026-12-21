@@ -23,8 +23,6 @@ pub const X360_VENDOR: u16 = 0x045e;
 pub const X360_PRODUCT: u16 = 0x028e;
 pub const X360_VERSION: u16 = 0x0114;
 pub const X360_NAME: &str = "Microsoft X-Box 360 pad";
-const EV_SYN: u16 = 0;
-const SYN_REPORT: u16 = 0;
 
 static STOP_BRIDGE: AtomicBool = AtomicBool::new(false);
 
@@ -255,7 +253,7 @@ fn neutral_events() -> Vec<InputEvent> {
     ] {
         evs.push(InputEvent::new(EventType::ABSOLUTE.0, ax.0, 0));
     }
-    evs.push(InputEvent::new(EV_SYN, SYN_REPORT, 0));
+    // VirtualDevice::emit() zaten SYN_REPORT ekler.
     evs
 }
 
@@ -277,7 +275,7 @@ fn collect_abs_info(dev: &Device) -> BTreeMap<u16, AbsInfo> {
 fn open_matching_physical(
     target_event: Option<&Path>,
     match_sub: Option<&str>,
-    skip_name: &str,
+    own_nodes: &[PathBuf],
 ) -> Option<(PathBuf, Device)> {
     if let Some(ev_path) = target_event {
         let dev = Device::open(ev_path).ok()?;
@@ -298,9 +296,13 @@ fn open_matching_physical(
     paths.sort();
 
     for p in paths {
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if own_nodes.contains(&canon) {
+            continue;
+        }
         let Ok(dev) = Device::open(&p) else { continue };
         let dname = dev.name().unwrap_or("");
-        if dname == skip_name || !is_gamepad(&dev) {
+        if !is_gamepad(&dev) {
             continue;
         }
         let id = dev.input_id();
@@ -419,9 +421,15 @@ pub fn run_virtual_x360_bridge(
     let mut stored_ff: BTreeMap<i16, (u16, u16, u16, u16)> = BTreeMap::new();
     let mut rumble_sched = RumbleScheduler::new();
     let mut last_rumble = RumbleState::ZERO;
+    let mut ff_pending_until: Option<Instant> = None;
 
+    let own_nodes: Vec<PathBuf> = node_list
+        .iter()
+        .map(|s| fs::canonicalize(s).unwrap_or_else(|_| PathBuf::from(s)))
+        .collect();
     while !STOP_BRIDGE.load(Ordering::SeqCst) {
-        let Some((src_path, mut src_dev)) = open_matching_physical(target_event, match_sub, name)
+        let Some((src_path, mut src_dev)) =
+            open_matching_physical(target_event, match_sub, &own_nodes)
         else {
             thread::sleep(Duration::from_millis(250));
             continue;
@@ -448,11 +456,13 @@ pub fn run_virtual_x360_bridge(
             if STOP_BRIDGE.load(Ordering::SeqCst) {
                 break;
             }
-            let timeout_ms = if last_rumble != RumbleState::ZERO {
-                50u16
-            } else {
-                250u16
-            };
+            let poll_now = Instant::now();
+            let ff_active = last_rumble != RumbleState::ZERO
+                || ff_pending_until.is_some_and(|dl| poll_now < dl);
+            if ff_pending_until.is_some_and(|dl| poll_now >= dl) {
+                ff_pending_until = None;
+            }
+            let timeout_ms = if ff_active { 50u16 } else { 250u16 };
             let (src_ready, src_hup, vdev_ready) = {
                 let mut pfds = [
                     PollFd::new(src_dev.as_fd(), PollFlags::POLLIN),
@@ -512,7 +522,12 @@ pub fn run_virtual_x360_bridge(
                                                 data.replay.length,
                                             ),
                                         );
+                                    } else {
+                                        stored_ff.remove(&id);
+                                        rumble_sched.erase(id);
                                     }
+                                } else {
+                                    up.set_retval(-nix::libc::ENOSPC);
                                 }
                             }
                         }
@@ -533,6 +548,12 @@ pub fn run_virtual_x360_bridge(
                                     stored_ff.get(&id)
                                 {
                                     rumble_sched.play(id, strong, weak, delay_ms, length_ms, now);
+                                    let end = now
+                                        + Duration::from_millis(
+                                            u64::from(delay_ms) + u64::from(length_ms),
+                                        );
+                                    ff_pending_until =
+                                        Some(ff_pending_until.map_or(end, |prev| prev.max(end)));
                                 }
                             } else {
                                 rumble_sched.erase(id);
@@ -563,7 +584,6 @@ pub fn run_virtual_x360_bridge(
                             }
                         }
                         if !out_batch.is_empty() {
-                            out_batch.push(InputEvent::new(EV_SYN, SYN_REPORT, 0));
                             let _ = vdev.emit(&out_batch);
                         }
                     }

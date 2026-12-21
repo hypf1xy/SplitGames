@@ -88,6 +88,7 @@ impl RumbleScheduler {
 
     pub fn clear(&mut self) {
         self.effects.clear();
+        self.last_sent = RumbleState::ZERO;
     }
 
     /// Computes active rumble level at `now` and returns `Some(new_state)` only on change.

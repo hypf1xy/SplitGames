@@ -70,5 +70,5 @@ body:
       options:
         - label: I removed personal usernames, home paths, and any credentials from the report.
           required: true
-        - label: I am using the `v3-rust` branch (not `legacy-python`).
+        - label: I am using the `main` branch (not `legacy-python`).
           required: true

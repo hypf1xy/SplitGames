@@ -32,6 +32,7 @@ Rectangle {
     }
 
     onOpenedChanged: pollIfOpen()
+    onSourcesChanged: { if (srcCombo.currentIndex >= sources.length) srcCombo.currentIndex = Math.max(0, sources.length - 1) }
     onActivePathChanged: pollIfOpen()
     onShownTextChanged: {
         if (logScroll.Basic.ScrollBar.vertical) {

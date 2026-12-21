@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Qt 6, Kirigami, and AppImage dependencies
+      - name: Install Qt 6 and AppImage dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends \
             build-essential cmake pkg-config curl ca-certificates file patchelf \
@@ -42,6 +42,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run workspace test gate
+        run: |
+          cargo test --workspace --locked --exclude split-gui
+          cargo test --locked -p split-gui
       - name: Build release binaries
         run: |
           cargo build --release --locked -p split-cli -p split-backdrop -p split-tui -p split-net -p split-gui

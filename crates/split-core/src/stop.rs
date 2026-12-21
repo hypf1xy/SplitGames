@@ -609,7 +609,7 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
                             || inst_re.as_ref().is_some_and(|r| r.is_match(&fnm))
                             || cold_re.as_ref().is_some_and(|r| r.is_match(&fnm))
                             || gspid_re.as_ref().is_some_and(|r| r.is_match(&fnm))
-                            || fnm.starts_with(&format!("handler-ctx-{s}-"));
+                            || fnm.strip_prefix(&format!("handler-ctx-{s}-")).and_then(|r| r.strip_suffix(".json")).is_some_and(|slot| matches!(slot, "1" | "2" | "3" | "4"));
                         if direct
                             || ((fnm == "tile.js" || fnm == "tile_state.json") && !other_live)
                         {

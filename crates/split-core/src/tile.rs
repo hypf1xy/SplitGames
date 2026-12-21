@@ -724,7 +724,6 @@ pub fn build_kwin_js_with_session(
         "  function onRemoved(w) { if (w && w.internalId) disconnectWin('' + w.internalId); sched(); }".into(),
         "  function bindWs(sig, fn) { if (sig && sig.connect) { sig.connect(fn); wsConns.push({ sig: sig, fn: fn }); } }".into(),
         "  if (workspace) { bindWs(workspace.windowAdded, rst); bindWs(workspace.windowRemoved, onRemoved); bindWs(workspace.windowActivated, rst); }".into(),
-        "  if (typeof registerCleanup === 'function') { registerCleanup(cleanup); }".into(),
         "  tileAll(); })();".into(),
     ];
     let mut out = lines.join("\n");
