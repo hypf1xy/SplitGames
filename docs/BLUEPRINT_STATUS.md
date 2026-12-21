@@ -14,13 +14,14 @@ implementations in the workspace (zero new external crate dependencies added).
 | 2 | `split-core::paths` | `normalize_mount_path` & `canonical_equivalent_path` (`/var/home` <-> `/home`, `/var/mnt` <-> `/mnt`, no symlink following) | `5270ea4` |
 | 2 | `split-core::tile` | `validate_session_token`, `build_kwin_js_with_session` (empty `app_id` PID tracking + signal listener cleanup) | `5270ea4` |
 | 2 | `crates/split-padfwd` | Hardware-abstracted virtual Xbox 360 proxy, `RumbleScheduler` (`replay.length` fix for `steam-for-linux#13997`), `ExitChordDetector` (`Start+Select` 2s), `OverlayGate` (`HOME+L3` selective pause + stuck-key reset) | `8074d90` |
-| 3 | `crates/split-scan` + CLI + GUI | `goblin 0.10` PE/ELF import inspection, engine/SDK detection, `ManifestValidator`, `splitgames scan <dir>`, `SplitApp::scanGameDir` | (this commit) |
+| 2 | `split-core::virtual_pad` + `split-padfwd::RumbleScheduler` | `FF_RUMBLE` `replay.length` scheduler wired into `run_virtual_x360_bridge` (verified live on 8BitDo Ultimate 2C Wireless Controller) | `9b85c9e` |
+| 3 | `crates/split-scan` + CLI + GUI | `goblin 0.10` PE/ELF import inspection, engine/SDK detection, `ManifestValidator`, `splitgames scan <dir>`, `SplitApp::scanGameDir` | `0c7c4a3` |
+| 3 | `crates/split-gui/qml/EditorPage.qml` | **"Scan Folder"** button wired to `SplitApp.scanGameDir(...)` (verified in installed `split-gui-rs`) | `9b85c9e` |
 | 4 | `split-net::pasta_sync` | `parse_bwrap_info_pid`, `build_pasta_attach_args` (`--no-pidns`, `--dns-forward 169.254.1.1`), UDP source-port conflict warning | `5270ea4` |
 | 4 | `crates/split-net-shim` | `NetworkMode`, 16-byte big-endian `RelayFrame`, `0o600` `UserspaceRelayBroker` with per-slot write serialization | `8074d90` |
 | 5 | `split-core::remote` | `BGRx` default PipeWire capture format filter against caps injection (`gamescope#2489`) | `8074d90` |
-| 5 | `crates/split-rtc` | GStreamer 1.28 `webrtcsink` pipeline (`keepalive-time=1000`, `BGRx`, VA-API/x264), one-time CSPRNG `SessionToken`, `PairingState` (TTL + 3-strike lockout), `RemoteInputMsg` schema | (this commit) |
+| 5 | `crates/split-rtc` | GStreamer 1.28 `webrtcsink` pipeline (`keepalive-time=1000`, `BGRx`, VA-API/x264), one-time CSPRNG `SessionToken`, `PairingState` (TTL + 3-strike lockout), `RemoteInputMsg` schema | `0c7c4a3` |
 
 ## Remaining Optional Follow-Ups
-- Wire `RumbleScheduler` into `split-core::virtual_pad::run_virtual_x360_bridge` after inspecting exact `evdev 0.13.2` `FFUploadEvent` methods on the local toolchain.
-- Add a **"Scan Folder"** button in `crates/split-gui/qml/EditorPage.qml` wired to `SplitApp.scanGameDir(...)`.
 - Optional: embed `str0m 0.25+` signaling server inside `split-rtc` if a GStreamer-free WebRTC path is desired.
+- Optional: capture and add live Hyprland and `niri` screenshots to `docs/screenshots/` and `README.md`.

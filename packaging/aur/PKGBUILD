@@ -1,6 +1,6 @@
 # Maintainer: hypf1xy
 pkgname=splitgames-git
-pkgver=3.2.1.r0.g0000000
+pkgver=3.3.0.r0.g0000000
 pkgrel=1
 pkgdesc="Split-screen game launcher for Linux Wayland (Rust + CXX-Qt / Kirigami + TUI)"
 arch=('x86_64')
@@ -78,7 +78,7 @@ package() {
     split-run split-wrap split-tile split-stop split-audio split-chord \
     split-add split-register split-remove split-upgrade split-handler \
     split-handler.py split-steam-shortcut split-emu-cfg split-modpack \
-    split-recipe split-deps split-stream split-remote split-backup split-pad; do
+    split-recipe split-deps split-stream split-remote split-backup split-pad split-scan; do
     ln -s splitgames "$pkgdir/usr/bin/$link"
   done
 

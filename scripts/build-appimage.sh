@@ -215,7 +215,7 @@ MULTICALL_LINKS=(
   split-run split-wrap split-tile split-stop split-audio split-chord
   split-add split-register split-remove split-upgrade split-handler
   split-handler.py split-steam-shortcut split-emu-cfg split-modpack
-  split-recipe split-deps split-stream split-remote split-backup split-pad
+  split-recipe split-deps split-stream split-remote split-backup split-pad split-scan
 )
 for link in "${MULTICALL_LINKS[@]}"; do
   ln -sfn splitgames "$APPDIR/usr/bin/$link"
