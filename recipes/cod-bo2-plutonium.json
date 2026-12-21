@@ -108,5 +108,5 @@
   "copy_files": [],
   "patches": [],
   "delete_on_close": [],
-  "notes": "Ports are pinned per slot via +set net_port 498{slot}: P1=4981, P2=4982, P3=4983, P4=4984. Use console 'connect 127.0.0.1:4981' (or 'vstr j1'..'vstr j4') instead of bare 'localhost' on dual-stack Linux (RFC 6724 returns ::1 first). Set Party Privacy to Open (P). Keep plutonium-bootstrapper-win32.exe cwd in plutonium/."
+  "notes": "Ports are pinned per slot via +set net_port 498{slot}: P1=4981, P2=4982, P3=4983, P4=4984. Use console 'connect 127.0.0.1:4981' (or 'vstr j1'..'vstr j4') instead of bare 'localhost' on dual-stack Linux (RFC 6724 returns ::1 first). Set Party Privacy to Open (P). Keep plutonium-bootstrapper-win32.exe cwd in plutonium/. For non-US layouts (e.g. Turkish Q where the console key emits '\"'), scripts/bo2-join <1..4> clears both sides of the cursor, sends 'vstr j<slot>', and closes the console with grave."
 }

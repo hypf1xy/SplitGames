@@ -47,17 +47,17 @@ Releases from `v3.2.1` onward include `SplitGames-<tag>-x86_64.AppImage`, `split
 
 ```bash
 sha256sum -c SHA256SUMS
-chmod +x SplitGames-v3.3.0-x86_64.AppImage
+chmod +x SplitGames-v3.4.2-x86_64.AppImage
 ```
 
 The AppImage is built on Ubuntu 26.04 (glibc 2.43) with Qt 6 (`QtQuick.Controls.Basic`, without Kirigami) and a static runtime, so it does not require `libfuse2`. It works on CachyOS, Arch, Fedora, Ubuntu 26.04+, Debian Testing, and current SteamOS. On older distributions with glibc below 2.43, build from source instead.
 
 ```bash
-./SplitGames-v3.3.0-x86_64.AppImage            # Fullscreen gamepad mode (default)
-./SplitGames-v3.3.0-x86_64.AppImage --windowed # Windowed mode (F11 toggles fullscreen)
-./SplitGames-v3.3.0-x86_64.AppImage --tui      # Terminal UI
-./SplitGames-v3.3.0-x86_64.AppImage --cli split-run <slug>
-./SplitGames-v3.3.0-x86_64.AppImage --extract-net ./splitgames-net
+./SplitGames-v3.4.2-x86_64.AppImage            # Fullscreen gamepad mode (default)
+./SplitGames-v3.4.2-x86_64.AppImage --windowed # Windowed mode (F11 toggles fullscreen)
+./SplitGames-v3.4.2-x86_64.AppImage --tui      # Terminal UI
+./SplitGames-v3.4.2-x86_64.AppImage --cli split-run <slug>
+./SplitGames-v3.4.2-x86_64.AppImage --extract-net ./splitgames-net
 ```
 
 Root helpers cannot run from a user-mounted AppImage. `--extract-net` copies `split-netexec`, `split-lan-relay`, and `system/` into a local directory so you can review and install them with `sudo`. See [Optional: virtual LAN (netns)](#optional-virtual-lan-netns).
@@ -67,8 +67,8 @@ Root helpers cannot run from a user-mounted AppImage. `--extract-net` copies `sp
 Extract `splitgames-<tag>-linux-x86_64.tar.gz` and run `install.sh` from inside it (or from a cloned repo). It installs user binaries to `~/.local/bin`, creates the 22 multicall symlinks listed in `install.sh`, and installs icons and `.desktop` files. Pass `--with-net` to install `/usr/local/sbin/split-netexec` and `/usr/local/sbin/split-lan-relay` via `sudo`, or `--build` to force a local release build.
 
 ```bash
-tar -xzf splitgames-v3.3.0-linux-x86_64.tar.gz
-cd splitgames-v3.3.0-linux-x86_64
+tar -xzf splitgames-v3.4.2-linux-x86_64.tar.gz
+cd splitgames-v3.4.2-linux-x86_64
 ./install.sh
 ./install.sh --with-net
 ```
@@ -156,7 +156,7 @@ Terminal UI (useful over SSH):
 split-tui
 ```
 
-If you are using the AppImage, prefix CLI calls with `./SplitGames-v3.3.0-x86_64.AppImage --cli` (for example `--cli split-run <slug>`).
+If you are using the AppImage, prefix CLI calls with `./SplitGames-v3.4.2-x86_64.AppImage --cli` (for example `--cli split-run <slug>`).
 
 ## How it works
 

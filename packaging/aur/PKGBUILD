@@ -1,6 +1,6 @@
 # Maintainer: hypf1xy
 pkgname=splitgames-git
-pkgver=3.3.0.r0.g0000000
+pkgver=3.4.2.r0.g0000000
 pkgrel=1
 pkgdesc="Split-screen game launcher for Linux Wayland (Rust + CXX-Qt / Kirigami + TUI)"
 arch=('x86_64')

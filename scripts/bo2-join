@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+import fcntl, os, struct, sys, time
+
+if len(sys.argv) != 2 or sys.argv[1] not in ("1", "2", "3", "4"):
+    sys.exit("Usage: bo2-join <1|2|3|4>")
+slot = sys.argv[1]
+
+# Linux x86_64 uinput ioctl constants
+UI_SET_EVBIT   = 0x40045564
+UI_SET_KEYBIT  = 0x40045565
+UI_DEV_SETUP   = 0x405C5503
+UI_DEV_CREATE  = 0x5501
+UI_DEV_DESTROY = 0x5502
+EV_SYN, SYN_REPORT, EV_KEY = 0, 0, 1
+
+# Physical evdev keycodes (same on US QWERTY and Turkish Q)
+KEYS = {
+    "grave": 41, "enter": 28, "space": 57,
+    "backspace": 14, "delete": 111, "home": 102, "end": 107,
+    "v": 47, "s": 31, "t": 20, "r": 19, "j": 36,
+    "1": 2, "2": 3, "3": 4, "4": 5,
+}
+
+def emit(fd, etype, code, val):
+    os.write(fd, struct.pack("<qqHHi", 0, 0, etype, code, val))
+
+def tap(fd, code, hold=0.025, gap=0.025):
+    emit(fd, EV_KEY, code, 1)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    time.sleep(hold)
+    emit(fd, EV_KEY, code, 0)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    time.sleep(gap)
+
+time.sleep(0.10)
+fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+try:
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+    for kc in KEYS.values():
+        fcntl.ioctl(fd, UI_SET_KEYBIT, kc)
+    setup = struct.pack("<HHHH80sI", 0x03, 0x1234, 0x5678, 1, b"SplitGames-BO2-Join", 0)
+    fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    time.sleep(0.22)
+    # Open console and wait for non-US layouts (e.g. Turkish Q) to emit '"'
+    tap(fd, KEYS["grave"], hold=0.035, gap=0.35)
+    # Clear both sides of cursor (Ctrl+A jumps to line start in CoD console)
+    tap(fd, KEYS["end"], hold=0.02, gap=0.02)
+    for _ in range(10):
+        tap(fd, KEYS["backspace"], hold=0.015, gap=0.015)
+    tap(fd, KEYS["home"], hold=0.02, gap=0.02)
+    for _ in range(10):
+        tap(fd, KEYS["delete"], hold=0.015, gap=0.015)
+    # Send vstr j<slot>, execute, then close console
+    for ch in ("v", "s", "t", "r", "space", "j", slot):
+        tap(fd, KEYS[ch])
+    time.sleep(0.06)
+    tap(fd, KEYS["enter"], hold=0.035, gap=0.08)
+    tap(fd, KEYS["grave"], hold=0.03, gap=0.04)
+finally:
+    try:
+        fcntl.ioctl(fd, UI_DEV_DESTROY)
+    except OSError:
+        pass
+    os.close(fd)

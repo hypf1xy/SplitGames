@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+QUIET=0
+for a in "$@"; do
+  [ "$a" = "--quiet" ] && QUIET=1
+done
+WS="${SPLIT_WORKSPACE:-$HOME/splitgames}"
+log() { [ "$QUIET" -eq 0 ] && echo "$@" || true; }
+
+cd "$WS"
+log "[split-update] cargo clippy..."
+CLIPPY_ARGS=(-p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-gui --all-targets -- -D warnings)
+if [ "$QUIET" -eq 1 ]; then
+  cargo clippy "${CLIPPY_ARGS[@]}" >/dev/null
+else
+  cargo clippy "${CLIPPY_ARGS[@]}"
+fi
+
+log "[split-update] cargo test (core, net, scan, shim, padfwd, rtc)..."
+if [ "$QUIET" -eq 1 ]; then
+  cargo test -p split-core --lib >/dev/null
+  cargo test -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc >/dev/null
+else
+  cargo test -p split-core --lib
+  cargo test -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc
+fi
+
+QMLLINT="$(command -v qmllint || command -v qmllint6 || true)"
+[ -z "$QMLLINT" ] && [ -x /usr/lib/qt6/bin/qmllint ] && QMLLINT=/usr/lib/qt6/bin/qmllint
+if [ -n "$QMLLINT" ] && [ -d "$WS/crates/split-gui" ]; then
+  mapfile -t QML_FILES < <(find "$WS/crates/split-gui" -name '*.qml' -type f | sort)
+  if [ "${#QML_FILES[@]}" -gt 0 ]; then
+    log "[split-update] qmllint (${#QML_FILES[@]} files)..."
+    (
+      TMP_QML_INC="$(mktemp -d)"
+      QML_OUT="$(mktemp)"
+      trap 'rm -rf "$TMP_QML_INC" "$QML_OUT"' EXIT
+      QML_INC=()
+      QML_MOD_DIR="$(find "$WS/target" -path '*/split-gui/*/out/qt-build-utils/qml_modules' -type d -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+      if [ -n "$QML_MOD_DIR" ]; then
+        cp -a "$QML_MOD_DIR/." "$TMP_QML_INC/"
+        while IFS= read -r qmldir_file; do
+          if grep -q 'qml/' "$qmldir_file"; then
+            qdir="$(dirname "$qmldir_file")"
+            [ -e "$qdir/qml" ] || ln -s "$WS/crates/split-gui/qml" "$qdir/qml"
+          fi
+        done < <(find "$TMP_QML_INC" -name qmldir -type f)
+        QML_INC=(-I "$TMP_QML_INC")
+      fi
+      QML_NOISE='is listed as component in .*qmldir but does not exist|not declared as singleton in qmldir'
+      QML_RC=0
+      "$QMLLINT" "${QML_INC[@]}" "${QML_FILES[@]}" >"$QML_OUT" 2>&1 || QML_RC=$?
+      QML_FILTERED="$(grep -Ev "$QML_NOISE" "$QML_OUT" | sed '/^[[:space:]]*$/d' || true)"
+      if [ -n "$QML_FILTERED" ]; then
+        [ "$QUIET" -eq 0 ] && printf '%s\n' "$QML_FILTERED" >&2
+        exit 1
+      fi
+      if [ "$QML_RC" -ne 0 ] && ! grep -qE "$QML_NOISE" "$QML_OUT"; then
+        [ "$QUIET" -eq 0 ] && cat "$QML_OUT" >&2
+        exit "$QML_RC"
+      fi
+    )
+  fi
+fi
+log "[split-update] OK."
