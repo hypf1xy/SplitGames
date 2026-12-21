@@ -1,0 +1,83 @@
+{
+  "schema_ver": 1,
+  "id": "cod-bo2-plutonium",
+  "name": "Call of Duty: Black Ops II (Plutonium LAN)",
+  "description": "Pre-flight checks, LAN flags, and multi-instance port guidance for Black Ops II under Plutonium.",
+  "match": {
+    "steam_appids": [202970, 202990, 212910],
+    "gog_ids": [],
+    "epic_ids": [],
+    "umu_ids": ["umu-202970", "umu-202990", "umu-212910"],
+    "exe_names": ["plutonium-bootstrapper-win32.exe", "t6mp.exe", "t6zm.exe"],
+    "pe_product_names": ["Call of Duty: Black Ops II", "Plutonium"],
+    "pe_original_filenames": ["plutonium-bootstrapper-win32.exe", "t6mp.exe", "t6zm.exe"],
+    "required_files": ["zone/all/common_mp.ff"],
+    "any_files": ["plutonium/info.json"],
+    "aliases": ["black ops 2", "black ops ii", "bo2", "cod bo2", "t6"]
+  },
+  "variants": [
+    {
+      "id": "mp",
+      "label": "Multiplayer (t6mp)",
+      "args": "t6mp \"Z:{gameroot}\" -lan -name \"{profile}\" +set r_fullscreen 0 +set r_noborder 1 +set r_vsync 0",
+      "settings": {
+        "netns": false,
+        "wow64": true,
+        "lowres_600p": true,
+        "vertical_2p": false,
+        "sony_xinput": false,
+        "goldberg_mode": "none",
+        "eos_mode": "none"
+      },
+      "env": {},
+      "notes": "Multiplayer mode (default ports: P1=4976, P2=4977, P3=4978, P4=4979)."
+    },
+    {
+      "id": "zm",
+      "label": "Zombies (t6zm)",
+      "args": "t6zm \"Z:{gameroot}\" -lan -name \"{profile}\" +set r_fullscreen 0 +set r_noborder 1 +set r_vsync 0 +set zombies_minplayers {players}",
+      "settings": {
+        "netns": false,
+        "wow64": true,
+        "lowres_600p": true,
+        "vertical_2p": false,
+        "sony_xinput": false,
+        "goldberg_mode": "none",
+        "eos_mode": "none"
+      },
+      "env": {},
+      "notes": "Zombies mode with automatic zombies_minplayers={players}."
+    }
+  ],
+  "checks": [
+    {
+      "type": "json_min_int",
+      "file": "plutonium/info.json",
+      "field": "revision",
+      "min": 5202,
+      "severity": "error",
+      "message": "Plutonium revision < 5202 uses random LAN GUIDs and can trigger 'You are already connected to the server.'",
+      "fix_hint": "Update Plutonium to r5202 or newer using the official updater (plutonium.exe -update-only)."
+    },
+    {
+      "type": "warn_if_netns_off_with_ip",
+      "ip": "10.200.1.1",
+      "severity": "warn",
+      "message": "Game config or handler references 10.200.1.1 while netns is disabled.",
+      "fix_hint": "Enable netns or switch local connections to 127.0.0.1:<port>."
+    },
+    {
+      "type": "require_args_flag",
+      "flag": "-lan",
+      "severity": "warn",
+      "message": "Launch args do not include -lan.",
+      "fix_hint": "Apply the MP or Zombies variant to restore -lan and -name \"{profile}\"."
+    }
+  ],
+  "settings": {},
+  "env": {},
+  "copy_files": [],
+  "patches": [],
+  "delete_on_close": [],
+  "notes": "Use connect 127.0.0.1:4976 (P1), :4977 (P2), :4978 (P3), :4979 (P4) instead of bare 'localhost' on dual-stack Linux (RFC 6724 returns ::1 first). Set Party Privacy to Open (P). Keep plutonium-bootstrapper-win32.exe cwd in plutonium/."
+}

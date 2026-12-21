@@ -34,7 +34,7 @@ cargo build --release -p split-gui
 
 Notes on existing scripts and tooling:
 - `~/.local/bin/split-update` runs clippy, `split-core` lib tests, `split-net` tests, and `qmllint -I <qml_modules>`. It currently ignores `--full`/`--sync`/`--sudo`/`--no-context` and does not write `~/SplitScreen-Context.md`.
-- All 25 QML files pass `qmllint` with no real warnings. Filter out the `does not exist` and `not declared as singleton in qmldir` lines from `cxx-qt-build`'s generated `qmldir`; they are harmless, and `.github/workflows/ci.yml` ignores them.
+- All 26 QML files pass `qmllint` with no real warnings. Filter out the `does not exist` and `not declared as singleton in qmldir` lines from `cxx-qt-build`'s generated `qmldir`; they are harmless, and `.github/workflows/ci.yml` ignores them.
 
 ## Security and Compatibility Rules
 - Never run `sudo` inside `split-gui`, `split-tui`, or `split-cli`.

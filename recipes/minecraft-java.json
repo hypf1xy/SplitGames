@@ -1,0 +1,31 @@
+{
+  "schema_ver": 1,
+  "id": "minecraft-java",
+  "name": "Minecraft Java (Native LAN)",
+  "description": "Native Linux split-screen defaults without fuse-overlayfs overhead.",
+  "match": {
+    "steam_appids": [],
+    "gog_ids": [],
+    "epic_ids": [],
+    "umu_ids": [],
+    "exe_names": ["apprun", "prismlauncher", "elyhorizon"],
+    "pe_product_names": [],
+    "pe_original_filenames": [],
+    "required_files": [],
+    "any_files": ["AppRun", "usr/bin/prismlauncher"],
+    "aliases": ["minecraft", "elyhorizon", "prism launcher"]
+  },
+  "variants": [],
+  "checks": [],
+  "settings": {
+    "native": true,
+    "no_overlay": true,
+    "netns": false,
+    "sony_xinput": false
+  },
+  "env": {},
+  "copy_files": [],
+  "patches": [],
+  "delete_on_close": [],
+  "notes": "Disable overlay when running an extracted AppImage launcher directly. Use distinct player profiles for separate LAN usernames."
+}

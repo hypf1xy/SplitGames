@@ -32,7 +32,7 @@ QtObject {
     readonly property var enStrings: ({
         "nav.library": "Library", "nav.players": "Controllers & Profiles", "nav.manage": "Add & Manage",
         "nav.system": "System & Maintenance", "nav.settings": "Settings", "nav.editor": "Game Settings",
-        "nav.logs": "Logs", "nav.language": "Language",
+        "nav.fixes": "Fixes", "nav.logs": "Logs", "nav.language": "Language",
         "common.save": "Save", "common.cancel": "Cancel", "common.ok": "OK", "common.yes": "Yes", "common.no": "No",
         "common.reload": "Reload", "common.refresh": "Refresh", "common.browse": "Browse…", "common.apply": "Apply",
         "common.clear": "Clear", "common.copy": "Copy", "common.close": "Close", "common.delete": "Delete",
@@ -64,7 +64,7 @@ QtObject {
     readonly property var trStrings: ({
         "nav.library": "Kütüphane", "nav.players": "Kontrolcüler ve Profiller", "nav.manage": "Ekle ve Yönet",
         "nav.system": "Sistem ve Bakım", "nav.settings": "Ayarlar", "nav.editor": "Oyun Ayarları",
-        "nav.logs": "Kayıtlar", "nav.language": "Dil",
+        "nav.fixes": "Düzeltmeler", "nav.logs": "Kayıtlar", "nav.language": "Dil",
         "common.save": "Kaydet", "common.cancel": "İptal", "common.ok": "Tamam", "common.yes": "Evet", "common.no": "Hayır",
         "common.reload": "Yeniden Yükle", "common.refresh": "Yenile", "common.browse": "Gözat…", "common.apply": "Uygula",
         "common.clear": "Temizle", "common.copy": "Kopyala", "common.close": "Kapat", "common.delete": "Sil",

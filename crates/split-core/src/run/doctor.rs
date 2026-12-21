@@ -267,8 +267,11 @@ fn check_plutonium_revision(ctx: &DoctorCtx<'_>, warnings: &mut Vec<String>) {
                 .join(&pname)
                 .join("windata/AppData/Local/Plutonium/info.json"),
             p_ovl.join("Plutonium/info.json"),
+            p_ovl.join("plutonium/info.json"),
             ctx.game_dir.join("overlay/Plutonium/info.json"),
+            ctx.game_dir.join("overlay/plutonium/info.json"),
             ctx.game_dir.join("Plutonium/info.json"),
+            ctx.game_dir.join("plutonium/info.json"),
         ];
         if !ctx.native {
             candidates.insert(

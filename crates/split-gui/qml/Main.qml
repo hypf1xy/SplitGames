@@ -91,6 +91,7 @@ Window {
         else if (idx === 2) { appBackend.refreshManagerData(); mgrPage.refreshPlugins() }
         else if (idx === 4) appBackend.refreshRelayStats()
         else if (idx === 5 && !settingsPage.hasUnsavedChanges()) settingsPage.loadFromJson(appBackend.uiCfgJson)
+        else if (idx === 6) fixesPage.refresh()
         syncGamepad()
     }
     function switchPage(idx) {
@@ -200,7 +201,7 @@ Window {
         function onPadNavAction(action) { if (!appBackend.anySessionRunning && root.pageIndex === 0 && root.active) libPage.handlePadNav(action) }
         function onAnySessionRunningChanged() { root.syncGamepad() }
         function onUiCfgJsonChanged() { if (!settingsPage.hasUnsavedChanges()) settingsPage.loadFromJson(appBackend.uiCfgJson) }
-        function onGamesModelUpdated() { sharedGameModel.syncFromStore(); libPage.syncFiltered() }
+        function onGamesModelUpdated() { sharedGameModel.syncFromStore(); libPage.syncFiltered(); if (root.pageIndex === 6) fixesPage.refresh() }
         function onPadsModelUpdated() { sharedPadModel.syncFromStore() }
         function onProfilesModelUpdated() { sharedProfileModel.syncFromStore() }
     }
@@ -331,6 +332,7 @@ Window {
                             { idx: 0, icon: "library", tipKey: "nav.library" },
                             { idx: 3, icon: "players", tipKey: "nav.players" },
                             { idx: 2, icon: "gamepad", tipKey: "nav.manage" },
+                            { idx: 6, icon: "fixes",   tipKey: "nav.fixes" },
                             { idx: 4, icon: "system",  tipKey: "nav.system" }
                         ]
                         delegate: Item {
@@ -473,6 +475,7 @@ Window {
                 PadsPage     { id: padsPage;     backend: appBackend; padModel: sharedPadModel; profileModel: sharedProfileModel; pal: root.pal; rootWin: root }
                 SystemPage   { id: sysPage;      backend: appBackend; pal: root.pal; rootWin: root }
                 SettingsPage { id: settingsPage; backend: appBackend; pal: root.pal; rootWin: root }
+                FixesPage    { id: fixesPage;    backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
             }
         }
 

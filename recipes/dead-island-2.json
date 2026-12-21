@@ -1,0 +1,41 @@
+{
+  "schema_ver": 1,
+  "id": "dead-island-2",
+  "name": "Dead Island 2 (EOS Virtual LAN)",
+  "description": "EOS LAN emulator and isolated netns defaults for Dead Island 2.",
+  "match": {
+    "steam_appids": [934700],
+    "gog_ids": [],
+    "epic_ids": [],
+    "umu_ids": ["umu-934700"],
+    "exe_names": ["deadisland-win64-shipping.exe"],
+    "pe_product_names": ["Dead Island 2"],
+    "pe_original_filenames": ["DeadIsland-Win64-Shipping.exe"],
+    "required_files": ["Engine/Binaries/Win64/CrashReportClient.exe"],
+    "any_files": ["DeadIsland/Binaries/Win64/DeadIsland-Win64-Shipping.exe"],
+    "aliases": ["dead island 2", "di2"]
+  },
+  "variants": [],
+  "checks": [
+    {
+      "type": "file_exists",
+      "file": "DeadIsland/Binaries/Win64/DeadIsland-Win64-Shipping.exe",
+      "severity": "info",
+      "message": "Found DeadIsland-Win64-Shipping.exe.",
+      "fix_hint": null
+    }
+  ],
+  "settings": {
+    "netns": true,
+    "eos_mode": "dll",
+    "goldberg_mode": "dll",
+    "wow64": true,
+    "sony_xinput": true
+  },
+  "args": "-windowed -ResX={iw} -ResY={ih}",
+  "env": {},
+  "copy_files": [],
+  "patches": [],
+  "delete_on_close": [],
+  "notes": "Requires split-net.service and split-lan-relay.service active for isolated virtual LAN discovery. Run split-add after enabling EOS/Goldberg DLL modes."
+}

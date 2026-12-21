@@ -311,6 +311,21 @@ pub mod qobject {
         #[cxx_name = "scanGameDir"]
         fn scan_game_dir(self: &SplitApp, path_or_url: &QString) -> QString;
         #[qinvokable]
+        #[cxx_name = "fixesCatalogJson"]
+        fn fixes_catalog_json(self: &SplitApp, slug: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "applyFixJson"]
+        fn apply_fix_json(
+            self: Pin<&mut SplitApp>,
+            slug: &QString,
+            fix_id: &QString,
+            variant_id: &QString,
+            confirm_low_conf: bool,
+        ) -> QString;
+        #[qinvokable]
+        #[cxx_name = "importFixFile"]
+        fn import_fix_file(self: Pin<&mut SplitApp>, path_or_url: &QString) -> QString;
+        #[qinvokable]
         #[cxx_name = "pickNative"]
         fn pick_native(
             self: Pin<&mut SplitApp>,
@@ -351,7 +366,7 @@ use split_core::validate::{valid_evdev_path, valid_hex_color, valid_slug, valida
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -1535,6 +1550,11 @@ impl qobject::SplitApp {
                 let _ = fs::create_dir_all(&d);
                 d
             }
+            "recipes" => {
+                let d = paths.split_root().join("recipes");
+                let _ = fs::create_dir_all(&d);
+                d
+            }
             "ui_json" => {
                 let _ = fs::create_dir_all(paths.gui_config_dir());
                 let f = paths.ui_json();
@@ -2393,6 +2413,300 @@ impl qobject::SplitApp {
         }
     }
 
+    pub fn fixes_catalog_json(&self, slug: &QString) -> QString {
+        let Some(paths) = &self.rust().paths else {
+            return QString::from(json!({"ok": false, "error": "Paths unavailable."}).to_string().as_str());
+        };
+        let recipes_dir = paths.split_root().join("recipes");
+        let catalog = split_scan::load_catalog(Some(&recipes_dir));
+        let sg = slug.to_string().trim().to_owned();
+        if sg.is_empty() || !valid_slug(&sg) {
+            let dummy = split_scan::GameProbe::default();
+            let items: Vec<_> = catalog
+                .iter()
+                .map(|(src, rec)| split_scan::evaluate_recipe(rec, src, &dummy))
+                .collect();
+            return QString::from(
+                json!({
+                    "ok": true,
+                    "slug": "",
+                    "game_name": "",
+                    "matches": items,
+                    "catalog_count": catalog.len(),
+                    "user_recipes_dir": recipes_dir.to_string_lossy(),
+                })
+                .to_string()
+                .as_str(),
+            );
+        }
+        let Some((_, cfg)) = self.rust().games.iter().find(|(s, _)| s == &sg) else {
+            return QString::from(
+                json!({"ok": false, "error": format!("Game not found: {sg}")})
+                    .to_string()
+                    .as_str(),
+            );
+        };
+        let probe = build_game_probe(paths, &sg, cfg);
+        let matches = split_scan::match_catalog(&catalog, &probe);
+        QString::from(
+            json!({
+                "ok": true,
+                "slug": sg,
+                "game_name": cfg.display_name(&sg),
+                "matches": matches,
+                "catalog_count": catalog.len(),
+                "user_recipes_dir": recipes_dir.to_string_lossy(),
+            })
+            .to_string()
+            .as_str(),
+        )
+    }
+
+    pub fn apply_fix_json(
+        mut self: Pin<&mut Self>,
+        slug: &QString,
+        fix_id: &QString,
+        variant_id: &QString,
+        confirm_low_conf: bool,
+    ) -> QString {
+        let sg = slug.to_string().trim().to_owned();
+        let fid = fix_id.to_string().trim().to_owned();
+        let vid = variant_id.to_string().trim().to_owned();
+        if !valid_slug(&sg) || !split_scan::valid_fix_id(&fid) {
+            return QString::from(json!({"err": "Invalid game slug or fix id."}).to_string().as_str());
+        }
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from(json!({"err": "Paths unavailable."}).to_string().as_str());
+        };
+        let recipes_dir = paths.split_root().join("recipes");
+        let catalog = split_scan::load_catalog(Some(&recipes_dir));
+        let Some((src, recipe)) = catalog.iter().find(|(_, r)| r.id == fid) else {
+            return QString::from(json!({"err": format!("Fix not found: {fid}")}).to_string().as_str());
+        };
+        let Some((_, cfg)) = self.rust().games.iter().find(|(s, _)| s == &sg).cloned() else {
+            return QString::from(json!({"err": format!("Game not found: {sg}")}).to_string().as_str());
+        };
+        let probe = build_game_probe(&paths, &sg, &cfg);
+        let eval = split_scan::evaluate_recipe(recipe, src, &probe);
+        if eval.needs_confirmation && !confirm_low_conf {
+            return QString::from(
+                json!({"err": "confirmation_required", "message": "Low-confidence alias match requires confirmation."})
+                    .to_string()
+                    .as_str(),
+            );
+        }
+        let Ok(raw_cfg) = fs::read_to_string(paths.game_json(&sg)) else {
+            return QString::from(json!({"err": "Failed to read game config."}).to_string().as_str());
+        };
+        let Ok(Value::Object(mut map)) = serde_json::from_slice::<Value>(raw_cfg.as_bytes()) else {
+            return QString::from(json!({"err": "Invalid game JSON."}).to_string().as_str());
+        };
+        let old = map.clone();
+        let chosen_var = if !vid.is_empty() {
+            let Some(v) = recipe.variants.iter().find(|x| x.id == vid) else {
+                return QString::from(json!({"err": format!("Variant not found: {vid}")}).to_string().as_str());
+            };
+            Some(v)
+        } else {
+            None
+        };
+
+        const ALLOWED_SETTINGS: &[&str] = &[
+            "native",
+            "netns",
+            "wow64",
+            "lowres_600p",
+            "vertical_2p",
+            "single_monitor_split",
+            "force_16_9",
+            "stretch_wide",
+            "sony_xinput",
+            "goldberg_mode",
+            "goldberg_variant",
+            "eos_mode",
+            "galaxy_mode",
+            "no_overlay",
+            "isolate_tmp",
+            "isolate_dbus",
+            "expose_wayland",
+            "isolate_dev",
+            "grab_cursor",
+            "fps_limit",
+            "mangohud_af",
+            "vkbasalt",
+            "scaler",
+            "steam_runtime",
+            "layout_mode",
+            "divider_px",
+            "hide_panels",
+            "black_backdrop",
+            "cpu_affinity",
+        ];
+
+        for (k, v) in &recipe.settings {
+            if ALLOWED_SETTINGS.contains(&k.as_str()) {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(cv) = chosen_var {
+            for (k, v) in &cv.settings {
+                if ALLOWED_SETTINGS.contains(&k.as_str()) {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
+        let gr_str = map
+            .get("gameroot")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let raw_args = chosen_var
+            .and_then(|cv| cv.args.as_deref())
+            .or(recipe.args.as_deref());
+        if let Some(tpl) = raw_args {
+            let expanded = tpl.replace("{gameroot}", &gr_str);
+            if expanded.contains('\0') {
+                return QString::from(json!({"err": "Invalid NUL byte in args."}).to_string().as_str());
+            }
+            map.insert("args".into(), Value::String(expanded));
+        }
+
+        let mut env_obj = map
+            .get("env")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (ek, ev) in &recipe.env {
+            let k = ek.trim();
+            if !k.is_empty() && !k.contains('\0') && !ev.contains('\0') {
+                env_obj.insert(k.to_owned(), Value::String(ev.clone()));
+            }
+        }
+        if let Some(cv) = chosen_var {
+            for (ek, ev) in &cv.env {
+                let k = ek.trim();
+                if !k.is_empty() && !k.contains('\0') && !ev.contains('\0') {
+                    env_obj.insert(k.to_owned(), Value::String(ev.clone()));
+                }
+            }
+        }
+        map.insert("env".into(), Value::Object(env_obj));
+
+        let copy_files = chosen_var
+            .filter(|cv| !cv.copy_files.is_empty())
+            .map(|cv| &cv.copy_files)
+            .unwrap_or(&recipe.copy_files);
+        let patches = chosen_var
+            .filter(|cv| !cv.patches.is_empty())
+            .map(|cv| &cv.patches)
+            .unwrap_or(&recipe.patches);
+        let delete_on_close = chosen_var
+            .filter(|cv| !cv.delete_on_close.is_empty())
+            .map(|cv| &cv.delete_on_close)
+            .unwrap_or(&recipe.delete_on_close);
+        if !copy_files.is_empty() || !patches.is_empty() || !delete_on_close.is_empty() {
+            let handler = json!({
+                "copy_files": copy_files,
+                "patches": patches,
+                "delete_on_close": delete_on_close,
+            });
+            let mut hbytes = serde_json::to_vec_pretty(&handler).unwrap_or_default();
+            hbytes.push(b'\n');
+            if let Err(e) = split_core::atomic::atomic_write_bytes(
+                &paths.handlers_dir().join(format!("{sg}.json")),
+                &hbytes,
+                0o644,
+            ) {
+                return QString::from(json!({"err": e.to_string()}).to_string().as_str());
+            }
+        }
+
+        fn sf<'a>(m: &'a Map<String, Value>, k: &str, fb: &'a str) -> &'a str {
+            m.get(k).and_then(Value::as_str).unwrap_or(fb)
+        }
+        let need_add = (sf(&map, "goldberg_mode", "none") != "none"
+            && (sf(&map, "goldberg_mode", "none") != sf(&old, "goldberg_mode", "none")
+                || sf(&map, "goldberg_variant", "experimental")
+                    != sf(&old, "goldberg_variant", "experimental")))
+            || (sf(&map, "eos_mode", "none") == "dll" && sf(&old, "eos_mode", "none") != "dll")
+            || (sf(&map, "galaxy_mode", "none") == "dll"
+                && sf(&old, "galaxy_mode", "none") != "dll");
+
+        if let Err(e) = save_game_json(&paths, &sg, &Value::Object(map)) {
+            return QString::from(json!({"err": e.to_string()}).to_string().as_str());
+        }
+        self.as_mut().refresh_all();
+        let label = chosen_var.map_or(recipe.name.as_str(), |v| v.label.as_str());
+        let msg = format!("Applied fix '{label}' to {sg} (backup created).");
+        self.as_mut().set_status_message(QString::from(msg.as_str()));
+        self.as_mut().game_saved(slug.clone());
+        QString::from(
+            json!({
+                "ok": true,
+                "need_add": need_add,
+                "notes": chosen_var.filter(|v| !v.notes.is_empty()).map_or(recipe.notes.as_str(), |v| v.notes.as_str()),
+            })
+            .to_string()
+            .as_str(),
+        )
+    }
+
+    pub fn import_fix_file(mut self: Pin<&mut Self>, path_or_url: &QString) -> QString {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const MAX_FIX_BYTES: u64 = 1024 * 1024;
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths unavailable.");
+        };
+        let raw_p = file_url_to_local_path(&path_or_url.to_string());
+        let src = Path::new(raw_p.trim());
+        let f = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(src)
+        {
+            Ok(f) => f,
+            Err(e) => return QString::from(format!("Cannot open file: {e}").as_str()),
+        };
+        let Ok(meta) = f.metadata() else {
+            return QString::from("Cannot inspect file.");
+        };
+        if !meta.is_file() || meta.len() > MAX_FIX_BYTES {
+            return QString::from("Fix file must be a regular JSON file <= 1 MiB.");
+        }
+        let mut buf = Vec::new();
+        if let Err(e) = f.take(MAX_FIX_BYTES + 1).read_to_end(&mut buf) {
+            return QString::from(format!("Read failed: {e}").as_str());
+        }
+        if buf.len() as u64 > MAX_FIX_BYTES {
+            return QString::from("Fix file exceeds 1 MiB limit.");
+        }
+        let rec: split_scan::FixRecipe = match serde_json::from_slice(&buf) {
+            Ok(r) => r,
+            Err(e) => return QString::from(format!("Invalid fix JSON: {e}").as_str()),
+        };
+        if rec.schema_ver != split_scan::FIX_SCHEMA_VER {
+            return QString::from(format!("Unsupported schema_ver: {}", rec.schema_ver).as_str());
+        }
+        if !split_scan::valid_fix_id(&rec.id) {
+            return QString::from(format!("Invalid fix id: {}", rec.id).as_str());
+        }
+        let mut out = match serde_json::to_vec_pretty(&rec) {
+            Ok(b) => b,
+            Err(e) => return QString::from(e.to_string().as_str()),
+        };
+        out.push(b'\n');
+        let dst = paths.split_root().join("recipes").join(format!("{}.json", rec.id));
+        if let Err(e) = split_core::atomic::atomic_write_bytes(&dst, &out, 0o644) {
+            return QString::from(e.to_string().as_str());
+        }
+        let msg = format!("Imported fix recipe: {}", rec.id);
+        self.as_mut().set_status_message(QString::from(msg.as_str()));
+        QString::default()
+    }
+
     pub fn on_cli_done_refresh(mut self: Pin<&mut Self>, kind: &str, code: i32) {
         match kind {
             "launch" => {
@@ -2563,4 +2877,76 @@ pub fn set_app_icon() {
 
 pub fn set_app_version(version: &str) {
     qobject::sg_set_app_version(&cxx_qt_lib::QString::from(version));
+}
+
+
+fn read_small_hook_text(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn build_game_probe(paths: &SplitPaths, slug: &str, cfg: &GameConfig) -> split_scan::GameProbe {
+    let gdir = paths.games_dir().join(slug);
+    let mut overlay_dirs = Vec::new();
+    for rel in ["overlay", "overlay_p1", "overlay_p2", "overlay_p3", "overlay_p4"] {
+        let cand = gdir.join(rel);
+        if cand.is_dir() {
+            overlay_dirs.push(cand);
+        }
+    }
+    let mut hook_parts = Vec::new();
+    if let Some(env_map) = &cfg.env
+        && let Ok(es) = serde_json::to_string(env_map)
+    {
+        hook_parts.push(es);
+    }
+    let hdir = paths.handlers_dir();
+    let hjson = hdir.join(format!("{slug}.json"));
+    if let Some(txt) = read_small_hook_text(&hjson) {
+        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+            for key in ["pre_hooks", "post_hooks"] {
+                if let Some(arr) = val.get(key).and_then(Value::as_array) {
+                    for cmd in arr {
+                        if let Some(items) = cmd.as_array() {
+                            for tok in items.iter().filter_map(Value::as_str) {
+                                let low = tok.to_ascii_lowercase();
+                                if (low.ends_with(".py") || low.ends_with(".sh"))
+                                    && !tok.contains("..")
+                                {
+                                    let hp = if Path::new(tok).is_absolute() {
+                                        PathBuf::from(tok)
+                                    } else {
+                                        hdir.join(tok)
+                                    };
+                                    if let Some(ht) = read_small_hook_text(&hp) {
+                                        hook_parts.push(ht);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        hook_parts.push(txt);
+    }
+    let root = cfg
+        .gameroot
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    split_scan::build_probe(
+        &root,
+        overlay_dirs,
+        cfg.display_name(slug).to_owned(),
+        cfg.exe.clone(),
+        cfg.steam_appid.flatten(),
+        cfg.args.clone().unwrap_or_default(),
+        cfg.netns.unwrap_or(false),
+        hook_parts.join("\n"),
+        Some(&paths.home),
+    )
 }

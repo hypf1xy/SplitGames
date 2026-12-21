@@ -63,6 +63,8 @@ Item {
             return "<path d='M19.2 12a7.2 7.2 0 1 1-2.1-5.1L19 8.8M19 4.8v4h-4' stroke='" + c + "' stroke-width='" + sw + "'/>"
         if (n === "copy")
             return "<rect x='9' y='9' width='10.5' height='10.5' rx='2' stroke='" + c + "' stroke-width='" + sw + "'/><path d='M15 9V5.5a1 1 0 0 0-1-1H5.5a1 1 0 0 0-1 1V14a1 1 0 0 0 1 1H9' stroke='" + c + "' stroke-width='" + sw + "'/>"
+        if (n === "fixes")
+            return "<path d='M12 3l7 3v5c0 4.8-3 8.4-7 10-4-1.6-7-5.2-7-10V6l7-3z' stroke='" + c + "' stroke-width='" + sw + "'/><path d='M9 12.2l2 2.1 4.2-4.4' stroke='" + c + "' stroke-width='" + sw + "'/>"
         if (n === "globe")
             return "<circle cx='12' cy='12' r='8.5' stroke='" + c + "' stroke-width='" + sw + "'/><path d='M3.8 12h16.4M12 3.5c3.5 3.6 3.5 13.4 0 17M12 3.5c-3.5 3.6-3.5 13.4 0 17' stroke='" + c + "' stroke-width='" + sw + "'/>"
         return "<circle cx='12' cy='12' r='8.5' stroke='" + c + "' stroke-width='" + sw + "'/><path d='M12 11.2V16' stroke='" + c + "' stroke-width='" + sw + "'/><circle cx='12' cy='8' r='0.95' fill='" + c + "'/>"
