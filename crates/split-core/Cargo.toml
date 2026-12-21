@@ -16,6 +16,7 @@ nix.workspace = true
 zbus.workspace = true
 goblin.workspace = true
 evdev.workspace = true
+split-padfwd = { path = "../split-padfwd" }
 zip.workspace = true
 tar.workspace = true
 flate2.workspace = true

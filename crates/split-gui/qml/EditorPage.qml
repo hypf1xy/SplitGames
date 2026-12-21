@@ -282,6 +282,51 @@ Item {
         else { fileDlg.currentFolder = startUrl || backend.homeUrl; fileDlg.open() }
     }
 
+    function applyScanResult(rawJson) {
+        let res = {}
+        try { res = JSON.parse(rawJson || "{}") } catch (e) { showMsg("Scan Error", String(e)); return }
+        if (!res.ok || !res.profile || !res.profile.draft) {
+            showMsg("Scan Failed", String(res.error || "Unknown scanner error."))
+            return
+        }
+        const draft = res.profile.draft
+        const signals = Array.isArray(res.profile.signals) ? res.profile.signals : []
+        const warnings = Array.isArray(res.profile.warnings) ? res.profile.warnings : []
+        const valWarnings = Array.isArray(res.validation_warnings) ? res.validation_warnings : []
+        const backends = Array.isArray(draft.backends) ? draft.backends : []
+
+        if (draft.name) edName.text = String(draft.name)
+        if (draft.executable) {
+            const rel = backend.exeRelativeToRoot(backend.pathToUrl(String(draft.executable)), edRoot.text)
+            try {
+                const rr = JSON.parse(rel || "{}")
+                if (!rr.err && rr.root && rr.exe) { edRoot.text = rr.root; edExe.text = rr.exe }
+                else edExe.text = String(draft.executable)
+            } catch (e) { edExe.text = String(draft.executable) }
+        }
+        if (draft.arch === "x64" || draft.arch === "x86") ed.setCombo(cbArch, draft.arch, "x64")
+        cbNative.checked = (draft.engine === "native_linux")
+
+        const backendKinds = []
+        for (let i = 0; i < backends.length; i++) {
+            const k = backends[i] && backends[i].kind ? String(backends[i].kind) : ""
+            if (k && backendKinds.indexOf(k) < 0) backendKinds.push(k)
+        }
+        if (backendKinds.indexOf("steam_lan") >= 0 && cbGbMode.currentText === "none") ed.setCombo(cbGbMode, "dll", "none")
+        if (backendKinds.indexOf("eos_lan") >= 0) ed.setCombo(cbEos, "dll", "none")
+        if (backendKinds.indexOf("galaxy_lan") >= 0) ed.setCombo(cbGalaxy, "dll", "none")
+
+        let summary = "Engine: " + String(draft.engine || "unknown")
+            + "\nArch: " + String(draft.arch || "unknown")
+            + "\nExecutable: " + edExe.text
+            + "\nBackends: " + (backendKinds.length > 0 ? backendKinds.join(", ") : "none")
+            + "\nSignals: " + signals.length
+            + "\n\nReview changes and click Save to persist."
+        const allWarns = warnings.concat(valWarnings)
+        if (allWarns.length > 0) summary += "\n\nWarnings:\n- " + allWarns.join("\n- ")
+        showMsg("Folder Scan Complete", summary)
+    }
+
     function runSlugAct(label, tool, extraArgs) {
         if (!slug) return
         const args = (tool === "split-stream") ? [tool, extraArgs[0], slug, extraArgs[1]] : [tool, slug].concat(extraArgs)
@@ -301,6 +346,7 @@ Item {
                 onActivated: (idx) => { const sg = ed.gameModel.slugAt(idx); if (sg && sg !== ed.slug) ed.loadGame(sg) }
             }
             Item { Layout.fillWidth: true }
+            Controls.Button { text: "Scan Folder"; enabled: ed.slug.length > 0; onClicked: { scanDirDlg.currentFolder = edRoot.text ? backend.pathToUrl(edRoot.text) : backend.homeUrl; scanDirDlg.open() } }
             Controls.Button { text: "Reload"; onClicked: ed.loadGame(ed.slug) }
             Controls.Button {
                 text: "Actions ▾"; onClicked: actionsMenu.open()
@@ -674,6 +720,15 @@ RowLayout { spacing: 8; Controls.Button { text: "Reload Overlay"; onClicked: ed.
                 const res = JSON.parse(backend.exeRelativeToRoot(u, edRoot.text) || "{}")
                 if (res.err) ed.showMsg("Outside Game Root", res.err); else { edRoot.text = res.root; edExe.text = res.exe }
             }
+        }
+    }
+    Dialogs.FolderDialog {
+        id: scanDirDlg
+        onAccepted: {
+            const dirPath = backend.urlToPath(selectedFolder.toString())
+            if (!dirPath) return
+            edRoot.text = dirPath
+            ed.applyScanResult(backend.scanGameDir(dirPath))
         }
     }
     Dialogs.FileDialog {

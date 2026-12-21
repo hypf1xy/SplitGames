@@ -23,11 +23,13 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
-        run: cargo clippy -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net --all-targets -- -D warnings
+        run: cargo clippy -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc --all-targets -- -D warnings
       - name: Test split-core
         run: cargo test -p split-core --lib
       - name: Test split-net
         run: cargo test -p split-net
+      - name: Test split-scan, split-net-shim, split-padfwd, split-rtc
+        run: cargo test -p split-scan -p split-net-shim -p split-padfwd -p split-rtc
 
   shellcheck:
     runs-on: ubuntu-26.04

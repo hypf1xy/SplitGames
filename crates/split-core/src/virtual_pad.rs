@@ -3,9 +3,11 @@
 use crate::sysutil::write_atomic;
 use evdev::uinput::VirtualDevice;
 use evdev::{
-    AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventSummary, EventType, InputEvent,
-    InputId, KeyCode, UinputAbsSetup,
+    AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventSummary, EventType, FFEffect,
+    FFEffectCode, FFEffectData, FFEffectKind, FFReplay, FFTrigger, InputEvent, InputId, KeyCode,
+    UInputCode, UinputAbsSetup,
 };
+use split_padfwd::{RumbleScheduler, RumbleState};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
@@ -15,7 +17,7 @@ use std::os::fd::AsFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const X360_VENDOR: u16 = 0x045e;
 pub const X360_PRODUCT: u16 = 0x028e;
@@ -134,6 +136,13 @@ pub fn create_virtual_x360(name: &str) -> Result<VirtualDevice, String> {
         ))
         .with_keys(&keys)
         .map_err(|e| format!("uinput with_keys failed: {e}"))?
+        .with_ff(&{
+            let mut ff = AttributeSet::<FFEffectCode>::new();
+            ff.insert(FFEffectCode::FF_RUMBLE);
+            ff
+        })
+        .map_err(|e| format!("uinput with_ff failed: {e}"))?
+        .with_ff_effects_max(16)
         .with_absolute_axis(&UinputAbsSetup::new(
             AbsoluteAxisCode::ABS_X,
             x360_stick_info(),
@@ -208,10 +217,7 @@ pub fn build_input_whitelist_args(allowed_nodes: &[PathBuf]) -> Result<Vec<Strin
         if s.contains('\0') || !node.starts_with("/dev/input") {
             return Err(format!("Refusing non-/dev/input node: {s}"));
         }
-        if node
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
+        if node.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(format!("Refusing traversal in device path: {s}"));
         }
         let Some(fname) = node.file_name().and_then(|f| f.to_str()) else {
@@ -313,6 +319,59 @@ fn open_matching_physical(
     None
 }
 
+fn allocate_ff_slot_id(
+    requested: i16,
+    stored: &BTreeMap<i16, (u16, u16, u16, u16)>,
+    max_effects: usize,
+) -> Option<i16> {
+    if requested >= 0 && (requested as usize) < max_effects {
+        return Some(requested);
+    }
+    (0..max_effects as i16).find(|id| !stored.contains_key(id))
+}
+
+fn apply_physical_rumble(
+    dev: &mut Device,
+    supported: bool,
+    active_ff: &mut Option<FFEffect>,
+    state: RumbleState,
+) {
+    if state == RumbleState::ZERO {
+        *active_ff = None;
+        return;
+    }
+    if !supported {
+        return;
+    }
+    let data = FFEffectData {
+        direction: 0,
+        trigger: FFTrigger {
+            button: 0,
+            interval: 0,
+        },
+        replay: FFReplay {
+            length: 0,
+            delay: 0,
+        },
+        kind: FFEffectKind::Rumble {
+            strong_magnitude: state.strong,
+            weak_magnitude: state.weak,
+        },
+    };
+    if let Some(eff) = active_ff.as_mut()
+        && eff.update(data).is_ok()
+        && eff.play(1).is_ok()
+    {
+        return;
+    }
+    *active_ff = None;
+    if let Ok(mut eff) = dev.upload_ff_effect(data)
+        && eff.play(1).is_ok()
+    {
+        *active_ff = Some(eff);
+    }
+}
+
 pub fn run_virtual_x360_bridge(
     target_event: Option<&Path>,
     match_sub: Option<&str>,
@@ -354,7 +413,13 @@ pub fn run_virtual_x360_bridge(
         node_list.join(", ")
     );
 
+    const MAX_FF_EFFECTS: usize = 16;
+
     let mut out_batch = Vec::with_capacity(32);
+    let mut stored_ff: BTreeMap<i16, (u16, u16, u16, u16)> = BTreeMap::new();
+    let mut rumble_sched = RumbleScheduler::new();
+    let mut last_rumble = RumbleState::ZERO;
+
     while !STOP_BRIDGE.load(Ordering::SeqCst) {
         let Some((src_path, mut src_dev)) = open_matching_physical(target_event, match_sub, name)
         else {
@@ -368,50 +433,159 @@ pub fn run_virtual_x360_bridge(
             );
         }
         let abs_map = collect_abs_info(&src_dev);
+        let phys_supports_rumble = src_dev
+            .supported_ff()
+            .is_some_and(|ff| ff.contains(FFEffectCode::FF_RUMBLE));
+        let mut active_phys_ff: Option<FFEffect> = None;
         println!(
-            "[split-pad] Attached physical pad {} ({})",
+            "[split-pad] Attached physical pad {} ({}, rumble={})",
             src_path.display(),
-            src_dev.name().unwrap_or("unknown")
+            src_dev.name().unwrap_or("unknown"),
+            phys_supports_rumble
         );
 
         loop {
             if STOP_BRIDGE.load(Ordering::SeqCst) {
                 break;
             }
-            let pfd = [PollFd::new(src_dev.as_fd(), PollFlags::POLLIN)];
-            match poll(&mut pfd.clone(), PollTimeout::from(250u16)) {
-                Ok(0) => continue,
-                Err(Errno::EINTR) => continue,
-                Err(e) => {
-                    eprintln!("[split-pad] poll error on {}: {e}", src_path.display());
-                    break;
+            let timeout_ms = if last_rumble != RumbleState::ZERO {
+                50u16
+            } else {
+                250u16
+            };
+            let (src_ready, src_hup, vdev_ready) = {
+                let mut pfds = [
+                    PollFd::new(src_dev.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(vdev.as_fd(), PollFlags::POLLIN),
+                ];
+                match poll(&mut pfds, PollTimeout::from(timeout_ms)) {
+                    Err(Errno::EINTR) => continue,
+                    Err(e) => {
+                        eprintln!("[split-pad] poll error on {}: {e}", src_path.display());
+                        break;
+                    }
+                    Ok(0) => (false, false, false),
+                    Ok(_) => {
+                        let s_rev = pfds[0].revents().unwrap_or_else(PollFlags::empty);
+                        let v_rev = pfds[1].revents().unwrap_or_else(PollFlags::empty);
+                        (
+                            s_rev.contains(PollFlags::POLLIN),
+                            s_rev.intersects(PollFlags::POLLERR | PollFlags::POLLHUP),
+                            v_rev.contains(PollFlags::POLLIN),
+                        )
+                    }
                 }
-                Ok(_) => {}
+            };
+
+            let now = Instant::now();
+            if vdev_ready {
+                let v_events: Vec<InputEvent> = match vdev.fetch_events() {
+                    Ok(it) => it.collect(),
+                    Err(e) => {
+                        eprintln!("[split-pad] WARN: vdev fetch_events failed: {e}");
+                        Vec::new()
+                    }
+                };
+                for ev in v_events {
+                    match ev.destructure() {
+                        EventSummary::UInput(u_ev, UInputCode::UI_FF_UPLOAD, _) => {
+                            if let Ok(mut up) = vdev.process_ff_upload(u_ev) {
+                                let eid = allocate_ff_slot_id(
+                                    up.effect_id(),
+                                    &stored_ff,
+                                    MAX_FF_EFFECTS,
+                                );
+                                if let Some(id) = eid {
+                                    up.set_effect_id(id);
+                                    let data = up.effect();
+                                    if let FFEffectKind::Rumble {
+                                        strong_magnitude,
+                                        weak_magnitude,
+                                    } = data.kind
+                                    {
+                                        stored_ff.insert(
+                                            id,
+                                            (
+                                                strong_magnitude,
+                                                weak_magnitude,
+                                                data.replay.delay,
+                                                data.replay.length,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        EventSummary::UInput(u_ev, UInputCode::UI_FF_ERASE, _) => {
+                            if let Ok(er) = vdev.process_ff_erase(u_ev) {
+                                let id = er.effect_id() as i16;
+                                stored_ff.remove(&id);
+                                rumble_sched.erase(id);
+                            }
+                        }
+                        EventSummary::ForceFeedback(_, code, val)
+                            if code != FFEffectCode::FF_GAIN
+                                && code != FFEffectCode::FF_AUTOCENTER =>
+                        {
+                            let id = code.0 as i16;
+                            if val > 0 {
+                                if let Some(&(strong, weak, delay_ms, length_ms)) =
+                                    stored_ff.get(&id)
+                                {
+                                    rumble_sched.play(id, strong, weak, delay_ms, length_ms, now);
+                                }
+                            } else {
+                                rumble_sched.erase(id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
 
-            match src_dev.fetch_events() {
-                Ok(events) => {
-                    out_batch.clear();
-                    for ev in events {
-                        if let Some(mapped) = map_event_to_x360(ev, &abs_map) {
-                            out_batch.push(mapped);
+            if let Some(next_rumble) = rumble_sched.tick(now) {
+                last_rumble = next_rumble;
+                apply_physical_rumble(
+                    &mut src_dev,
+                    phys_supports_rumble,
+                    &mut active_phys_ff,
+                    next_rumble,
+                );
+            }
+
+            if src_ready {
+                match src_dev.fetch_events() {
+                    Ok(events) => {
+                        out_batch.clear();
+                        for ev in events {
+                            if let Some(mapped) = map_event_to_x360(ev, &abs_map) {
+                                out_batch.push(mapped);
+                            }
+                        }
+                        if !out_batch.is_empty() {
+                            out_batch.push(InputEvent::new(EV_SYN, SYN_REPORT, 0));
+                            let _ = vdev.emit(&out_batch);
                         }
                     }
-                    if !out_batch.is_empty() {
-                        out_batch.push(InputEvent::new(EV_SYN, SYN_REPORT, 0));
-                        let _ = vdev.emit(&out_batch);
+                    Err(e) => {
+                        eprintln!(
+                            "[split-pad] Physical pad disconnected ({}): {e}; keeping virtual slot alive.",
+                            src_path.display()
+                        );
+                        break;
                     }
                 }
-                Err(e) => {
-                    eprintln!(
-                        "[split-pad] Physical pad disconnected ({}): {e}; keeping virtual slot alive.",
-                        src_path.display()
-                    );
-                    let _ = vdev.emit(&neutral_events());
-                    break;
-                }
+            } else if src_hup {
+                eprintln!(
+                    "[split-pad] Physical pad hangup ({}); keeping virtual slot alive.",
+                    src_path.display()
+                );
+                break;
             }
         }
+        rumble_sched.clear();
+        last_rumble = RumbleState::ZERO;
+        drop(active_phys_ff);
         let _ = vdev.emit(&neutral_events());
     }
 
@@ -550,7 +724,10 @@ mod tests {
     #[test]
     fn map_event_normalizes_sticks_digital_triggers_and_buttons() {
         let mut abs = BTreeMap::new();
-        abs.insert(AbsoluteAxisCode::ABS_X.0, AbsInfo::new(128, 0, 255, 0, 0, 0));
+        abs.insert(
+            AbsoluteAxisCode::ABS_X.0,
+            AbsInfo::new(128, 0, 255, 0, 0, 0),
+        );
         let ev_x = InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, 255);
         let mx = map_event_to_x360(ev_x, &abs).unwrap();
         assert_eq!(mx.value(), 32767);
@@ -591,5 +768,17 @@ mod tests {
         assert!(build_input_whitelist_args(&[PathBuf::from("/dev/sda")]).is_err());
         assert!(build_input_whitelist_args(&[PathBuf::from("/dev/input/../sda")]).is_err());
         assert!(build_input_whitelist_args(&[PathBuf::from("/dev/input/mice")]).is_err());
+    }
+
+    #[test]
+    fn allocate_ff_slot_id_assigns_reuses_and_caps_slots() {
+        let mut stored = BTreeMap::new();
+        assert_eq!(allocate_ff_slot_id(3, &stored, 4), Some(3));
+        stored.insert(0, (1, 1, 0, 100));
+        stored.insert(1, (1, 1, 0, 100));
+        assert_eq!(allocate_ff_slot_id(-1, &stored, 3), Some(2));
+        stored.insert(2, (1, 1, 0, 100));
+        assert_eq!(allocate_ff_slot_id(-1, &stored, 3), None);
+        assert_eq!(allocate_ff_slot_id(1, &stored, 3), Some(1));
     }
 }
