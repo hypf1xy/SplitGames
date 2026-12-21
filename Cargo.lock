@@ -3125,6 +3125,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "split-scan"
+version = "3.2.1"
+dependencies = [
+ "goblin",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "split-tui"
 version = "3.2.1"
 dependencies = [

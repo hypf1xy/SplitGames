@@ -7,6 +7,7 @@ members = [
     "crates/split-backdrop",
     "crates/split-tui",
     "crates/split-net",
+    "crates/split-scan",
 ]
 
 [workspace.package]

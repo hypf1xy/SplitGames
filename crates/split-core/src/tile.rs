@@ -247,7 +247,10 @@ pub fn get_monitors(wm: &str) -> Vec<(i32, i32, i32, i32)> {
     {
         for m in arr {
             if let Some(obj) = m.as_object()
-                && !obj.get("disabled").and_then(Value::as_bool).unwrap_or(false)
+                && !obj
+                    .get("disabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
             {
                 let x = obj.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
                 let y = obj.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
@@ -327,7 +330,10 @@ fn tile_hyprland(geo: &[GeoRect], pids: &[i32], matches: &[String]) {
                 || matches.iter().any(|m| combined.contains(m.as_str()))
         };
         if hit {
-            let floating = obj.get("floating").and_then(Value::as_bool).unwrap_or(false);
+            let floating = obj
+                .get("floating")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             wins.push((pid, addr.to_string(), floating));
         }
     }
@@ -379,7 +385,9 @@ fn tile_niri(geo: &[GeoRect], pids: &[i32], matches: &[String]) {
     let mut wins: Vec<(i32, String, bool)> = Vec::new();
     for w in windows {
         let Some(obj) = w.as_object() else { continue };
-        let Some(id_val) = obj.get("id") else { continue };
+        let Some(id_val) = obj.get("id") else {
+            continue;
+        };
         let wid = match id_val {
             Value::Number(n) => n.to_string(),
             Value::String(s) => s.clone(),
@@ -652,42 +660,71 @@ pub fn compute_tile_geo(
     geo
 }
 
+/// Validates an optional sandbox session token embedded in generated KWin tracker scripts.
+#[must_use]
+pub fn validate_session_token(token: &str) -> bool {
+    (8..=64).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 fn build_kwin_js(geo: &[GeoRect], extra_matches: &[String], target_pids: &[i32]) -> String {
+    build_kwin_js_with_session(geo, extra_matches, target_pids, None)
+}
+
+/// Builds a KWin 6 script that tracks windows by host `gamescope` PID (even across empty
+/// `app_id` or window recreation) and tracks signal handlers for clean teardown.
+pub fn build_kwin_js_with_session(
+    geo: &[GeoRect],
+    extra_matches: &[String],
+    target_pids: &[i32],
+    session_token: Option<&str>,
+) -> String {
     let geo_j = serde_json::to_string(geo).unwrap_or_else(|_| "[]".into());
     let extra_j = serde_json::to_string(extra_matches).unwrap_or_else(|_| "[]".into());
     let pids_j = serde_json::to_string(target_pids).unwrap_or_else(|_| "[]".into());
+    let tok_j = session_token
+        .filter(|t| validate_session_token(t))
+        .and_then(|t| serde_json::to_string(t).ok())
+        .unwrap_or_else(|| "null".into());
     let lines = [
         "(function() {".to_string(),
-        format!("  var geo = {geo_j}; var extra = {extra_j}; var targetPids = {pids_j};"),
+        format!("  var geo = {geo_j}; var extra = {extra_j}; var targetPids = {pids_j}; var sessionToken = {tok_j};"),
+        "  var wsConns = [], winConns = {}, watched = {}, retries = {};".into(),
         "  function isTarget(w) {".into(),
         "    if (!w || w.deleted || w.desktopWindow || w.popupWindow) return false;".into(),
         "    var rc = (w.resourceClass || '').toLowerCase(), rn = (w.resourceName || '').toLowerCase();".into(),
         "    var s = (rc + ' ' + rn + ' ' + (w.caption || '')).toLowerCase();".into(),
         "    if (s.indexOf('crashreport') >= 0 || s.indexOf('crashhandler') >= 0) return false;".into(),
-        "    if (targetPids.length > 0) return targetPids.indexOf(w.pid) >= 0 && (rc === 'gamescope' || rc === 'gamescope-kbm' || rn === 'gamescope' || w.normalWindow !== false);".into(),
+        "    if (targetPids.length > 0) return targetPids.indexOf(w.pid) >= 0 && (rc === '' || rc === 'gamescope' || rc === 'gamescope-kbm' || rn === 'gamescope' || w.normalWindow !== false);".into(),
         "    if (extra.length === 0 && (rc === 'gamescope' || rc === 'gamescope-kbm' || rn === 'gamescope')) return true;".into(),
         "    if (w.normalWindow === false) return false;".into(),
         "    if (rc === 'lutris' || rc === 'konsole' || rc === 'dolphin' || rc === 'firefox' || rc === 'plasmashell' || rc === 'steam') return false;".into(),
         "    for (var k = 0; k < extra.length; k++) { if (s.indexOf(extra[k]) >= 0) return true; }".into(),
         "    return false; }".into(),
-        "  var initDone = false, tiling = false, watched = {}, retries = {};".into(),
+        "  var initDone = false, tiling = false;".into(),
+        "  function disconnectWin(wid) { var c = winConns[wid]; if (c) { try { c.sig.disconnect(c.fn); } catch (e) {} delete winConns[wid]; delete watched[wid]; delete retries[wid]; } }".into(),
+        "  function cleanup() { for (var i = 0; i < wsConns.length; i++) { try { wsConns[i].sig.disconnect(wsConns[i].fn); } catch (e) {} } wsConns = []; for (var wid in winConns) { disconnectWin(wid); } }".into(),
+        "  function listWins() { if (workspace && workspace.windowList) return workspace.windowList(); if (workspace && workspace.clientList) return workspace.clientList(); return []; }".into(),
         "  function tileAll() { if (tiling) return; tiling = true; try {".into(),
-        "    var wins = (workspace.windowList ? workspace.windowList() : workspace.clientList()).filter(isTarget);".into(),
+        "    var wins = listWins().filter(isTarget);".into(),
         "    wins.sort(function(a, b) { var ia = targetPids.indexOf(a.pid), ib = targetPids.indexOf(b.pid); if (ia >= 0 && ib >= 0 && ia !== ib) return ia - ib; return ((a.pid || 0) - (b.pid || 0)); });".into(),
         "    if (!initDone && wins.length > 0) { initDone = true; if (!isTarget(workspace.activeWindow)) { try { workspace.activeWindow = wins[0]; } catch (e) {} } }".into(),
         "    var keepTop = isTarget(workspace.activeWindow);".into(),
         "    for (var i = 0; i < wins.length && i < geo.length; i++) {".into(),
         "      var w = wins[i], g = geo[i], wid = '' + (w.internalId || i);".into(),
         "      try { w.fullScreen = false; w.setMaximize(false, false); w.noBorder = true; w.keepAbove = keepTop; } catch (e) {}".into(),
-        "      if (!watched[wid] && w.frameGeometryChanged) { watched[wid] = true; try { w.frameGeometryChanged.connect(function() { if (!tiling) sched(); }); } catch (e) {} }".into(),
+        "      if (!watched[wid] && w.frameGeometryChanged) { watched[wid] = true; var cb = function() { if (!tiling) sched(); }; try { w.frameGeometryChanged.connect(cb); winConns[wid] = { sig: w.frameGeometryChanged, fn: cb }; } catch (e) {} }".into(),
         "      try { var fg = w.frameGeometry; if (!fg || Math.abs(fg.x - g.x) > 1 || Math.abs(fg.y - g.y) > 1 || Math.abs(fg.width - g.w) > 1 || Math.abs(fg.height - g.h) > 1) { if ((retries[wid] || 0) < 5) { retries[wid] = (retries[wid] || 0) + 1; w.frameGeometry = {x: g.x, y: g.y, width: g.w, height: g.h}; } } else { retries[wid] = 0; } } catch (e) {}".into(),
         "    } } finally { tiling = false; } }".into(),
         "  var t1 = new QTimer(); t1.interval = 100; t1.singleShot = true; t1.timeout.connect(tileAll);".into(),
         "  var t2 = new QTimer(); t2.interval = 600; t2.singleShot = true; t2.timeout.connect(tileAll);".into(),
         "  function sched() { t1.start(); t2.start(); } function rst() { retries = {}; sched(); }".into(),
-        "  if (workspace.windowAdded) workspace.windowAdded.connect(rst);".into(),
-        "  if (workspace.windowRemoved) workspace.windowRemoved.connect(sched);".into(),
-        "  if (workspace.windowActivated) workspace.windowActivated.connect(rst);".into(),
+        "  function onRemoved(w) { if (w && w.internalId) disconnectWin('' + w.internalId); sched(); }".into(),
+        "  function bindWs(sig, fn) { if (sig && sig.connect) { sig.connect(fn); wsConns.push({ sig: sig, fn: fn }); } }".into(),
+        "  if (workspace) { bindWs(workspace.windowAdded, rst); bindWs(workspace.windowRemoved, onRemoved); bindWs(workspace.windowActivated, rst); }".into(),
+        "  if (typeof registerCleanup === 'function') { registerCleanup(cleanup); }".into(),
         "  tileAll(); })();".into(),
     ];
     let mut out = lines.join("\n");
@@ -792,11 +829,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             layout_mode = args[i + 1].trim().to_ascii_lowercase();
             i += 2;
         } else if a == "--divider" && i + 1 < args.len() {
-            divider_px = args[i + 1]
-                .trim()
-                .parse::<i32>()
-                .unwrap_or(0)
-                .clamp(0, 16);
+            divider_px = args[i + 1].trim().parse::<i32>().unwrap_or(0).clamp(0, 16);
             i += 2;
         } else if a == "--player-monitors" && i + 1 < args.len() {
             player_monitors = args[i + 1]
@@ -961,5 +994,37 @@ mod tests {
         assert!(js.contains("\"targetPids\"") || js.contains("targetPids = [1234]"));
         assert!(js.contains("extra = [\"game\"]"));
         assert!(js.contains("new QTimer()"));
+    }
+
+    #[test]
+    fn session_token_validation_and_empty_app_id_pid_tracking() {
+        assert!(validate_session_token("sess_2026-abcd"));
+        assert!(!validate_session_token("short"));
+        assert!(!validate_session_token("bad token;evil"));
+
+        let js = build_kwin_js_with_session(
+            &[GeoRect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1080,
+            }],
+            &[],
+            &[4321],
+            Some("sess_2026-abcd"),
+        );
+        assert!(js.contains(r#"var sessionToken = "sess_2026-abcd""#));
+        assert!(js.contains("rc === ''"));
+
+        let bad = build_kwin_js_with_session(&[], &[], &[1], Some("bad;quote"));
+        assert!(bad.contains("var sessionToken = null"));
+    }
+
+    #[test]
+    fn kwin_js_tracks_listener_cleanup() {
+        let js = build_kwin_js(&[], &[], &[999]);
+        assert!(js.contains("function cleanup()"));
+        assert!(js.contains("disconnectWin"));
+        assert!(js.contains("bindWs(workspace.windowRemoved, onRemoved)"));
     }
 }

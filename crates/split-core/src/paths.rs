@@ -157,10 +157,68 @@ fn xdg_dir(var: &str, fallback: PathBuf) -> PathBuf {
         .unwrap_or(fallback)
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PathError {
     #[error("HOME ortam değişkeni tanımlı değil veya boş")]
     MissingHome,
+    #[error("Geçersiz mutlak yol: {0}")]
+    InvalidPath(String),
+}
+
+/// Lexically normalizes an absolute path and collapses immutable-distro mount aliases
+/// (`/var/home` -> `/home`, `/var/mnt` -> `/mnt`) without following symlinks.
+pub fn normalize_mount_path(path: &Path) -> Result<PathBuf, PathError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| PathError::InvalidPath(path.display().to_string()))?;
+    if raw.is_empty() || raw.contains('\0') || !path.is_absolute() {
+        return Err(PathError::InvalidPath(raw.to_owned()));
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                segments.pop();
+            }
+            std::path::Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| PathError::InvalidPath(raw.to_owned()))?;
+                if !s.is_empty() {
+                    segments.push(s);
+                }
+            }
+            std::path::Component::Prefix(_) => {
+                return Err(PathError::InvalidPath(raw.to_owned()));
+            }
+        }
+    }
+
+    // Collapse immutable OS aliases (Bazzite / Silverblue / SteamOS) without stat/readlink.
+    if segments.len() >= 2
+        && segments[0] == "var"
+        && (segments[1] == "home" || segments[1] == "mnt")
+    {
+        segments.remove(0);
+    }
+
+    let mut out = PathBuf::from("/");
+    for seg in segments {
+        out.push(seg);
+    }
+    Ok(out)
+}
+
+/// Returns `true` when two absolute paths refer to the same location after immutable
+/// mount alias normalization (no symlinks followed).
+#[must_use]
+pub fn canonical_equivalent_path(a: &Path, b: &Path) -> bool {
+    match (normalize_mount_path(a), normalize_mount_path(b)) {
+        (Ok(na), Ok(nb)) => na == nb,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -180,7 +238,10 @@ mod tests {
             fallback
         );
         assert_eq!(
-            resolve_goldberg_root_with(Some(tmp.path().join("missing").into_os_string()), &fallback),
+            resolve_goldberg_root_with(
+                Some(tmp.path().join("missing").into_os_string()),
+                &fallback
+            ),
             fallback
         );
         assert_eq!(
@@ -201,12 +262,82 @@ mod tests {
             paths.game_json("dead-island-2"),
             PathBuf::from("/home/u/.local/share/split-screen/games/dead-island-2.json")
         );
-        assert_eq!(paths.ui_json(), PathBuf::from("/home/u/.config/split-gui/ui.json"));
-        assert_eq!(paths.lutris_db(), PathBuf::from("/home/u/.local/share/lutris/pga.db"));
+        assert_eq!(
+            paths.ui_json(),
+            PathBuf::from("/home/u/.config/split-gui/ui.json")
+        );
+        assert_eq!(
+            paths.lutris_db(),
+            PathBuf::from("/home/u/.local/share/lutris/pga.db")
+        );
         assert_eq!(paths.run_dir(), PathBuf::from("/run/user/1000/split-run"));
         assert_eq!(
             paths.gui_ipc_socket(),
             PathBuf::from("/run/user/1000/split-gui.sock")
         );
+    }
+
+    #[test]
+    fn normalizes_immutable_var_mnt_and_var_home_prefixes() {
+        assert_eq!(
+            normalize_mount_path(Path::new("/var/mnt/games/foo")).expect("norm"),
+            PathBuf::from("/mnt/games/foo")
+        );
+        assert_eq!(
+            normalize_mount_path(Path::new("/var/home/player/.local/share")).expect("norm"),
+            PathBuf::from("/home/player/.local/share")
+        );
+        assert_eq!(
+            normalize_mount_path(Path::new("/var/log/syslog")).expect("norm"),
+            PathBuf::from("/var/log/syslog")
+        );
+    }
+
+    #[test]
+    fn strips_trailing_slashes_and_cleans_dot_segments() {
+        assert_eq!(
+            normalize_mount_path(Path::new("/var/mnt/games/./demo/../coop///")).expect("norm"),
+            PathBuf::from("/mnt/games/coop")
+        );
+        assert_eq!(
+            normalize_mount_path(Path::new("/../../")).expect("norm"),
+            PathBuf::from("/")
+        );
+    }
+
+    #[test]
+    fn rejects_relative_empty_and_nul_paths() {
+        assert!(matches!(
+            normalize_mount_path(Path::new("games/foo")),
+            Err(PathError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            normalize_mount_path(Path::new("")),
+            Err(PathError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            normalize_mount_path(Path::new("/mnt/bad\0path")),
+            Err(PathError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn compares_equivalent_paths_without_following_symlinks() {
+        assert!(canonical_equivalent_path(
+            Path::new("/var/mnt/games/di2/"),
+            Path::new("/mnt/games/di2")
+        ));
+        assert!(canonical_equivalent_path(
+            Path::new("/var/home/u/games"),
+            Path::new("/home/u/games/")
+        ));
+        assert!(!canonical_equivalent_path(
+            Path::new("/mnt/games/a"),
+            Path::new("/mnt/games/b")
+        ));
+        assert!(!canonical_equivalent_path(
+            Path::new("relative/a"),
+            Path::new("/relative/a")
+        ));
     }
 }
