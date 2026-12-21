@@ -1,0 +1,651 @@
+//! Save-directory snapshot, SHA-256 diff, and backup-first rollback guard.
+//!
+//! Snapshots live under `<snapshots_root>/<game_id>/<timestamp[-n]>/`:
+//! - `manifest.json`: schema version, UTC timestamp, label, and SHA-256 map.
+//! - `files/<relative_path>`: copied regular files (kept separate from `manifest.json`
+//!   so a game's own `manifest.json` can never collide with guard metadata).
+//!
+//! Symlinks and special files (FIFOs, sockets, device nodes) are refused.
+
+use crate::atomic::{AtomicError, atomic_write_bytes, atomic_write_json, unix_timestamp};
+use crate::sha256::sha256_hex;
+use crate::validate::valid_slug;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+
+pub const MANIFEST_SCHEMA_VER: u32 = 1;
+pub const MANIFEST_FILE_NAME: &str = "manifest.json";
+pub const FILES_DIR_NAME: &str = "files";
+pub const MAX_SAVE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavePolicy {
+    KeepIsolated,
+    CommitMaster(u8),
+    Rollback,
+    DiffReview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFile {
+    pub sha256: String,
+    pub size: u64,
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotManifest {
+    pub schema_ver: u32,
+    pub game_id: String,
+    pub label: String,
+    pub created_unix: u64,
+    pub files: BTreeMap<String, SnapshotFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
+    pub unchanged: Vec<String>,
+}
+
+impl DiffReport {
+    #[must_use]
+    pub fn has_changes(&self) -> bool {
+        !self.added.is_empty() || !self.modified.is_empty() || !self.removed.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitReport {
+    pub backup_snapshot: Option<PathBuf>,
+    pub applied: usize,
+    pub removed: usize,
+    pub diff: DiffReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub safety_backup: Option<PathBuf>,
+    pub restored: usize,
+    pub removed: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SaveGuardError {
+    #[error("Geçersiz game_id: {0}")]
+    InvalidGameId(String),
+    #[error("Geçersiz göreli kayıt yolu: {0}")]
+    InvalidRelativePath(String),
+    #[error("UTF-8 olmayan dosya yolu reddedildi: {0}")]
+    NonUtf8Path(PathBuf),
+    #[error("Sembolik bağlantı reddedildi: {0}")]
+    SymlinkRefused(PathBuf),
+    #[error("Desteklenmeyen dosya türü (yalnızca normal dosya/dizin): {0}")]
+    UnsupportedFileType(PathBuf),
+    #[error("Dosya güvenlik boyut sınırını aştı ({size} > {limit} bayt): {path}")]
+    FileTooLarge {
+        path: PathBuf,
+        size: u64,
+        limit: u64,
+    },
+    #[error("Desteklenmeyen snapshot şema sürümü: {0}")]
+    UnsupportedSchema(u32),
+    #[error("Snapshot bulunamadı: {0}")]
+    SnapshotNotFound(PathBuf),
+    #[error("Snapshot dosyası eksik: {0}")]
+    MissingSnapshotFile(PathBuf),
+    #[error("SHA-256 doğrulaması başarısız ({path}): beklenen={expected}, bulunan={actual}")]
+    IntegrityMismatch {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+    #[error(transparent)]
+    Atomic(#[from] AtomicError),
+    #[error("G/Ç hatası: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON hatası: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+fn validate_game_id(game_id: &str) -> Result<(), SaveGuardError> {
+    if !valid_slug(game_id) {
+        return Err(SaveGuardError::InvalidGameId(game_id.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_rel_key(rel: &str) -> Result<PathBuf, SaveGuardError> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(SaveGuardError::InvalidRelativePath(rel.to_owned()));
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return Err(SaveGuardError::InvalidRelativePath(rel.to_owned()));
+    }
+    let mut normalized = PathBuf::new();
+    let mut count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| SaveGuardError::InvalidRelativePath(rel.to_owned()))?;
+                if s.is_empty() || s.contains('/') || s.contains('\\') {
+                    return Err(SaveGuardError::InvalidRelativePath(rel.to_owned()));
+                }
+                normalized.push(s);
+                count += 1;
+            }
+            _ => return Err(SaveGuardError::InvalidRelativePath(rel.to_owned())),
+        }
+    }
+    if count == 0 {
+        return Err(SaveGuardError::InvalidRelativePath(rel.to_owned()));
+    }
+    Ok(normalized)
+}
+
+fn read_regular_file_checked(path: &Path) -> Result<(Vec<u8>, u32), SaveGuardError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(SaveGuardError::SymlinkRefused(path.to_path_buf()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(SaveGuardError::UnsupportedFileType(path.to_path_buf()));
+    }
+    let size = meta.len();
+    if size > MAX_SAVE_FILE_BYTES {
+        return Err(SaveGuardError::FileTooLarge {
+            path: path.to_path_buf(),
+            size,
+            limit: MAX_SAVE_FILE_BYTES,
+        });
+    }
+    let mode = (meta.permissions().mode() & 0o777) | 0o600;
+    let data = fs::read(path)?;
+    Ok((data, mode))
+}
+
+fn collect_dir_entries(root: &Path) -> Result<BTreeMap<String, SnapshotFile>, SaveGuardError> {
+    let mut out = BTreeMap::new();
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SaveGuardError::SymlinkRefused(root.to_path_buf()));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(SaveGuardError::UnsupportedFileType(root.to_path_buf()));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e.into()),
+    }
+    walk_dir_recursive(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn walk_dir_recursive(
+    root: &Path,
+    current: &Path,
+    out: &mut BTreeMap<String, SnapshotFile>,
+) -> Result<(), SaveGuardError> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(current)? {
+        entries.push(entry?.path());
+    }
+    entries.sort();
+
+    for path in entries {
+        let meta = fs::symlink_metadata(&path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(SaveGuardError::SymlinkRefused(path));
+        }
+        if ft.is_dir() {
+            walk_dir_recursive(root, &path, out)?;
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| SaveGuardError::InvalidRelativePath(path.display().to_string()))?;
+            let mut parts = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::Normal(seg) => {
+                        let s = seg
+                            .to_str()
+                            .ok_or_else(|| SaveGuardError::NonUtf8Path(path.clone()))?;
+                        parts.push(s);
+                    }
+                    _ => {
+                        return Err(SaveGuardError::InvalidRelativePath(
+                            rel.display().to_string(),
+                        ));
+                    }
+                }
+            }
+            let key = parts.join("/");
+            validate_rel_key(&key)?;
+            let (data, mode) = read_regular_file_checked(&path)?;
+            out.insert(
+                key,
+                SnapshotFile {
+                    sha256: sha256_hex(&data),
+                    size: data.len() as u64,
+                    mode,
+                },
+            );
+        } else {
+            return Err(SaveGuardError::UnsupportedFileType(path));
+        }
+    }
+    Ok(())
+}
+
+fn allocate_snapshot_dir(
+    snapshots_root: &Path,
+    game_id: &str,
+    created_unix: u64,
+) -> Result<PathBuf, SaveGuardError> {
+    let game_dir = snapshots_root.join(game_id);
+    fs::create_dir_all(&game_dir)?;
+    let base = game_dir.join(created_unix.to_string());
+    match fs::symlink_metadata(&base) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(base),
+        Ok(_) => {}
+        Err(e) => return Err(e.into()),
+    }
+    for n in 1u32..=9999 {
+        let cand = game_dir.join(format!("{created_unix}-{n}"));
+        match fs::symlink_metadata(&cand) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(cand),
+            Ok(_) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(SaveGuardError::Io(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "Aynı saniye içinde çok fazla snapshot oluşturuldu",
+    )))
+}
+
+fn copy_and_verify(
+    src: &Path,
+    dst: &Path,
+    rel_key: &str,
+    expected_sha256: &str,
+    mode: u32,
+) -> Result<(), SaveGuardError> {
+    let (data, _) = read_regular_file_checked(src)?;
+    let actual_src = sha256_hex(&data);
+    if actual_src != expected_sha256 {
+        return Err(SaveGuardError::IntegrityMismatch {
+            path: rel_key.to_owned(),
+            expected: expected_sha256.to_owned(),
+            actual: actual_src,
+        });
+    }
+    atomic_write_bytes(dst, &data, mode)?;
+    let (written, _) = read_regular_file_checked(dst)?;
+    let actual_dst = sha256_hex(&written);
+    if actual_dst != expected_sha256 {
+        return Err(SaveGuardError::IntegrityMismatch {
+            path: rel_key.to_owned(),
+            expected: expected_sha256.to_owned(),
+            actual: actual_dst,
+        });
+    }
+    Ok(())
+}
+
+/// Computes a deterministic SHA-256 diff from `master_dir` (baseline) to `candidate_dir`.
+pub fn diff_dirs(master_dir: &Path, candidate_dir: &Path) -> Result<DiffReport, SaveGuardError> {
+    let base = collect_dir_entries(master_dir)?;
+    let cand = collect_dir_entries(candidate_dir)?;
+    let mut report = DiffReport::default();
+
+    for (key, cand_meta) in &cand {
+        match base.get(key) {
+            None => report.added.push(key.clone()),
+            Some(base_meta) if base_meta.sha256 != cand_meta.sha256 => {
+                report.modified.push(key.clone());
+            }
+            Some(_) => report.unchanged.push(key.clone()),
+        }
+    }
+    for key in base.keys() {
+        if !cand.contains_key(key) {
+            report.removed.push(key.clone());
+        }
+    }
+    Ok(report)
+}
+
+/// Creates a verified snapshot of `source_dir` under `<snapshots_root>/<game_id>/<ts[-n]>/`.
+pub fn create_snapshot(
+    snapshots_root: &Path,
+    game_id: &str,
+    source_dir: &Path,
+    label: &str,
+) -> Result<(PathBuf, SnapshotManifest), SaveGuardError> {
+    validate_game_id(game_id)?;
+    let entries = collect_dir_entries(source_dir)?;
+    let created_unix = unix_timestamp();
+    let snap_dir = allocate_snapshot_dir(snapshots_root, game_id, created_unix)?;
+    let files_dir = snap_dir.join(FILES_DIR_NAME);
+    fs::create_dir_all(&files_dir)?;
+
+    for (rel_key, meta) in &entries {
+        let rel_path = validate_rel_key(rel_key)?;
+        copy_and_verify(
+            &source_dir.join(&rel_path),
+            &files_dir.join(&rel_path),
+            rel_key,
+            &meta.sha256,
+            meta.mode,
+        )?;
+    }
+
+    let manifest = SnapshotManifest {
+        schema_ver: MANIFEST_SCHEMA_VER,
+        game_id: game_id.to_owned(),
+        label: label.to_owned(),
+        created_unix,
+        files: entries,
+    };
+    atomic_write_json(&snap_dir.join(MANIFEST_FILE_NAME), &manifest, 0o600)?;
+    Ok((snap_dir, manifest))
+}
+
+/// Validates a snapshot manifest and verifies every archived file's SHA-256 digest.
+pub fn verify_snapshot(snapshot_dir: &Path) -> Result<SnapshotManifest, SaveGuardError> {
+    let manifest_path = snapshot_dir.join(MANIFEST_FILE_NAME);
+    if !manifest_path.is_file() {
+        return Err(SaveGuardError::SnapshotNotFound(snapshot_dir.to_path_buf()));
+    }
+    let (raw, _) = read_regular_file_checked(&manifest_path)?;
+    let manifest: SnapshotManifest = serde_json::from_slice(&raw)?;
+    if manifest.schema_ver != MANIFEST_SCHEMA_VER {
+        return Err(SaveGuardError::UnsupportedSchema(manifest.schema_ver));
+    }
+    validate_game_id(&manifest.game_id)?;
+
+    let files_dir = snapshot_dir.join(FILES_DIR_NAME);
+    if !manifest.files.is_empty() {
+        match fs::symlink_metadata(&files_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SaveGuardError::SymlinkRefused(files_dir));
+            }
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err(SaveGuardError::UnsupportedFileType(files_dir)),
+            Err(_) => return Err(SaveGuardError::MissingSnapshotFile(files_dir)),
+        }
+    }
+
+    for (rel_key, expected) in &manifest.files {
+        let rel_path = validate_rel_key(rel_key)?;
+        let fp = files_dir.join(&rel_path);
+        match fs::symlink_metadata(&fp) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SaveGuardError::SymlinkRefused(fp));
+            }
+            Ok(_) => {}
+            Err(_) => return Err(SaveGuardError::MissingSnapshotFile(fp)),
+        }
+        let (data, _) = read_regular_file_checked(&fp)?;
+        let actual = sha256_hex(&data);
+        if actual != expected.sha256 {
+            return Err(SaveGuardError::IntegrityMismatch {
+                path: rel_key.clone(),
+                expected: expected.sha256.clone(),
+                actual,
+            });
+        }
+    }
+    Ok(manifest)
+}
+
+/// Promotes changes from `slot_dir` into `master_dir` after taking a verified backup snapshot.
+///
+/// Files present only in `master_dir` are preserved unless `prune_removed` is `true`.
+pub fn commit_master(
+    snapshots_root: &Path,
+    game_id: &str,
+    master_dir: &Path,
+    slot_dir: &Path,
+    prune_removed: bool,
+) -> Result<CommitReport, SaveGuardError> {
+    validate_game_id(game_id)?;
+    let diff = diff_dirs(master_dir, slot_dir)?;
+    if !diff.has_changes() {
+        return Ok(CommitReport {
+            backup_snapshot: None,
+            applied: 0,
+            removed: 0,
+            diff,
+        });
+    }
+
+    let slot_entries = collect_dir_entries(slot_dir)?;
+    let (backup_dir, _) = create_snapshot(snapshots_root, game_id, master_dir, "pre-commit")?;
+    verify_snapshot(&backup_dir)?;
+
+    let mut applied = 0usize;
+    for key in diff.added.iter().chain(diff.modified.iter()) {
+        if let Some(meta) = slot_entries.get(key) {
+            let rel_path = validate_rel_key(key)?;
+            copy_and_verify(
+                &slot_dir.join(&rel_path),
+                &master_dir.join(&rel_path),
+                key,
+                &meta.sha256,
+                meta.mode,
+            )?;
+            applied += 1;
+        }
+    }
+
+    let mut removed = 0usize;
+    if prune_removed {
+        for key in &diff.removed {
+            let rel_path = validate_rel_key(key)?;
+            let target = master_dir.join(&rel_path);
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+            {
+                fs::remove_file(&target)?;
+                removed += 1;
+            }
+        }
+    }
+
+    Ok(CommitReport {
+        backup_snapshot: Some(backup_dir),
+        applied,
+        removed,
+        diff,
+    })
+}
+
+/// Restores `master_dir` from a verified snapshot after capturing a `pre-rollback` backup.
+pub fn rollback_to_snapshot(
+    snapshots_root: &Path,
+    game_id: &str,
+    master_dir: &Path,
+    snapshot_dir: &Path,
+    prune_extra: bool,
+) -> Result<RollbackReport, SaveGuardError> {
+    validate_game_id(game_id)?;
+    let manifest = verify_snapshot(snapshot_dir)?;
+
+    let safety_backup = if master_dir.exists() {
+        let (bak, _) = create_snapshot(snapshots_root, game_id, master_dir, "pre-rollback")?;
+        verify_snapshot(&bak)?;
+        Some(bak)
+    } else {
+        None
+    };
+
+    let current_entries = collect_dir_entries(master_dir)?;
+    let files_dir = snapshot_dir.join(FILES_DIR_NAME);
+    let mut restored = 0usize;
+    for (rel_key, meta) in &manifest.files {
+        let rel_path = validate_rel_key(rel_key)?;
+        copy_and_verify(
+            &files_dir.join(&rel_path),
+            &master_dir.join(&rel_path),
+            rel_key,
+            &meta.sha256,
+            meta.mode,
+        )?;
+        restored += 1;
+    }
+
+    let mut removed = 0usize;
+    if prune_extra {
+        for key in current_entries.keys() {
+            if !manifest.files.contains_key(key) {
+                let rel_path = validate_rel_key(key)?;
+                let target = master_dir.join(&rel_path);
+                if let Ok(meta) = fs::symlink_metadata(&target)
+                    && !meta.file_type().is_symlink()
+                    && meta.file_type().is_file()
+                {
+                    fs::remove_file(&target)?;
+                    removed += 1;
+                }
+            }
+        }
+    }
+
+    Ok(RollbackReport {
+        safety_backup,
+        restored,
+        removed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn snapshot_and_diff_detect_added_modified_removed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let snaps = tmp.path().join("snaps");
+        let master = tmp.path().join("master");
+        let slot = tmp.path().join("slot");
+
+        fs::create_dir_all(master.join("sub")).expect("mkdir master");
+        fs::create_dir_all(slot.join("sub")).expect("mkdir slot");
+
+        fs::write(master.join("same.dat"), b"keep").expect("write");
+        fs::write(slot.join("same.dat"), b"keep").expect("write");
+        fs::write(master.join("edit.dat"), b"v1").expect("write");
+        fs::write(slot.join("edit.dat"), b"v2").expect("write");
+        fs::write(master.join("gone.dat"), b"old").expect("write");
+        fs::write(slot.join("sub/new.dat"), b"fresh").expect("write");
+
+        let diff = diff_dirs(&master, &slot).expect("diff");
+        assert_eq!(diff.added, vec!["sub/new.dat"]);
+        assert_eq!(diff.modified, vec!["edit.dat"]);
+        assert_eq!(diff.removed, vec!["gone.dat"]);
+        assert_eq!(diff.unchanged, vec!["same.dat"]);
+
+        let (snap_dir, manifest) =
+            create_snapshot(&snaps, "demo-game", &master, "baseline").expect("snap");
+        assert_eq!(manifest.files.len(), 3);
+        let verified = verify_snapshot(&snap_dir).expect("verify");
+        assert_eq!(verified, manifest);
+    }
+
+    #[test]
+    fn commit_master_backs_up_before_overwriting_and_rolls_back() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let snaps = tmp.path().join("snaps");
+        let master = tmp.path().join("master");
+        let slot = tmp.path().join("slot");
+
+        fs::create_dir_all(&master).expect("mkdir");
+        fs::create_dir_all(&slot).expect("mkdir");
+        fs::write(master.join("slot1.sav"), b"master-v1").expect("write");
+        fs::write(slot.join("slot1.sav"), b"player-v2").expect("write");
+        fs::write(slot.join("extra.sav"), b"bonus").expect("write");
+
+        let commit = commit_master(&snaps, "coop_game", &master, &slot, false).expect("commit");
+        assert_eq!(commit.applied, 2);
+        assert_eq!(commit.removed, 0);
+        let backup = commit.backup_snapshot.expect("backup must exist");
+        assert_eq!(
+            fs::read(master.join("slot1.sav")).expect("read").as_slice(),
+            b"player-v2"
+        );
+        assert_eq!(
+            fs::read(master.join("extra.sav")).expect("read").as_slice(),
+            b"bonus"
+        );
+
+        let rb =
+            rollback_to_snapshot(&snaps, "coop_game", &master, &backup, true).expect("rollback");
+        assert_eq!(rb.restored, 1);
+        assert_eq!(rb.removed, 1);
+        assert!(rb.safety_backup.is_some());
+        assert_eq!(
+            fs::read(master.join("slot1.sav")).expect("read").as_slice(),
+            b"master-v1"
+        );
+        assert!(!master.join("extra.sav").exists());
+    }
+
+    #[test]
+    fn detects_tampering_refuses_symlinks_and_bad_game_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let snaps = tmp.path().join("snaps");
+        let master = tmp.path().join("master");
+        fs::create_dir_all(&master).expect("mkdir");
+        fs::write(master.join("save.bin"), b"integrity").expect("write");
+
+        assert!(matches!(
+            create_snapshot(&snaps, "../evil", &master, "bad"),
+            Err(SaveGuardError::InvalidGameId(_))
+        ));
+
+        let (snap_dir, _) = create_snapshot(&snaps, "safe-id", &master, "init").expect("snap");
+        fs::write(snap_dir.join("files/save.bin"), b"corrupted").expect("tamper");
+        assert!(matches!(
+            verify_snapshot(&snap_dir),
+            Err(SaveGuardError::IntegrityMismatch { .. })
+        ));
+
+        let sym_target = tmp.path().join("outside.txt");
+        fs::write(&sym_target, b"secret").expect("write");
+        symlink(&sym_target, master.join("evil-link")).expect("symlink");
+        assert!(matches!(
+            create_snapshot(&snaps, "safe-id", &master, "sym"),
+            Err(SaveGuardError::SymlinkRefused(_))
+        ));
+    }
+
+    #[test]
+    fn rapid_snapshots_do_not_collide() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let snaps = tmp.path().join("snaps");
+        let master = tmp.path().join("master");
+        fs::create_dir_all(&master).expect("mkdir");
+        fs::write(master.join("a.sav"), b"1").expect("write");
+
+        let (s1, _) = create_snapshot(&snaps, "rapid", &master, "first").expect("s1");
+        let (s2, _) = create_snapshot(&snaps, "rapid", &master, "second").expect("s2");
+        assert_ne!(s1, s2);
+        assert!(s1.is_dir() && s2.is_dir());
+    }
+}

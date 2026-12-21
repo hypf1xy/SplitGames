@@ -1,28 +1,28 @@
-pub mod remote;
-pub mod steam_shortcut;
-pub mod deps;
-pub mod handler;
-pub mod modpack;
-pub mod recipe;
 pub mod add;
-pub mod upgrade;
 pub mod archive;
-pub mod emu_cfg;
-pub mod register;
-pub mod remove;
 pub mod atomic;
 pub mod audio;
 pub mod binfmt;
 pub mod chord;
 pub mod config;
+pub mod deps;
+pub mod emu_cfg;
+pub mod handler;
 pub mod layout;
+pub mod modpack;
 pub mod paths;
+pub mod recipe;
+pub mod register;
+pub mod remote;
+pub mod remove;
 pub mod run;
 mod sha256;
 pub mod status;
+pub mod steam_shortcut;
 pub mod stop;
 mod sysutil;
 pub mod tile;
+pub mod upgrade;
 pub mod validate;
 pub mod wrap;
 
@@ -46,4 +46,5 @@ pub use validate::{
     validate_profiles,
 };
 pub mod backup;
+pub mod save_guard;
 pub mod virtual_pad;
