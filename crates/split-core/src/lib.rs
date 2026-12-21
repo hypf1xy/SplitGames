@@ -47,5 +47,6 @@ pub use validate::{
 };
 pub mod backup;
 pub mod mangohud;
+pub mod pipewire_cfg;
 pub mod save_guard;
 pub mod virtual_pad;
