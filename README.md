@@ -436,3 +436,17 @@ split-gui-rs --gamepad
 ## Compatibility and contributing
 
 See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for tested games, networking modes, and known quirks. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and use the forms in `.github/ISSUE_TEMPLATE/` for bug and game compatibility reports. Do not attach copyrighted game files, save profiles, personal paths, or usernames.
+
+## Credits
+
+SplitGames borrows ideas from [Nucleus Co-op](https://github.com/SplitScreen-Me/splitscreenme-nucleus) (originally created by Lucas Assis at [lucasassislar/nucleuscoop](https://github.com/lucasassislar/nucleuscoop)) and [PartyDeck](https://github.com/partydeck/partydeck). Their work on game handlers and controller isolation shaped how this project handles local co-op on Linux.
+
+The rest of SplitGames runs on these projects:
+
+- [bubblewrap](https://github.com/containers/bubblewrap) isolates each player's filesystem, input devices, and runtime sockets.
+- [gamescope](https://github.com/ValveSoftware/gamescope) gives each instance its own resolution inside a nested compositor window.
+- [fuse-overlayfs](https://github.com/containers/fuse-overlayfs) layers per-player writes over a shared game directory.
+- [Lutris](https://github.com/lutris/lutris) supplies runner paths and game library metadata.
+- [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) launches non-Steam Windows games through Proton inside the Steam Linux Runtime.
+- [Goldberg Steam Emulator](https://gitlab.com/Mr_Goldberg/goldberg_emulator) by Mr_Goldberg and [gbe_fork](https://github.com/Detanup01/gbe_fork) by Detanup01 handle local Steam LAN emulation.
+- [CXX-Qt](https://github.com/KDAB/cxx-qt) and [Kirigami](https://invent.kde.org/frameworks/kirigami) form the desktop UI.
