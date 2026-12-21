@@ -46,7 +46,10 @@ pub use validate::{
     validate_profiles,
 };
 pub mod backup;
+pub mod input_filter;
 pub mod mangohud;
 pub mod pipewire_cfg;
+pub mod sandbox;
 pub mod save_guard;
+pub mod stagger;
 pub mod virtual_pad;
