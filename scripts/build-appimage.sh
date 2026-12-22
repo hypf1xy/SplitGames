@@ -175,6 +175,13 @@ env = os.environ.copy()
 env["LC_ALL"] = "C"
 env["LD_LIBRARY_PATH"] = str((appdir / "usr" / "lib").resolve())
 
+def is_elf(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
 targets = []
 for sub in ("usr/bin", "usr/qml", "usr/plugins", "usr/lib"):
     base = appdir / sub
@@ -183,7 +190,7 @@ for sub in ("usr/bin", "usr/qml", "usr/plugins", "usr/lib"):
     for p in sorted(base.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
-        if sub == "usr/bin" or p.name.endswith(".so") or ".so." in p.name:
+        if (sub == "usr/bin" and is_elf(p)) or p.name.endswith(".so") or ".so." in p.name:
             targets.append(p)
 
 sensitive = re.compile(r"^(libQt6|libKF6|libKirigami|libicu)")
