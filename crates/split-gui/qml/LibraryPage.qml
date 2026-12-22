@@ -136,18 +136,42 @@ Item {
     }
 
     function handlePadNav(act) {
+        if (scanInfoDlg.opened) {
+            if (act === "confirm" || act === "back") scanInfoDlg.close()
+            return
+        }
+        if (searchEdit.activeFocus) {
+            if (act === "back") searchEdit.focus = false
+            return
+        }
+        if (act === "players_inc") { selPlayers = Math.min(4, selPlayers + 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return }
+        if (act === "players_dec") { selPlayers = Math.max(1, selPlayers - 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return }
+        if (act === "layout" && selPlayers === 2) { selVert = !selVert; lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return }
+        if (act === "swap" && selPlayers >= 2) { lib.backend.swapPreviewPads(0, 1, selPlayers, selVert, selForceSplit); return }
+        if (act === "options") { lib.rootWin.openEditorForSelected(); return }
+        if (act === "back") {
+            if (lib.drawerOpen) lib.drawerOpen = false
+            else if (lib.moreOpen) lib.moreOpen = false
+            else if (searchEdit.text.length > 0) searchEdit.text = ""
+            return
+        }
+
         const n = filteredGamesModel.count
-        if (searchEdit.activeFocus || n === 0) return
+        if (n === 0) return
+        const cols = Math.max(1, gridArea.cols)
         const cur = filteredGamesModel.indexOfSlug(lib.backend.selectedSlug)
         const curIdx = cur >= 0 ? cur : 0
         let nextIdx = curIdx
         if (act === "right") { nextIdx = (curIdx + 1) % n; lib.backend.selectGame(filteredGamesModel.slugAt(nextIdx)) }
         else if (act === "left") { nextIdx = (curIdx - 1 + n) % n; lib.backend.selectGame(filteredGamesModel.slugAt(nextIdx)) }
-        else if (act === "up") { selPlayers = Math.min(4, selPlayers + 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit) }
-        else if (act === "down") { selPlayers = Math.max(1, selPlayers - 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit) }
-        else if (act === "layout" && selPlayers === 2) { selVert = !selVert; lib.backend.updatePreview(selPlayers, selVert, selForceSplit) }
-        else if (act === "swap" && selPlayers >= 2) lib.backend.swapPreviewPads(0, 1, selPlayers, selVert, selForceSplit)
-        else if (act === "back") searchEdit.text = ""
+        else if (act === "down") {
+            nextIdx = (curIdx + cols < n) ? (curIdx + cols) : curIdx
+            if (nextIdx !== curIdx) lib.backend.selectGame(filteredGamesModel.slugAt(nextIdx))
+        }
+        else if (act === "up") {
+            nextIdx = (curIdx - cols >= 0) ? (curIdx - cols) : curIdx
+            if (nextIdx !== curIdx) lib.backend.selectGame(filteredGamesModel.slugAt(nextIdx))
+        }
         else if (act === "confirm") doLaunch()
         grid.positionViewAtIndex(nextIdx, GridView.Contain)
     }
@@ -244,6 +268,7 @@ Item {
 
             // Grid area
             Item {
+                id: gridArea
                 Layout.fillWidth: true
                 Layout.fillHeight: true
 
@@ -300,7 +325,7 @@ Item {
                             artUrl: slot.artUrl
                             artKind: slot.artKind
                             selected: lib.backend.selectedSlug === slot.slug
-                            padFocused: lib.backend.padNav && lib.backend.selectedSlug === slot.slug
+                            padFocused: lib.rootWin.navEnabled && lib.backend.selectedSlug === slot.slug
                             pal: lib.pal
                             onClicked: (sg) => {
                                 lib.backend.selectGame(sg)
@@ -329,7 +354,7 @@ Item {
 
                 // Subtle gamepad hint strip when enabled
                 Rectangle {
-                    visible: lib.backend.padNav
+                    visible: lib.rootWin.navEnabled
                     anchors.bottom: parent.bottom
                     anchors.left: parent.left
                     anchors.right: parent.right
@@ -451,9 +476,10 @@ Item {
                                     const u = lib.selectedRow >= 0 ? String(lib.gameModel.artUrlAt(lib.selectedRow)) : ""
                                     return u.length > 0 ? Qt.url(u) : Qt.url("")
                                 }
+                                sourceSize: Qt.size(Math.ceil(50 * Screen.devicePixelRatio), Math.ceil(62 * Screen.devicePixelRatio))
                                 asynchronous: true
                                 smooth: true
-                                mipmap: true
+                                mipmap: false
                                 visible: status === Image.Ready
                                 fillMode: Image.PreserveAspectCrop
                             }

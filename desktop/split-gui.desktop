@@ -9,9 +9,9 @@ Terminal=false
 Categories=Game;
 StartupNotify=true
 StartupWMClass=split-gui
-Actions=Windowed;
+Actions=BigPicture;
 
-[Desktop Action Windowed]
-Name=Open in Windowed Mode
-Name[tr]=Pencere Modunda Aç
-Exec=split-gui-rs --windowed
+[Desktop Action BigPicture]
+Name=Open in Big Picture Mode
+Name[tr]=Big Picture Modunda Aç
+Exec=split-gui-rs --gamepad

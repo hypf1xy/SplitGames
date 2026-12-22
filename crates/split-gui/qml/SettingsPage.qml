@@ -363,7 +363,7 @@ Item {
                                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
                                 SgSettingRow { label: I18n.tr("Startup log drawer", "Açılışta kayıtlar"); helpKey: "log_open"; SgSwitch { id: cbLogOpen; text: I18n.tr("Open log panel automatically", "Alt kayıt panelini otomatik aç") } }
                                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
-                                SgSettingRow { label: I18n.tr("Gamepad navigation", "Gamepad gezinmesi"); helpKey: "pad_nav"; SgSwitch { id: cbPadNav; text: I18n.tr("Control Library with D-pad & A/B/X/Y", "Kütüphaneyi kontrolcü ile yönet") } }
+                                SgSettingRow { label: I18n.tr("Gamepad navigation", "Gamepad gezinmesi"); helpKey: "pad_nav"; SgSwitch { id: cbPadNav; text: I18n.tr("Control UI with D-pad, stick & shoulder buttons", "Arayüzü D-pad, analog çubuk ve üst tuşlarla yönet") } }
                                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
                                 SgSettingRow { label: I18n.tr("Default gamescope", "Varsayılan gamescope"); helpKey: "use_gamescope"; SgSwitch { id: cbDefGs; text: I18n.tr("Pre-check Use gamescope in Library", "Kütüphanede gamescope seçili gelsin") } }
                                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
@@ -454,7 +454,10 @@ Item {
                                     Layout.fillWidth: true
                                     color: Theme.textMuted; font.pixelSize: Theme.fontSm; font.family: Theme.monoFamily
                                     wrapMode: Text.WordWrap
-                                    text: "Ctrl+L  Launch   ·   Ctrl+K  Stop   ·   Ctrl+T  Swap   ·   Ctrl+R  Refresh   ·   F11  Fullscreen"
+                                    text: I18n.tr(
+                                        "In-app: Ctrl+L Launch · Ctrl+K Stop · Ctrl+T Swap · Ctrl+R Refresh · F11 Big Picture\nIn-game: Emergency Stop Key above (split-stop.desktop) or Hold Start+Select (2s)",
+                                        "Uygulama içi: Ctrl+L Başlat · Ctrl+K Durdur · Ctrl+T Değiştir · Ctrl+R Yenile · F11 Big Picture\nOyun içi: Yukarıdaki Acil Durdurma Tuşu (split-stop.desktop) veya Start+Select (2 sn basılı)"
+                                    )
                                 }
                             }
 

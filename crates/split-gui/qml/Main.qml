@@ -10,7 +10,9 @@ Window {
     title: "SplitGames"
     flags: Qt.Window | Qt.FramelessWindowHint
     readonly property bool windowedFlag: Qt.application.arguments.indexOf("--windowed") >= 0
-    readonly property bool gamepadMode: !root.windowedFlag
+    readonly property bool fullscreenFlag: Qt.application.arguments.indexOf("--gamepad") >= 0 || Qt.application.arguments.indexOf("--fullscreen") >= 0
+    readonly property bool navEnabled: root.fullscreenFlag || appBackend.padNav
+    readonly property bool bigPictureActive: root.visibility === Window.FullScreen
 
     width: 1240
     height: 780
@@ -79,7 +81,7 @@ Window {
     }
 
     function syncGamepad() {
-        appBackend.syncGamepad(padsPage.padTestChecked, root.gamepadMode || appBackend.padNav, root.pageIndex, root.active, root.visible)
+        appBackend.syncGamepad(padsPage.padTestChecked, root.navEnabled, root.pageIndex, root.active, root.visible)
     }
     function openGuiLog() { logDrawer.opened = true; logDrawer.selectIndex(0) }
     function openGameLogs() { logDrawer.opened = true; if (logDrawer.sources.length > 1) logDrawer.selectIndex(1) }
@@ -108,8 +110,26 @@ Window {
         if (root.visibility === Window.Maximized) root.showNormal()
         else root.showMaximized()
     }
+    function toggleBigPicture() {
+        if (root.visibility === Window.FullScreen) {
+            root.lastWindowMode = "normal"
+            root.showNormal()
+        } else {
+            root.lastWindowMode = "fullscreen"
+            root.showFullScreen()
+        }
+        root.persistWindowState()
+    }
+    function cycleSidebarPage(step) {
+        const order = [0, 3, 2, 6, 4, 5]
+        const curPage = root.pageIndex === 1 ? 0 : root.pageIndex
+        let pos = order.indexOf(curPage)
+        if (pos < 0) pos = 0
+        const nextPos = (pos + step + order.length) % order.length
+        root.switchPage(order[nextPos])
+    }
     function persistWindowState() {
-        const modeToSave = root.windowedFlag ? root.lastWindowMode : appBackend.windowMode
+        const modeToSave = root.fullscreenFlag ? appBackend.windowMode : root.lastWindowMode
         appBackend.saveWindowState(root.lastNormalW, root.lastNormalH, modeToSave, logDrawer.opened)
     }
 
@@ -133,7 +153,8 @@ Window {
         I18n.setLang(appBackend.uiLang)
         root.lastNormalW = Math.max(760, appBackend.normalWidth)
         root.lastNormalH = Math.max(520, appBackend.normalHeight)
-        root.lastWindowMode = root.windowedFlag ? "normal" : appBackend.windowMode
+        root.lastWindowMode = root.fullscreenFlag ? "fullscreen"
+            : (root.windowedFlag ? "normal" : (appBackend.windowMode || "normal"))
         root.width = root.lastNormalW
         root.height = root.lastNormalH
 
@@ -152,11 +173,16 @@ Window {
         interval: 60
         repeat: false
         onTriggered: {
-            if (root.windowedFlag) {
-                if (root.lastWindowMode === "maximized") root.showMaximized()
-            } else {
+            if (root.fullscreenFlag) {
                 root.lastWindowMode = "fullscreen"
                 root.showFullScreen()
+            } else if (root.windowedFlag) {
+                if (root.lastWindowMode === "maximized") root.showMaximized()
+                else root.lastWindowMode = "normal"
+            } else {
+                if (root.lastWindowMode === "fullscreen") root.showFullScreen()
+                else if (root.lastWindowMode === "maximized") root.showMaximized()
+                else root.lastWindowMode = "normal"
             }
             root.restoreDone = true
         }
@@ -201,7 +227,26 @@ Window {
                 else if (code !== 0) root.openGuiLog()
             } else if (kind === "tool" && code === 0) mgrPage.refreshPlugins()
         }
-        function onPadNavAction(action) { if (!appBackend.anySessionRunning && root.pageIndex === 0 && root.active) libPage.handlePadNav(action) }
+        function onPadNavAction(action) {
+            if (appBackend.anySessionRunning || !root.active || !root.navEnabled) return
+            if (unsavedDlg.opened) {
+                if (action === "confirm") unsavedDlg.accept()
+                else if (action === "back") unsavedDlg.reject()
+                return
+            }
+            if (quitDialog.opened) {
+                if (action === "confirm") quitDialog.accept()
+                else if (action === "back") quitDialog.reject()
+                return
+            }
+            if (action === "fullscreen") { root.toggleBigPicture(); return }
+            if (action === "prev_page") { root.cycleSidebarPage(-1); return }
+            if (action === "next_page") { root.cycleSidebarPage(1); return }
+            if (root.pageIndex === 0) libPage.handlePadNav(action)
+            else if (action === "back") root.switchPage(0)
+            else if (root.pageIndex === 1 && action === "options") root.switchPage(0)
+        }
+        function onPadNavChanged() { root.syncGamepad() }
         function onAnySessionRunningChanged() { root.syncGamepad() }
         function onUiCfgJsonChanged() { if (!settingsPage.hasUnsavedChanges()) settingsPage.loadFromJson(appBackend.uiCfgJson) }
         function onGamesModelUpdated() {
@@ -220,15 +265,19 @@ Window {
     Timer { interval: 800; running: !appBackend.smokeMode && logDrawer.opened; repeat: true; onTriggered: logDrawer.pollIfOpen() }
 
     Shortcut { sequence: "Ctrl+L"; enabled: root.pageIndex === 0; onActivated: libPage.doLaunch() }
-    Shortcut { sequence: "Ctrl+K"; enabled: root.pageIndex === 0; onActivated: appBackend.stopSelected(libPage.selDebug) }
-    Shortcut { sequence: "Ctrl+T"; enabled: root.pageIndex === 0; onActivated: appBackend.swapLiveScreens() }
+    Shortcut {
+        sequence: "Ctrl+K"
+        onActivated: {
+            if (appBackend.selectedRunning) appBackend.stopSelected(libPage.selDebug)
+            else if (appBackend.anySessionRunning) appBackend.stopAll(libPage.selDebug)
+            else appBackend.stopSelected(libPage.selDebug)
+        }
+    }
+    Shortcut { sequence: "Ctrl+T"; onActivated: appBackend.swapLiveScreens() }
     Shortcut { sequence: "Ctrl+R"; onActivated: appBackend.refreshAll() }
     Shortcut {
         sequence: "F11"
-        onActivated: {
-            if (root.visibility === Window.FullScreen) root.showNormal()
-            else root.showFullScreen()
-        }
+        onActivated: root.toggleBigPicture()
     }
 
     // Built-in default Obsidian Peach geometric wallpaper (zero external files)
@@ -237,6 +286,7 @@ Window {
         anchors.fill: parent
         z: -2
         visible: root.wpMode === "builtin"
+        active: root.wpMode === "builtin"
         darkMode: Theme.isDark
     }
     // Optional user-selected custom wallpaper override
@@ -246,10 +296,11 @@ Window {
         z: -2
         visible: root.wpMode === "custom" && status === Image.Ready
         source: (root.wpMode === "custom" && String(appBackend.wallpaperUrl).length > 0) ? Qt.url(String(appBackend.wallpaperUrl)) : Qt.url("")
+        sourceSize: Qt.size(Math.min(1920, Screen.width), Math.min(1080, Screen.height))
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
         smooth: true
-        mipmap: true
+        mipmap: false
         opacity: Theme.isDark ? 0.92 : 0.14
     }
     Rectangle {
@@ -263,10 +314,9 @@ Window {
         anchors.fill: parent
         spacing: 0
 
-        // Integrated dark title bar matching reference mockup (hidden in FullScreen)
+        // Integrated dark title bar matching reference mockup (stays visible in Big Picture with mode toggle & close)
         Rectangle {
             id: titleBar
-            visible: root.visibility !== Window.FullScreen
             Layout.fillWidth: true
             Layout.preferredHeight: 36
             color: root.hasWallpaper ? Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.72) : Theme.surface
@@ -274,11 +324,11 @@ Window {
             DragHandler {
                 target: null
                 acceptedButtons: Qt.LeftButton
-                onActiveChanged: if (active && root.visibility !== Window.FullScreen) root.startSystemMove()
+                onActiveChanged: if (active && !root.bigPictureActive) root.startSystemMove()
             }
             TapHandler {
                 acceptedButtons: Qt.LeftButton
-                onDoubleTapped: root.toggleMaximize()
+                onDoubleTapped: if (!root.bigPictureActive) root.toggleMaximize()
             }
 
             Row {
@@ -288,12 +338,59 @@ Window {
                 spacing: 4
 
                 Rectangle {
+                    id: modeToggleBtn
+                    height: 26
+                    width: modeToggleRow.implicitWidth + 16
+                    radius: 6
+                    color: root.bigPictureActive
+                           ? (modeMa.containsMouse ? Theme.accentSoft : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16))
+                           : (modeMa.containsMouse ? Theme.hover : "transparent")
+                    border.width: 1
+                    border.color: root.bigPictureActive
+                                  ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+                                  : (modeMa.containsMouse ? Theme.borderStrong : Theme.border)
+                    Behavior on color { ColorAnimation { duration: Theme.animFast } }
+
+                    Row {
+                        id: modeToggleRow
+                        anchors.centerIn: parent
+                        spacing: 6
+                        SgIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: root.bigPictureActive ? "restore" : "fullscreen"
+                            size: 13
+                            strokeWidth: 1.8
+                            strokeColor: root.bigPictureActive ? Theme.accent : (modeMa.containsMouse ? Theme.text : Theme.textMuted)
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.bigPictureActive ? I18n.t("win.normal_mode") : I18n.t("win.big_picture")
+                            color: root.bigPictureActive ? Theme.accent : (modeMa.containsMouse ? Theme.text : Theme.textMuted)
+                            font.pixelSize: Theme.fontXs
+                            font.weight: Font.Medium
+                        }
+                    }
+                    MouseArea {
+                        id: modeMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleBigPicture()
+                    }
+                    SgToolTip {
+                        visible: modeMa.containsMouse
+                        text: I18n.t("win.mode_tip")
+                    }
+                }
+
+                Rectangle {
                     width: 32; height: 26; radius: 6
                     color: minMa.containsMouse ? Theme.hover : "transparent"
                     SgIcon { anchors.centerIn: parent; name: "minus"; size: 14; strokeWidth: 1.85; strokeColor: minMa.containsMouse ? Theme.text : Theme.textMuted }
                     MouseArea { id: minMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.showMinimized() }
                 }
                 Rectangle {
+                    visible: !root.bigPictureActive
                     width: 32; height: 26; radius: 6
                     color: maxMa.containsMouse ? Theme.hover : "transparent"
                     SgIcon { anchors.centerIn: parent; name: root.visibility === Window.Maximized ? "restore" : "maximize"; size: 13; strokeWidth: 1.8; strokeColor: maxMa.containsMouse ? Theme.text : Theme.textMuted }

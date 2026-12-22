@@ -4,17 +4,20 @@ import QtQuick.Window
 Item {
     id: art
     property bool darkMode: true
+    property bool active: true
 
-    readonly property int rasW: Screen.width > 1920 ? 2560 : 1920
-    readonly property int rasH: Screen.height > 1080 ? 1440 : 1080
+    readonly property int rasW: Math.min(1920, Math.max(960, Math.ceil(Screen.width * Screen.devicePixelRatio * 0.75)))
+    readonly property int rasH: Math.min(1080, Math.max(540, Math.ceil(Screen.height * Screen.devicePixelRatio * 0.75)))
 
     Image {
         anchors.fill: parent
         fillMode: Image.PreserveAspectCrop
+        asynchronous: true
         smooth: true
-        mipmap: true
+        mipmap: false
         sourceSize: Qt.size(art.rasW, art.rasH)
         source: {
+            if (!art.active) return ""
             const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1920 1080' preserveAspectRatio='xMidYMid slice'>"
                 + "<defs>"
                 + "<radialGradient id='gR' cx='97%' cy='48%' r='42%'>"

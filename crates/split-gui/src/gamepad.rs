@@ -25,9 +25,14 @@ pub struct GpConfig {
 
 struct DevEntry {
     dev: Device,
+    abs_min: HashMap<AbsoluteAxisCode, i32>,
     abs_max: HashMap<AbsoluteAxisCode, i32>,
     hat_x: i32,
     hat_y: i32,
+    dpad_x: i32,
+    dpad_y: i32,
+    stick_x: i32,
+    stick_y: i32,
     trig_on: HashMap<AbsoluteAxisCode, bool>,
 }
 
@@ -162,7 +167,20 @@ fn run_loop(
             }
         }
 
-        // Olay güdümlü bekleme — boşta %0 CPU, 40ms timer yok.
+        // Olay güdümlü bekleme — boşta %0 CPU; yalnızca yön basılı tutulurken tekrar için kısa zaman aşımı.
+        let holding_dir = devs.values().any(|d| {
+            d.stick_x != 0
+                || d.stick_y != 0
+                || d.hat_x != 0
+                || d.hat_y != 0
+                || d.dpad_x != 0
+                || d.dpad_y != 0
+        });
+        let poll_timeout = if cur.nav_on && !cur.nav_paused && holding_dir {
+            PollTimeout::from(140u16)
+        } else {
+            PollTimeout::NONE
+        };
         let paths_snapshot: Vec<String> = devs.keys().cloned().collect();
         let ready_paths: Vec<String> = {
             let mut fds = Vec::with_capacity(1 + paths_snapshot.len());
@@ -172,7 +190,7 @@ fn run_loop(
                     fds.push(PollFd::new(d.dev.as_fd(), PollFlags::POLLIN));
                 }
             }
-            match poll(&mut fds, PollTimeout::NONE) {
+            match poll(&mut fds, poll_timeout) {
                 Ok(_) => consecutive_poll_errs = 0,
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(e) => {
@@ -211,32 +229,65 @@ fn run_loop(
                 Ok(iter) => {
                     for ev in iter {
                         match ev.destructure() {
-                            EventSummary::Key(_, code, 1) => {
-                                if cur.test_on {
-                                    emit_pad_event(&qt_thread, &path, "btn", &btn_label(code));
+                            EventSummary::Key(_, code, val) => {
+                                match code {
+                                    KeyCode::BTN_DPAD_LEFT => {
+                                        entry.dpad_x = if val != 0 { -1 } else { 0 };
+                                    }
+                                    KeyCode::BTN_DPAD_RIGHT => {
+                                        entry.dpad_x = if val != 0 { 1 } else { 0 };
+                                    }
+                                    KeyCode::BTN_DPAD_UP => {
+                                        entry.dpad_y = if val != 0 { -1 } else { 0 };
+                                    }
+                                    KeyCode::BTN_DPAD_DOWN => {
+                                        entry.dpad_y = if val != 0 { 1 } else { 0 };
+                                    }
+                                    _ => {}
                                 }
-                                if cur.nav_on && !cur.nav_paused {
-                                    let mapped = match code {
-                                        KeyCode::BTN_SOUTH => Some(("confirm", "ok", 450)),
-                                        KeyCode::BTN_EAST => Some(("back", "back", 300)),
-                                        KeyCode::BTN_NORTH => Some(("layout", "lay", 300)),
-                                        KeyCode::BTN_WEST => Some(("swap", "swap", 300)),
-                                        KeyCode::BTN_DPAD_LEFT => Some(("left", "lr", 220)),
-                                        KeyCode::BTN_DPAD_RIGHT => Some(("right", "lr", 220)),
-                                        KeyCode::BTN_DPAD_UP => Some(("up", "ud", 220)),
-                                        KeyCode::BTN_DPAD_DOWN => Some(("down", "ud", 220)),
-                                        _ => None,
-                                    };
-                                    if let Some((act, key, ms)) = mapped {
-                                        emit_nav_cooldown(&qt_thread, &mut last_nav, act, key, ms);
+                                if val == 1 {
+                                    if cur.test_on {
+                                        emit_pad_event(&qt_thread, &path, "btn", &btn_label(code));
+                                    }
+                                    if cur.nav_on && !cur.nav_paused {
+                                        let mapped = match code {
+                                            KeyCode::BTN_SOUTH => Some(("confirm", "ok", 450)),
+                                            KeyCode::BTN_EAST => Some(("back", "back", 300)),
+                                            KeyCode::BTN_NORTH => Some(("layout", "lay", 300)),
+                                            KeyCode::BTN_WEST => Some(("swap", "swap", 300)),
+                                            KeyCode::BTN_TL => Some(("prev_page", "page", 240)),
+                                            KeyCode::BTN_TR => Some(("next_page", "page", 240)),
+                                            KeyCode::BTN_TL2 => {
+                                                Some(("players_dec", "players", 220))
+                                            }
+                                            KeyCode::BTN_TR2 => {
+                                                Some(("players_inc", "players", 220))
+                                            }
+                                            KeyCode::BTN_START => Some(("options", "opt", 320)),
+                                            KeyCode::BTN_SELECT => Some(("fullscreen", "fs", 320)),
+                                            KeyCode::BTN_DPAD_LEFT => Some(("left", "lr", 220)),
+                                            KeyCode::BTN_DPAD_RIGHT => Some(("right", "lr", 220)),
+                                            KeyCode::BTN_DPAD_UP => Some(("up", "ud", 220)),
+                                            KeyCode::BTN_DPAD_DOWN => Some(("down", "ud", 220)),
+                                            _ => None,
+                                        };
+                                        if let Some((act, key, ms)) = mapped {
+                                            emit_nav_cooldown(
+                                                &qt_thread,
+                                                &mut last_nav,
+                                                act,
+                                                key,
+                                                ms,
+                                            );
+                                        }
                                     }
                                 }
                             }
                             EventSummary::AbsoluteAxis(_, axis, val) => match axis {
                                 AbsoluteAxisCode::ABS_HAT0X => {
                                     let prev = entry.hat_x;
-                                    entry.hat_x = val;
-                                    if val != 0 && prev != val {
+                                    entry.hat_x = val.clamp(-1, 1);
+                                    if val != 0 && prev != entry.hat_x {
                                         if cur.test_on {
                                             let lbl = if val > 0 { "DPAD_RIGHT" } else { "DPAD_LEFT" };
                                             emit_pad_event(&qt_thread, &path, "axis", lbl);
@@ -249,8 +300,8 @@ fn run_loop(
                                 }
                                 AbsoluteAxisCode::ABS_HAT0Y => {
                                     let prev = entry.hat_y;
-                                    entry.hat_y = val;
-                                    if val != 0 && prev != val {
+                                    entry.hat_y = val.clamp(-1, 1);
+                                    if val != 0 && prev != entry.hat_y {
                                         if cur.test_on {
                                             let lbl = if val > 0 { "DPAD_DOWN" } else { "DPAD_UP" };
                                             emit_pad_event(&qt_thread, &path, "axis", lbl);
@@ -261,18 +312,58 @@ fn run_loop(
                                         }
                                     }
                                 }
-                                AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ if cur.test_on => {
-                                    let mx = entry.abs_max.get(&axis).copied().unwrap_or(255).max(1);
-                                    let threshold = ((f64::from(mx) * 0.7) as i32).max(1);
-                                    let is_on = val >= threshold;
+                                AbsoluteAxisCode::ABS_X => {
+                                    let mn = entry.abs_min.get(&axis).copied().unwrap_or(-32768);
+                                    let mx = entry.abs_max.get(&axis).copied().unwrap_or(32767);
+                                    let dir = stick_dir(val, mn, mx);
+                                    let prev = entry.stick_x;
+                                    entry.stick_x = dir;
+                                    if cur.nav_on && !cur.nav_paused && dir != 0 && dir != prev {
+                                        let act = if dir > 0 { "right" } else { "left" };
+                                        emit_nav_cooldown(&qt_thread, &mut last_nav, act, "lr", 220);
+                                    }
+                                }
+                                AbsoluteAxisCode::ABS_Y => {
+                                    let mn = entry.abs_min.get(&axis).copied().unwrap_or(-32768);
+                                    let mx = entry.abs_max.get(&axis).copied().unwrap_or(32767);
+                                    let dir = stick_dir(val, mn, mx);
+                                    let prev = entry.stick_y;
+                                    entry.stick_y = dir;
+                                    if cur.nav_on && !cur.nav_paused && dir != 0 && dir != prev {
+                                        let act = if dir > 0 { "down" } else { "up" };
+                                        emit_nav_cooldown(&qt_thread, &mut last_nav, act, "ud", 220);
+                                    }
+                                }
+                                AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ
+                                    if cur.test_on || (cur.nav_on && !cur.nav_paused) =>
+                                {
+                                    let mn = entry.abs_min.get(&axis).copied().unwrap_or(0);
+                                    let mx = entry.abs_max.get(&axis).copied().unwrap_or(255);
+                                    let is_on = trigger_pressed(val, mn, mx);
                                     let was_on = entry.trig_on.insert(axis, is_on).unwrap_or(false);
                                     if is_on && !was_on {
-                                        let suffix = if axis == AbsoluteAxisCode::ABS_Z {
-                                            "ABS_Z (LT)"
-                                        } else {
-                                            "ABS_RZ (RT)"
-                                        };
-                                        emit_pad_event(&qt_thread, &path, "axis", suffix);
+                                        if cur.test_on {
+                                            let suffix = if axis == AbsoluteAxisCode::ABS_Z {
+                                                "ABS_Z (LT)"
+                                            } else {
+                                                "ABS_RZ (RT)"
+                                            };
+                                            emit_pad_event(&qt_thread, &path, "axis", suffix);
+                                        }
+                                        if cur.nav_on && !cur.nav_paused {
+                                            let act = if axis == AbsoluteAxisCode::ABS_Z {
+                                                "players_dec"
+                                            } else {
+                                                "players_inc"
+                                            };
+                                            emit_nav_cooldown(
+                                                &qt_thread,
+                                                &mut last_nav,
+                                                act,
+                                                "players",
+                                                220,
+                                            );
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -293,6 +384,33 @@ fn run_loop(
             }
         }
 
+        if cur.nav_on && !cur.nav_paused {
+            for entry in devs.values() {
+                let dx = if entry.dpad_x != 0 {
+                    entry.dpad_x
+                } else if entry.hat_x != 0 {
+                    entry.hat_x
+                } else {
+                    entry.stick_x
+                };
+                if dx != 0 {
+                    let act = if dx > 0 { "right" } else { "left" };
+                    emit_nav_cooldown(&qt_thread, &mut last_nav, act, "lr", 220);
+                }
+                let dy = if entry.dpad_y != 0 {
+                    entry.dpad_y
+                } else if entry.hat_y != 0 {
+                    entry.hat_y
+                } else {
+                    entry.stick_y
+                };
+                if dy != 0 {
+                    let act = if dy > 0 { "down" } else { "up" };
+                    emit_nav_cooldown(&qt_thread, &mut last_nav, act, "ud", 220);
+                }
+            }
+        }
+
         for p in dead {
             devs.remove(&p);
             emit_status(&qt_thread, format!("Controller disconnected: {p}"));
@@ -300,22 +418,53 @@ fn run_loop(
     }
 }
 
+fn stick_dir(val: i32, min: i32, max: i32) -> i32 {
+    if max <= min {
+        return 0;
+    }
+    let span = f64::from(max) - f64::from(min);
+    let mid = (f64::from(max) + f64::from(min)) * 0.5;
+    let norm = (f64::from(val) - mid) / (span * 0.5);
+    if norm >= 0.45 {
+        1
+    } else if norm <= -0.45 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn trigger_pressed(val: i32, min: i32, max: i32) -> bool {
+    if max <= min {
+        return val > 0;
+    }
+    let span = f64::from(max) - f64::from(min);
+    f64::from(val) >= f64::from(min) + span * 0.7
+}
+
 fn open_readonly(path: &str) -> std::io::Result<DevEntry> {
     let f = File::open(path)?;
     let dev = Device::from_fd(OwnedFd::from(f))?;
     dev.set_nonblocking(true)?;
+    let mut abs_min = HashMap::new();
     let mut abs_max = HashMap::new();
     if let Ok(iter) = dev.get_absinfo() {
         for (axis, info) in iter {
+            abs_min.insert(axis, info.minimum());
             let m = info.maximum();
-            abs_max.insert(axis, if m > 0 { m } else { 255 });
+            abs_max.insert(axis, if m > info.minimum() { m } else { 255 });
         }
     }
     Ok(DevEntry {
         dev,
+        abs_min,
         abs_max,
         hat_x: 0,
         hat_y: 0,
+        dpad_x: 0,
+        dpad_y: 0,
+        stick_x: 0,
+        stick_y: 0,
         trig_on: HashMap::new(),
     })
 }
@@ -368,4 +517,30 @@ fn emit_status(qt_thread: &CxxQtThread<qobject::SplitApp>, msg: String) {
     let _ = qt_thread.queue(move |mut q| {
         q.as_mut().on_gp_status(&QString::from(msg.as_str()));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stick_dir_handles_signed_and_unsigned_axes_with_deadzone() {
+        assert_eq!(stick_dir(0, -32768, 32767), 0);
+        assert_eq!(stick_dir(12000, -32768, 32767), 0);
+        assert_eq!(stick_dir(20000, -32768, 32767), 1);
+        assert_eq!(stick_dir(-20000, -32768, 32767), -1);
+
+        assert_eq!(stick_dir(128, 0, 255), 0);
+        assert_eq!(stick_dir(170, 0, 255), 0);
+        assert_eq!(stick_dir(230, 0, 255), 1);
+        assert_eq!(stick_dir(20, 0, 255), -1);
+    }
+
+    #[test]
+    fn trigger_pressed_handles_signed_and_unsigned_ranges() {
+        assert!(!trigger_pressed(100, 0, 255));
+        assert!(trigger_pressed(200, 0, 255));
+        assert!(!trigger_pressed(0, -32768, 32767));
+        assert!(trigger_pressed(20000, -32768, 32767));
+    }
 }

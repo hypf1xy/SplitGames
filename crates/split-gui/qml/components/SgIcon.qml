@@ -59,6 +59,8 @@ Item {
             return "<rect x='6.5' y='6.5' width='11' height='11' rx='1.5' stroke='" + c + "' stroke-width='" + sw + "'/>"
         if (n === "restore")
             return "<rect x='5.5' y='8.5' width='9' height='9' rx='1.2' stroke='" + c + "' stroke-width='" + sw + "'/><path d='M9.5 8.5V6.5a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-2' stroke='" + c + "' stroke-width='" + sw + "'/>"
+        if (n === "fullscreen")
+            return "<path d='M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15' stroke='" + c + "' stroke-width='" + sw + "'/>"
         if (n === "refresh")
             return "<path d='M19.2 12a7.2 7.2 0 1 1-2.1-5.1L19 8.8M19 4.8v4h-4' stroke='" + c + "' stroke-width='" + sw + "'/>"
         if (n === "copy")

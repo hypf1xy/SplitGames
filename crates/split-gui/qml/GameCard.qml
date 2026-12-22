@@ -63,30 +63,25 @@ Item {
                     GradientStop { position: 1.0; color: "#15171C" }
                 }
 
-                // Subtle geometric SplitGames watermark in upper half of coverless posters
-                Canvas {
-                    id: wmCanvas
-                    Connections { target: Theme; function onThemeIdChanged() { wmCanvas.requestPaint() } function onActiveChanged() { wmCanvas.requestPaint() } }
+                // Subtle geometric SplitGames watermark in upper half of coverless posters (lightweight SVG, no per-card Canvas FBO)
+                Image {
                     anchors.horizontalCenter: parent.horizontalCenter
                     anchors.top: parent.top
                     anchors.topMargin: Math.round(parent.height * 0.16)
                     width: Math.round(Math.min(parent.width * 0.44, 118))
                     height: width
                     opacity: 0.09
-                    onPaint: {
-                        const ctx = getContext("2d")
-                        const w = width, h = height, r = w * 0.24
-                        ctx.reset()
-                        ctx.strokeStyle = Theme.text
-                        ctx.lineWidth = 2
-                        ctx.beginPath()
-                        ctx.roundedRect(1, 1, w - 2, h - 2, r, r)
-                        ctx.stroke()
-                        ctx.beginPath()
-                        ctx.moveTo(1, h / 2); ctx.lineTo(w - 1, h / 2)
-                        ctx.moveTo(w / 2, 1); ctx.lineTo(w / 2, h / 2)
-                        ctx.moveTo(w * 0.12, h * 0.88); ctx.lineTo(w * 0.88, h * 0.12)
-                        ctx.stroke()
+                    visible: coverImg.status !== Image.Ready
+                    sourceSize: Qt.size(120, 120)
+                    source: {
+                        const c = "rgb(" + Math.round(Theme.text.r * 255) + "," + Math.round(Theme.text.g * 255) + "," + Math.round(Theme.text.b * 255) + ")"
+                        const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='none' stroke='" + c + "' stroke-width='2.2' stroke-linecap='round'>"
+                            + "<rect x='2' y='2' width='96' height='96' rx='24'/>"
+                            + "<line x1='2' y1='50' x2='98' y2='50'/>"
+                            + "<line x1='50' y1='2' x2='50' y2='50'/>"
+                            + "<line x1='12' y1='88' x2='88' y2='12'/>"
+                            + "</svg>"
+                        return Qt.url("data:image/svg+xml;utf8," + encodeURIComponent(svg))
                     }
                 }
 
@@ -145,10 +140,14 @@ Item {
                 anchors.fill: parent
                 anchors.margins: card.artKind === "cover" ? (card.isHighlighted ? 4 : 1) : 8
                 source: card.artUrl
+                sourceSize: Qt.size(
+                    Math.max(220, Math.ceil(width * Screen.devicePixelRatio)),
+                    Math.max(300, Math.ceil(height * Screen.devicePixelRatio))
+                )
                 fillMode: card.artKind === "cover" ? Image.PreserveAspectCrop : Image.PreserveAspectFit
                 asynchronous: true
                 smooth: true
-                mipmap: true
+                mipmap: false
                 visible: status === Image.Ready
             }
 

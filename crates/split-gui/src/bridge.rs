@@ -1377,7 +1377,7 @@ impl qobject::SplitApp {
             .is_some_and(|t| Instant::now() < t);
         let eff_test = (test_on || *self.assign_mode()) && window_visible && page_index == 3;
         let eff_nav = nav_wanted && window_visible && window_active;
-        let paused = *self.any_session_running() || guard || page_index != 0;
+        let paused = *self.any_session_running() || guard || eff_test;
         let paths: Vec<String> = self
             .rust()
             .pads
@@ -2227,7 +2227,14 @@ impl qobject::SplitApp {
             &paths.data_home.join("applications/split-stop.desktop"),
             &shortcut.to_string(),
         ) {
-            Ok(()) => QString::default(),
+            Ok(()) => {
+                let _ = std::process::Command::new("kbuildsycoca6")
+                    .arg("--noincremental")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                QString::default()
+            }
             Err(e) => QString::from(e.as_str()),
         }
     }
