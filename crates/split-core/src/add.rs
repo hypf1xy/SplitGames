@@ -114,14 +114,57 @@ fn valid_profiles_opt(val: Option<&Value>) -> Option<Vec<String>> {
 }
 
 fn parse_yml_tree(path: &Path) -> Map<String, Value> {
-    let Ok(bytes) = fs::read(path) else {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MAX_YAML_BYTES: u64 = 4 * 1024 * 1024;
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+    else {
         return Map::new();
     };
-    let text = String::from_utf8_lossy(&bytes);
-    if let Ok(Value::Object(map)) = serde_saphyr::from_str::<Value>(&text) {
-        return map;
+    let Ok(meta) = file.metadata() else {
+        return Map::new();
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_YAML_BYTES {
+        return Map::new();
     }
-    parse_yml_fallback(&text)
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    if file.take(MAX_YAML_BYTES + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > MAX_YAML_BYTES
+    {
+        return Map::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let opts = serde_saphyr::options! {
+        strict_booleans: true,
+        leading_zero_numbers_as_strings: true,
+        allow_numeric_underscores: false,
+        lowercase_radix_prefixes_only: true,
+        reject_unsupported_tags: true,
+        emit_comments: false,
+        merge_keys: serde_saphyr::MergeKeyPolicy::Error,
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+        budget: serde_saphyr::budget! {
+            max_documents: 1,
+            max_depth: 32,
+            max_events: 100_000,
+            max_merge_keys: 0,
+        },
+    };
+    match serde_saphyr::from_str_with_options::<Value>(&text, opts) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => Map::new(),
+        Err(err)
+            if err.budget_breach().is_some()
+                || matches!(err, serde_saphyr::Error::DuplicateMappingKey { .. }) =>
+        {
+            Map::new()
+        }
+        Err(_) => parse_yml_fallback(&text),
+    }
 }
 
 fn parse_yml_fallback(text: &str) -> Map<String, Value> {

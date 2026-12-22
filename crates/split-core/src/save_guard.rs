@@ -274,17 +274,20 @@ fn allocate_snapshot_dir(
 ) -> Result<PathBuf, SaveGuardError> {
     let game_dir = snapshots_root.join(game_id);
     fs::create_dir_all(&game_dir)?;
+    if fs::symlink_metadata(&game_dir)?.file_type().is_symlink() {
+        return Err(SaveGuardError::SymlinkRefused(game_dir));
+    }
     let base = game_dir.join(created_unix.to_string());
-    match fs::symlink_metadata(&base) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(base),
-        Ok(_) => {}
+    match fs::create_dir(&base) {
+        Ok(()) => return Ok(base),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
     for n in 1u32..=9999 {
         let cand = game_dir.join(format!("{created_unix}-{n}"));
-        match fs::symlink_metadata(&cand) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(cand),
-            Ok(_) => {}
+        match fs::create_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -394,9 +397,20 @@ pub fn create_snapshot(
 
 /// Validates a snapshot manifest and verifies every archived file's SHA-256 digest.
 pub fn verify_snapshot(snapshot_dir: &Path) -> Result<SnapshotManifest, SaveGuardError> {
+    match fs::symlink_metadata(snapshot_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(SaveGuardError::SymlinkRefused(snapshot_dir.to_path_buf()));
+        }
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) | Err(_) => return Err(SaveGuardError::SnapshotNotFound(snapshot_dir.to_path_buf())),
+    }
     let manifest_path = snapshot_dir.join(MANIFEST_FILE_NAME);
-    if !manifest_path.is_file() {
-        return Err(SaveGuardError::SnapshotNotFound(snapshot_dir.to_path_buf()));
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(SaveGuardError::SymlinkRefused(manifest_path));
+        }
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) | Err(_) => return Err(SaveGuardError::SnapshotNotFound(snapshot_dir.to_path_buf())),
     }
     let (raw, _) = read_regular_file_checked(&manifest_path)?;
     let manifest: SnapshotManifest = serde_json::from_slice(&raw)?;
@@ -476,14 +490,20 @@ pub fn commit_master(
     let slot_entries = collect_dir_entries(slot_dir)?;
     let (backup_dir, _) = create_snapshot(snapshots_root, game_id, master_dir, "pre-commit")?;
     verify_snapshot(&backup_dir)?;
+    if fs::symlink_metadata(master_dir)?.file_type().is_symlink() {
+        return Err(SaveGuardError::SymlinkRefused(master_dir.to_path_buf()));
+    }
+    let master_real = fs::canonicalize(master_dir)?;
 
     let mut applied = 0usize;
     for key in diff.added.iter().chain(diff.modified.iter()) {
         if let Some(meta) = slot_entries.get(key) {
             let rel_path = validate_rel_key(key)?;
+            crate::archive::ensure_no_symlink_components(&master_real, &rel_path)
+                .map_err(|_| SaveGuardError::SymlinkRefused(master_real.join(&rel_path)))?;
             copy_and_verify(
                 &slot_dir.join(&rel_path),
-                &master_dir.join(&rel_path),
+                &master_real.join(&rel_path),
                 key,
                 &meta.sha256,
                 meta.mode,
@@ -496,7 +516,9 @@ pub fn commit_master(
     if prune_removed {
         for key in &diff.removed {
             let rel_path = validate_rel_key(key)?;
-            let target = master_dir.join(&rel_path);
+            crate::archive::ensure_no_symlink_components(&master_real, &rel_path)
+                .map_err(|_| SaveGuardError::SymlinkRefused(master_real.join(&rel_path)))?;
+            let target = master_real.join(&rel_path);
             if let Ok(meta) = fs::symlink_metadata(&target)
                 && !meta.file_type().is_symlink()
                 && meta.file_type().is_file()
@@ -535,13 +557,20 @@ pub fn rollback_to_snapshot(
     };
 
     let current_entries = collect_dir_entries(master_dir)?;
+    fs::create_dir_all(master_dir)?;
+    if fs::symlink_metadata(master_dir)?.file_type().is_symlink() {
+        return Err(SaveGuardError::SymlinkRefused(master_dir.to_path_buf()));
+    }
+    let master_real = fs::canonicalize(master_dir)?;
     let files_dir = snapshot_dir.join(FILES_DIR_NAME);
     let mut restored = 0usize;
     for (rel_key, meta) in &manifest.files {
         let rel_path = validate_rel_key(rel_key)?;
+        crate::archive::ensure_no_symlink_components(&master_real, &rel_path)
+            .map_err(|_| SaveGuardError::SymlinkRefused(master_real.join(&rel_path)))?;
         copy_and_verify(
             &files_dir.join(&rel_path),
-            &master_dir.join(&rel_path),
+            &master_real.join(&rel_path),
             rel_key,
             &meta.sha256,
             meta.mode,
@@ -554,7 +583,9 @@ pub fn rollback_to_snapshot(
         for key in current_entries.keys() {
             if !manifest.files.contains_key(key) {
                 let rel_path = validate_rel_key(key)?;
-                let target = master_dir.join(&rel_path);
+                crate::archive::ensure_no_symlink_components(&master_real, &rel_path)
+                    .map_err(|_| SaveGuardError::SymlinkRefused(master_real.join(&rel_path)))?;
+                let target = master_real.join(&rel_path);
                 if let Ok(meta) = fs::symlink_metadata(&target)
                     && !meta.file_type().is_symlink()
                     && meta.file_type().is_file()

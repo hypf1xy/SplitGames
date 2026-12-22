@@ -1,7 +1,7 @@
 use crate::atomic::atomic_write_bytes;
 use crate::layout::MonitorRect;
 use crate::paths::SplitPaths;
-use crate::validate::{valid_steamid64, validate_profiles};
+use crate::validate::{valid_slug, valid_steamid64, validate_profiles};
 use nix::unistd::{AccessFlags, access};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -327,11 +327,41 @@ pub fn get_active_sessions(tmp_dir: &Path) -> BTreeMap<String, SessionInfo> {
 }
 
 fn read_into(path: &Path, buf: &mut Vec<u8>) -> bool {
+    const MAX_PROC_BYTES: u64 = 1024 * 1024;
     buf.clear();
-    let Ok(mut f) = File::open(path) else {
+    let Ok(f) = File::open(path) else {
         return false;
     };
-    f.read_to_end(buf).is_ok()
+    f.take(MAX_PROC_BYTES).read_to_end(buf).is_ok()
+}
+
+fn read_capped_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Not a regular file: {}", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("File exceeds {max_bytes} byte limit: {}", path.display()),
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("File exceeds {max_bytes} byte limit: {}", path.display()),
+        ));
+    }
+    Ok(buf)
 }
 
 pub fn get_mem_info() -> (f64, f64) {
@@ -628,6 +658,14 @@ pub fn list_proton_runners(paths: &SplitPaths) -> Vec<String> {
 }
 
 pub fn dir_size(path: &Path) -> u64 {
+    dir_size_bounded(path, 0)
+}
+
+fn dir_size_bounded(path: &Path, depth: usize) -> u64 {
+    const MAX_DIR_DEPTH: usize = 64;
+    if depth > MAX_DIR_DEPTH {
+        return 0;
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -645,7 +683,7 @@ pub fn dir_size(path: &Path) -> u64 {
         return 0;
     };
     for entry in rd.flatten() {
-        total = total.saturating_add(dir_size(&entry.path()));
+        total = total.saturating_add(dir_size_bounded(&entry.path(), depth + 1));
     }
     total
 }
@@ -666,6 +704,9 @@ pub fn fmt_size(bytes: u64) -> String {
 }
 
 pub fn get_game_disk_usage(paths: &SplitPaths, slug: &str) -> (u64, u64) {
+    if !valid_slug(slug) {
+        return (0, 0);
+    }
     let app_b = dir_size(&paths.game_json(slug))
         + dir_size(&paths.games_dir().join(slug))
         + dir_size(&paths.prefixes_dir().join(slug));
@@ -684,9 +725,15 @@ pub fn find_artwork(
     lutris_slug: &str,
     steam_appid: Option<u64>,
 ) -> (String, String) {
-    let mut cands = vec![slug];
-    if !lutris_slug.is_empty() && lutris_slug != slug {
+    let mut cands = Vec::with_capacity(2);
+    if valid_slug(slug) {
+        cands.push(slug);
+    }
+    if !lutris_slug.is_empty() && lutris_slug != slug && valid_slug(lutris_slug) {
         cands.push(lutris_slug);
+    }
+    if cands.is_empty() {
+        return (String::new(), String::new());
     }
     let exts = [".jpg", ".jpeg", ".png", ".webp"];
     let cover_dir = paths.lutris_dir().join("coverart");
@@ -800,6 +847,9 @@ pub fn file_url_to_local_path(raw: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
+    if out.contains(&0) {
+        return String::new();
+    }
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -820,10 +870,13 @@ pub fn update_desktop_shortcut(desktop_path: &Path, shortcut: &str) -> Result<()
     if sc.is_empty() || !re.is_match(sc) {
         return Err("Invalid shortcut. Use e.g. Meta+Shift+Escape.".to_string());
     }
-    if !desktop_path.is_file() {
+    if !fs::symlink_metadata(desktop_path).is_ok_and(|m| m.file_type().is_file()) {
         return Err(format!("{} not found.", desktop_path.display()));
     }
-    let raw = fs::read_to_string(desktop_path).map_err(|e| e.to_string())?;
+    let raw_bytes =
+        read_capped_regular_file(desktop_path, 256 * 1024).map_err(|e| e.to_string())?;
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("Refusing non-UTF-8 {}: {e}", desktop_path.display()))?;
     let mut out = Vec::new();
     let mut updated = false;
     for line in raw.lines() {
@@ -890,7 +943,7 @@ pub fn get_profiles_info(paths: &SplitPaths) -> Vec<ProfileInfo> {
         };
         let mut steamid = "-".to_string();
         let ini = pd.join("steam/settings/configs.user.ini");
-        if let Ok(bytes) = fs::read(&ini) {
+        if let Ok(bytes) = read_capped_regular_file(&ini, 256 * 1024) {
             let text = String::from_utf8_lossy(&bytes);
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             for line in text.lines() {
@@ -938,7 +991,7 @@ pub fn set_profile_steamid(
         .profiles_dir()
         .join(prof)
         .join("steam/settings/configs.user.ini");
-    let lines: Vec<String> = match fs::read(&ini) {
+    let lines: Vec<String> = match read_capped_regular_file(&ini, 256 * 1024) {
         Ok(b) => {
             let t = String::from_utf8(b)
                 .map_err(|e| format!("Refusing to overwrite non-UTF-8 {}: {e}", ini.display()))?;
@@ -949,6 +1002,9 @@ pub fn set_profile_steamid(
                 .collect()
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(format!("Refusing symlink {}", ini.display()));
+        }
         Err(e) => return Err(format!("Cannot read {}: {e}", ini.display())),
     };
 
@@ -1008,7 +1064,7 @@ pub fn set_profile_steamid(
 pub fn get_log_files(paths: &SplitPaths, slug: &str) -> Vec<LogSource> {
     let mut out = Vec::new();
     let run_dir = paths.run_dir();
-    if slug.is_empty() || !run_dir.is_dir() {
+    if !valid_slug(slug) || !run_dir.is_dir() {
         return out;
     }
     for i in 1..=4 {
@@ -1031,17 +1087,31 @@ pub fn get_log_files(paths: &SplitPaths, slug: &str) -> Vec<LogSource> {
 }
 
 pub fn read_log_tail(path: &Path, max_bytes: u64) -> String {
-    let mut f = match File::open(path) {
+    let mut f = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
         Ok(f) => f,
+        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return "[Refused symlink log file]".to_string();
+        }
         Err(e) => return format!("[Failed to read log: {e}]"),
     };
-    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let meta = match f.metadata() {
+        Ok(m) => m,
+        Err(e) => return format!("[Failed to stat log: {e}]"),
+    };
+    if !meta.file_type().is_file() {
+        return "[Refused non-regular log file]".to_string();
+    }
+    let size = meta.len();
     let truncated = size > max_bytes;
     if truncated && f.seek(SeekFrom::Start(size - max_bytes)).is_err() {
         return "[Failed to seek log]".to_string();
     }
     let mut buf = Vec::new();
-    if let Err(e) = f.read_to_end(&mut buf) {
+    if let Err(e) = f.take(max_bytes).read_to_end(&mut buf) {
         return format!("[Failed to read log: {e}]");
     }
     let text = String::from_utf8_lossy(&buf);
@@ -1171,7 +1241,11 @@ pub fn list_kbm_devices() -> Vec<KbmDevice> {
         let Ok(mm) = fs::read_to_string(ep.join("dev")) else {
             continue;
         };
-        let udev_path = format!("/run/udev/data/c{}", mm.trim());
+        let mm_s = mm.trim();
+        if !mm_s.contains(':') || !mm_s.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+            continue;
+        }
+        let udev_path = format!("/run/udev/data/c{mm_s}");
         let Ok(ut_raw) = fs::read_to_string(udev_path) else {
             continue;
         };
@@ -1243,7 +1317,7 @@ pub fn list_handlers(paths: &SplitPaths) -> Vec<HandlerEntry> {
 
 pub fn list_overlay_plugins(paths: &SplitPaths, slug: &str) -> Vec<Value> {
     let mp = paths.bin_dir().join("split-modpack");
-    if slug.is_empty() || !mp.is_file() {
+    if !valid_slug(slug) || !mp.is_file() {
         return Vec::new();
     }
     let Ok(r) = Command::new(mp)
@@ -1354,5 +1428,37 @@ mod tests {
         assert!(cmd.contains(&"--isolate-dev".to_string()));
         assert!(cmd.contains(&"--wm".to_string()));
         assert!(cmd.contains(&"1,0".to_string()));
+    }
+
+    #[test]
+    fn rejects_traversal_slugs_in_disk_usage_artwork_and_logs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = SplitPaths::from_roots(dir.path(), dir.path(), dir.path(), dir.path());
+        assert_eq!(get_game_disk_usage(&paths, "../etc"), (0, 0));
+        assert_eq!(get_game_disk_usage(&paths, "--bad"), (0, 0));
+        assert_eq!(find_artwork(&paths, "../x", "../y", None), (String::new(), String::new()));
+        assert!(get_log_files(&paths, "../secret").is_empty());
+        assert!(list_overlay_plugins(&paths, "--flag").is_empty());
+    }
+
+    #[test]
+    fn read_log_tail_refuses_symlink_and_caps_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real.log");
+        fs::write(&real, "0123456789abcdef").expect("write");
+        let sym = dir.path().join("sym.log");
+        std::os::unix::fs::symlink(&real, &sym).expect("sym");
+        assert!(read_log_tail(&sym, 16).contains("Refused symlink"));
+        let tail = read_log_tail(&real, 6);
+        assert!(tail.ends_with("abcdef"));
+        assert!(tail.contains("... (son"));
+    }
+
+    #[test]
+    fn file_url_to_local_path_rejects_nul_byte() {
+        assert_eq!(
+            file_url_to_local_path("file:///tmp/evil%00.exe"),
+            String::new()
+        );
     }
 }

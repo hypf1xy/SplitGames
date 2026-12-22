@@ -1,6 +1,6 @@
 //! `split-backup`: sanitized `tar.zst` export/import/list of SplitGames configs.
 
-use crate::archive::{safe_join, validate_rel_path};
+use crate::archive::{ensure_no_symlink_components, safe_join, validate_rel_path};
 use crate::paths::SplitPaths;
 use crate::sysutil::write_atomic;
 use serde::{Deserialize, Serialize};
@@ -154,9 +154,23 @@ pub fn export_backup(paths: &SplitPaths, out_path: &Path) -> Result<usize, Strin
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     append_bytes(&mut tar, "manifest.json", &manifest_bytes)?;
 
+    if items.len() > BACKUP_MAX_ENTRIES {
+        return Err(format!("Backup exceeds max entry count ({BACKUP_MAX_ENTRIES})"));
+    }
+    let mut total_packed = manifest_bytes.len() as u64;
     for (rel, src) in &items {
-        let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(src)
+        {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => continue,
+            Err(e) => return Err(format!("open {}: {e}", src.display())),
+        };
+        let meta = f.metadata().map_err(|e| e.to_string())?;
+        if !meta.file_type().is_file() {
             continue;
         }
         if meta.len() > BACKUP_MAX_FILE_BYTES {
@@ -166,7 +180,19 @@ pub fn export_backup(paths: &SplitPaths, out_path: &Path) -> Result<usize, Strin
                 src.display()
             ));
         }
-        let data = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+        let mut data = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+        f.take(BACKUP_MAX_FILE_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| format!("read {}: {e}", src.display()))?;
+        if data.len() as u64 > BACKUP_MAX_FILE_BYTES {
+            return Err(format!("Config file grew beyond size cap: {}", src.display()));
+        }
+        total_packed = total_packed
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "Backup size overflow".to_string())?;
+        if total_packed > BACKUP_MAX_TOTAL_BYTES {
+            return Err("Backup exceeds total size cap (128 MiB)".to_string());
+        }
         append_bytes(&mut tar, rel, &data)?;
     }
 
@@ -194,6 +220,28 @@ fn open_zstd_decoder(archive_path: &Path) -> Result<zstd::stream::read::Decoder<
     Ok(dec)
 }
 
+fn is_valid_backup_segment(seg: &str) -> bool {
+    !seg.is_empty() && !seg.starts_with('.') && seg != ".." && !seg.contains(['/', '\\', '\0'])
+}
+
+fn is_allowed_split_rel(sub: &str) -> bool {
+    if sub == "pad_order.json" {
+        return true;
+    }
+    let parts: Vec<&str> = sub.split('/').collect();
+    match parts.as_slice() {
+        ["games", name] | ["handlers", name] => {
+            is_valid_backup_segment(name) && name.ends_with(".json")
+        }
+        ["profiles", pname, "steam", "settings", "configs.user.ini"]
+        | ["profiles", pname, "windata", "AppData", "Roaming", "GSE Saves", "settings", "configs.user.ini"]
+        | ["profiles", pname, "linuxdata", "home", ".local", "share", "GSE Saves", "settings", "configs.user.ini"] => {
+            is_valid_backup_segment(pname)
+        }
+        _ => false,
+    }
+}
+
 fn resolve_backup_dest(paths: &SplitPaths, rel_str: &str) -> Result<Option<PathBuf>, String> {
     let rel = validate_rel_path(rel_str)?;
     let norm = rel.to_string_lossy().replace('\\', "/");
@@ -201,12 +249,14 @@ fn resolve_backup_dest(paths: &SplitPaths, rel_str: &str) -> Result<Option<PathB
         return Ok(None);
     }
     if norm == "config/split-gui/ui.json" {
+        ensure_no_symlink_components(&paths.config_home, Path::new("split-gui/ui.json"))?;
         return Ok(Some(paths.ui_json()));
     }
     if let Some(sub) = norm.strip_prefix("split-screen/") {
-        if sub.is_empty() {
-            return Err("Empty path under split-screen/".to_string());
+        if !is_allowed_split_rel(sub) {
+            return Err(format!("Disallowed path in backup archive: {norm:?}"));
         }
+        ensure_no_symlink_components(&paths.split_root(), Path::new(sub))?;
         return Ok(Some(safe_join(&paths.split_root(), sub)?));
     }
     Err(format!("Disallowed path in backup archive: {norm:?}"))
@@ -273,6 +323,8 @@ pub fn import_backup(
     let mut tar = Archive::new(dec);
     let mut report = ImportReport::default();
     let mut total_bytes = 0u64;
+    let mut seen_manifest = false;
+    let mut pending: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
     let entries = tar
         .entries()
@@ -307,22 +359,32 @@ pub fn import_backup(
             if m.format != BACKUP_FORMAT {
                 return Err(format!("Unsupported backup format: {:?}", m.format));
             }
+            seen_manifest = true;
             continue;
         };
 
         let data = read_entry_capped(&mut entry, &mut total_bytes)?;
-        if dst.exists() && !force {
+        if fs::symlink_metadata(&dst).is_ok() && !force {
             report.skipped_existing += 1;
             continue;
         }
+        report.written += 1;
+        report.total_bytes = report.total_bytes.saturating_add(data.len() as u64);
         if !dry_run {
+            pending.push((dst, data));
+        }
+    }
+
+    if !seen_manifest {
+        return Err("Backup archive missing manifest.json".to_string());
+    }
+    if !dry_run {
+        for (dst, data) in pending {
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             write_atomic(&dst, &data, 0o600).map_err(|e| e.to_string())?;
         }
-        report.written += 1;
-        report.total_bytes = report.total_bytes.saturating_add(data.len() as u64);
     }
 
     Ok(report)
@@ -503,6 +565,27 @@ mod tests {
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert!(import_backup(&paths, &bad_path, false, true).is_err());
+
+        let no_manifest = td.path().join("nomanifest.tar.zst");
+        {
+            let f = File::create(&no_manifest).unwrap();
+            let enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            let mut tar = Builder::new(enc);
+            append_bytes(&mut tar, "split-screen/pad_order.json", b"[]\n").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(import_backup(&paths, &no_manifest, false, true).is_err());
+        assert!(!paths.split_root().join("pad_order.json").exists());
+
+        let bad_split = td.path().join("badsplit.tar.zst");
+        {
+            let f = File::create(&bad_split).unwrap();
+            let enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            let mut tar = Builder::new(enc);
+            append_bytes(&mut tar, "split-screen/evil.sh", b"id\n").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(import_backup(&paths, &bad_split, false, true).is_err());
     }
 
     proptest! {

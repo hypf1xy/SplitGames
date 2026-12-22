@@ -1,12 +1,11 @@
 //! Safe declarative handler engine (INI/Text/XML overlay patches, copy, cleanup, Zip-Slip guard).
 
-use crate::archive::{safe_extract_zip, safe_join};
+use crate::archive::{ensure_no_symlink_components, safe_extract_zip, safe_join, validate_rel_path};
 use crate::emu_cfg::OrderedIni;
 use crate::sysutil::{base_dir, valid_slug, write_atomic};
 use quick_xml::Reader;
 use quick_xml::Writer;
 use quick_xml::events::{BytesStart, BytesText, Event};
-use regex::Regex;
 use serde_json::Value;
 use std::fs;
 use std::io::Cursor;
@@ -193,6 +192,101 @@ pub fn apply_ini_patch(path: &Path, section: &str, key: &str, value: &str) -> Re
     apply_ini_patch_with_encoding(path, section, key, value, None)
 }
 
+const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_COPY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_HANDLER_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_REGEX_PATTERN_LEN: usize = 4096;
+const MAX_XML_DEPTH: usize = 128;
+const MAX_XPATH_STEPS: usize = 32;
+
+fn read_capped_regular_handler(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(nix::libc::ELOOP) {
+                format!("Refusing symlink file: {}", path.display())
+            } else {
+                e.to_string()
+            }
+        })?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Refusing non-regular file: {}", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("File exceeds {max_bytes} byte limit: {}", path.display()));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("File exceeds {max_bytes} byte limit: {}", path.display()));
+    }
+    Ok(buf)
+}
+
+fn copy_regular_capped(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
+    use std::io::{self, Read};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Ok(dm) = fs::symlink_metadata(dst)
+        && dm.file_type().is_symlink()
+    {
+        return Err(format!("Refusing to overwrite symlink: {}", dst.display()));
+    }
+    let src_f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(src)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(nix::libc::ELOOP) {
+                format!("Refusing symlink source: {}", src.display())
+            } else {
+                e.to_string()
+            }
+        })?;
+    let meta = src_f.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Refusing non-regular source: {}", src.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("Source exceeds {max_bytes} byte limit: {}", src.display()));
+    }
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut dst_f = tmp.reopen().map_err(|e| e.to_string())?;
+    let mut limited = src_f.take(max_bytes.saturating_add(1));
+    let written = io::copy(&mut limited, &mut dst_f).map_err(|e| e.to_string())?;
+    if written > max_bytes {
+        return Err(format!("Source grew beyond {max_bytes} byte limit: {}", src.display()));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    let safe_mode = if mode == 0 { 0o644 } else { mode };
+    let _ = dst_f.set_permissions(fs::Permissions::from_mode(safe_mode));
+    dst_f.sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(dst)
+        .map_err(|e| format!("persist {}: {}", dst.display(), e.error))?;
+    Ok(())
+}
+
+fn is_valid_xml_attr_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
 pub fn apply_ini_patch_with_encoding(
     path: &Path,
     section: &str,
@@ -200,11 +294,21 @@ pub fn apply_ini_patch_with_encoding(
     value: &str,
     enc_hint: Option<TextEncoding>,
 ) -> Result<(), String> {
-    let (txt, detected_enc) = if path.is_file() {
-        let raw = fs::read(path).map_err(|e| e.to_string())?;
-        decode_text_bytes(&raw, enc_hint)?
-    } else {
-        (String::new(), enc_hint.unwrap_or(TextEncoding::Utf8))
+    let (txt, detected_enc) = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (String::new(), enc_hint.unwrap_or(TextEncoding::Utf8))
+        }
+        Err(e) => return Err(e.to_string()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("Refusing symlink file: {}", path.display()));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!("Refusing non-regular file: {}", path.display()));
+        }
+        Ok(_) => {
+            let raw = read_capped_regular_handler(path, MAX_TEXT_BYTES)?;
+            decode_text_bytes(&raw, enc_hint)?
+        }
     };
     let uses_crlf = txt.contains("\r\n");
     let norm = if uses_crlf { txt.replace("\r\n", "\n") } else { txt };
@@ -234,13 +338,28 @@ pub fn apply_text_replace_with_encoding(
     use_regex: bool,
     enc_hint: Option<TextEncoding>,
 ) -> Result<(), String> {
-    if !path.is_file() {
-        return Ok(());
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("Refusing symlink file: {}", path.display()));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!("Refusing non-regular file: {}", path.display()));
+        }
+        Ok(_) => {}
     }
-    let raw = fs::read(path).map_err(|e| e.to_string())?;
+    let raw = read_capped_regular_handler(path, MAX_TEXT_BYTES)?;
     let (txt, detected_enc) = decode_text_bytes(&raw, enc_hint)?;
     let out = if use_regex {
-        let re = Regex::new(pattern).map_err(|e| format!("Invalid regex {pattern:?}: {e}"))?;
+        if pattern.len() > MAX_REGEX_PATTERN_LEN {
+            return Err(format!("Regex pattern exceeds {MAX_REGEX_PATTERN_LEN} bytes"));
+        }
+        let re = regex::RegexBuilder::new(pattern)
+            .size_limit(1024 * 1024)
+            .dfa_size_limit(1024 * 1024)
+            .build()
+            .map_err(|e| format!("Invalid regex {pattern:?}: {e}"))?;
         re.replace_all(&txt, regex::NoExpand(repl)).into_owned()
     } else {
         txt.replace(pattern, repl)
@@ -387,14 +506,26 @@ pub fn apply_xml_patch(
     text_val: &str,
     attr_opt: Option<&str>,
 ) -> Result<(), String> {
-    if !path.is_file() {
-        return Ok(());
+    if let Some(target_attr) = attr_opt
+        && !is_valid_xml_attr_name(target_attr)
+    {
+        return Err(format!("Invalid XML attribute name: {target_attr:?}"));
     }
-    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!("Refusing symlink XML file: {}", path.display()));
+        }
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(format!("Refusing non-regular XML file: {}", path.display()));
+        }
+        Ok(m) => m,
+    };
     if meta.len() > MAX_XML_BYTES {
         return Ok(());
     }
-    let raw = fs::read(path).map_err(|e| e.to_string())?;
+    let raw = read_capped_regular_handler(path, MAX_XML_BYTES)?;
     let xml_enc = if raw.starts_with(&[0xFF, 0xFE]) {
         TextEncoding::Utf16LeBom
     } else if raw.starts_with(&[0xFE, 0xFF]) {
@@ -414,7 +545,11 @@ pub fn apply_xml_patch(
     }
 
     let steps = parse_xpath(xpath);
+    if steps.len() > MAX_XPATH_STEPS {
+        return Err(format!("XPath exceeds max depth ({MAX_XPATH_STEPS}): {xpath:?}"));
+    }
     let mut reader = Reader::from_str(&xml);
+    reader.config_mut().check_comments = true;
     let mut writer = Writer::new(Cursor::new(Vec::<u8>::new()));
     let mut stack: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut patched = false;
@@ -433,6 +568,9 @@ pub fn apply_xml_patch(
                 ));
             }
             Event::Start(e) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(format!("XML nesting depth exceeded in {}", path.display()));
+                }
                 let tag = e.name().into_inner().to_string();
                 let attrs = collect_attrs(&e)?;
                 stack.push((tag.clone(), attrs.clone()));
@@ -477,6 +615,9 @@ pub fn apply_xml_patch(
             Event::Empty(e) => {
                 if replace_text_depth.is_some() {
                     continue;
+                }
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(format!("XML nesting depth exceeded in {}", path.display()));
                 }
                 let tag = e.name().into_inner().to_string();
                 let attrs = collect_attrs(&e)?;
@@ -558,6 +699,9 @@ pub fn apply_xml_patch(
 
     if patched {
         let out = writer.into_inner().into_inner();
+        if out.len() as u64 > MAX_XML_BYTES.saturating_add(1024 * 1024) {
+            return Err(format!("Patched XML exceeds size limit: {}", path.display()));
+        }
         let out_bytes = if xml_enc == TextEncoding::Utf8 {
             out
         } else {
@@ -576,7 +720,7 @@ pub fn apply_handler(
     phase: &str,
     allow_hooks: bool,
 ) -> Result<(), String> {
-    let raw = fs::read(handler_path)
+    let raw = read_capped_regular_handler(handler_path, MAX_HANDLER_JSON_BYTES)
         .map_err(|e| format!("Cannot read handler {}: {e}", handler_path.display()))?;
     let h_val: Value = serde_json::from_slice(&raw)
         .map_err(|e| format!("Invalid handler JSON {}: {e}", handler_path.display()))?;
@@ -588,6 +732,12 @@ pub fn apply_handler(
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing 'upperdir' in handler context".to_string())?;
     let upperdir = Path::new(upperdir_s);
+    if upperdir_s.is_empty() || upperdir_s.contains('\0') || !upperdir.is_absolute() {
+        return Err("Invalid 'upperdir' in handler context".to_string());
+    }
+    fs::create_dir_all(upperdir).map_err(|e| e.to_string())?;
+    let upperdir_real = fs::canonicalize(upperdir).map_err(|e| e.to_string())?;
+    let base_real_opt = fs::canonicalize(base_root).ok();
 
     if phase == "pre" {
         if let Some(items) = h.get("copy_files").and_then(Value::as_array) {
@@ -597,15 +747,25 @@ pub fn apply_handler(
                 };
                 let src_rel = obj.get("src").and_then(Value::as_str).unwrap_or("");
                 let dst_rel = obj.get("dst").and_then(Value::as_str).unwrap_or("");
-                let src = safe_join(base_root, &render_vars(src_rel, ctx))?;
-                let dst = safe_join(upperdir, &render_vars(dst_rel, ctx))?;
-                ensure_no_symlink_under(upperdir, &dst)?;
+                let src_rel_r = render_vars(src_rel, ctx);
+                let dst_rel_r = render_vars(dst_rel, ctx);
+                let src_clean = validate_rel_path(&src_rel_r)?;
+                let dst_clean = validate_rel_path(&dst_rel_r)?;
+                if src_clean.as_os_str().is_empty() || dst_clean.as_os_str().is_empty() {
+                    return Err("Empty path in handler copy_files".to_string());
+                }
+                if let Some(ref base_real) = base_real_opt {
+                    ensure_no_symlink_components(base_real, &src_clean)?;
+                }
+                ensure_no_symlink_components(&upperdir_real, &dst_clean)?;
+                let src = safe_join(base_root, &src_rel_r)?;
+                let dst = safe_join(&upperdir_real, &dst_rel_r)?;
+                ensure_no_symlink_under(&upperdir_real, &dst)?;
                 let overwrite = obj.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
-                if src.is_file() && (overwrite || !dst.exists()) {
-                    if let Some(p) = dst.parent() {
-                        fs::create_dir_all(p).map_err(|e| e.to_string())?;
-                    }
-                    fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file())
+                    && (overwrite || fs::symlink_metadata(&dst).is_err())
+                {
+                    copy_regular_capped(&src, &dst, MAX_COPY_BYTES)?;
                 }
             }
         }
@@ -616,14 +776,21 @@ pub fn apply_handler(
                 };
                 let file_raw = obj.get("file").and_then(Value::as_str).unwrap_or("");
                 let rel = render_vars(file_raw, ctx);
-                let target = safe_join(upperdir, &rel)?;
-                ensure_no_symlink_under(upperdir, &target)?;
+                let rel_clean = validate_rel_path(&rel)?;
+                if rel_clean.as_os_str().is_empty() {
+                    return Err("Empty path in handler patches".to_string());
+                }
+                ensure_no_symlink_components(&upperdir_real, &rel_clean)?;
+                if let Some(ref base_real) = base_real_opt {
+                    ensure_no_symlink_components(base_real, &rel_clean)?;
+                }
+                let target = safe_join(&upperdir_real, &rel)?;
+                ensure_no_symlink_under(&upperdir_real, &target)?;
                 let base_src = safe_join(base_root, &rel)?;
-                if !target.exists() && base_src.is_file() {
-                    if let Some(p) = target.parent() {
-                        fs::create_dir_all(p).map_err(|e| e.to_string())?;
-                    }
-                    fs::copy(&base_src, &target).map_err(|e| e.to_string())?;
+                if fs::symlink_metadata(&target).is_err()
+                    && fs::symlink_metadata(&base_src).is_ok_and(|m| m.file_type().is_file())
+                {
+                    copy_regular_capped(&base_src, &target, MAX_COPY_BYTES)?;
                 }
                 let enc_hint = match obj.get("encoding").and_then(Value::as_str) {
                     Some(s) if !s.trim().is_empty() => Some(parse_text_encoding(s)?),
@@ -689,11 +856,19 @@ pub fn apply_handler(
         if let Some(dels) = h.get("delete_on_close").and_then(Value::as_array) {
             for rel_v in dels {
                 let rel = rel_v.as_str().unwrap_or("");
-                let tp = safe_join(upperdir, &render_vars(rel, ctx))?;
-                if let Some(par) = tp.parent()
-                    && par.starts_with(upperdir)
+                let rel_r = render_vars(rel, ctx);
+                let rel_clean = validate_rel_path(&rel_r)?;
+                if rel_clean.as_os_str().is_empty() {
+                    return Err("Empty path in handler delete_on_close".to_string());
+                }
+                if let Some(par_rel) = rel_clean.parent()
+                    && !par_rel.as_os_str().is_empty()
                 {
-                    ensure_no_symlink_under(upperdir, par)?;
+                    ensure_no_symlink_components(&upperdir_real, par_rel)?;
+                }
+                let tp = upperdir_real.join(&rel_clean);
+                if !tp.starts_with(&upperdir_real) || tp == upperdir_real {
+                    return Err(format!("Path escapes upperdir: {rel_r:?}"));
                 }
                 if let Ok(meta) = fs::symlink_metadata(&tp) {
                     if meta.file_type().is_symlink() || meta.is_file() {
@@ -984,5 +1159,63 @@ mod proptests {
             std::fs::write(&f_en, format!("<r><!ENTITY {name} \"{body}\"></r>")).unwrap();
             prop_assert!(apply_xml_patch(&f_en, "r", "v", None).is_err());
         }
+    }
+
+    #[test]
+    fn xml_patch_rejects_invalid_attr_deep_nesting_xpath_and_symlink() {
+        let td = tempfile::tempdir().unwrap();
+        let fp = td.path().join("cfg.xml");
+        std::fs::write(&fp, r#"<r><a k="1"/></r>"#).unwrap();
+        for bad_attr in ["", "1abc", "x=\"1\" evil", "a b"] {
+            assert!(apply_xml_patch(&fp, "r/a", "v", Some(bad_attr)).is_err(), "{bad_attr:?}");
+        }
+        let long_xp = vec!["a"; MAX_XPATH_STEPS + 2].join("/");
+        assert!(apply_xml_patch(&fp, &long_xp, "v", None).is_err());
+
+        let deep_fp = td.path().join("deep.xml");
+        let deep = format!(
+            "{}x{}",
+            "<a>".repeat(MAX_XML_DEPTH + 4),
+            "</a>".repeat(MAX_XML_DEPTH + 4)
+        );
+        std::fs::write(&deep_fp, deep).unwrap();
+        assert!(apply_xml_patch(&deep_fp, "a", "v", None).is_err());
+
+        let sym = td.path().join("sym.xml");
+        std::os::unix::fs::symlink(&fp, &sym).unwrap();
+        assert!(apply_xml_patch(&sym, "r/a", "v", Some("k")).is_err());
+    }
+
+    #[test]
+    fn text_and_ini_patch_reject_symlink_and_oversized_regex() {
+        let td = tempfile::tempdir().unwrap();
+        let real = td.path().join("cfg.ini");
+        std::fs::write(&real, "[S]
+k=1
+").unwrap();
+        let sym = td.path().join("sym.ini");
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+
+        assert!(apply_ini_patch_with_encoding(&sym, "S", "k", "2", None).is_err());
+        assert!(apply_text_replace_with_encoding(&sym, "1", "2", false, None).is_err());
+
+        let huge_pat = "a".repeat(MAX_REGEX_PATTERN_LEN + 1);
+        assert!(apply_text_replace_with_encoding(&real, &huge_pat, "2", true, None).is_err());
+    }
+
+    #[test]
+    fn copy_regular_capped_refuses_symlinks_and_oversized_src() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("src.bin");
+        let dst = td.path().join("dst.bin");
+        std::fs::write(&src, b"0123456789").unwrap();
+        let sym = td.path().join("sym.bin");
+        std::os::unix::fs::symlink(&src, &sym).unwrap();
+
+        assert!(copy_regular_capped(&sym, &dst, 64).is_err());
+        assert!(copy_regular_capped(&src, &sym, 64).is_err());
+        assert!(copy_regular_capped(&src, &dst, 4).is_err());
+        copy_regular_capped(&src, &dst, 64).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"0123456789");
     }
 }

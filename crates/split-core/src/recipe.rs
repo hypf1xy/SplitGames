@@ -6,17 +6,19 @@ use crate::sysutil::{base_dir, home_dir, valid_slug, write_atomic};
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use serde_json::{Map, Value};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 const MAX_HTTPS_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn fetch_https(url: &str, user_agent: &str, timeout_secs: u64, max_bytes: usize) -> Result<Vec<u8>, String> {
-    if !url.to_lowercase().starts_with("https://") {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
+    if parsed.scheme() != "https" || parsed.host().is_none() {
         return Err("Only https:// URLs are allowed.".to_string());
     }
     let policy = Policy::custom(|attempt| {
@@ -96,11 +98,41 @@ fn copy_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn read_capped_regular(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(nix::libc::ELOOP) {
+                format!("Symlink refused: {}", path.display())
+            } else {
+                e.to_string()
+            }
+        })?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Not a regular file: {}", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("File exceeds {max_bytes} byte limit: {}", path.display()));
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("File exceeds {max_bytes} byte limit: {}", path.display()));
+    }
+    Ok(buf)
+}
+
 fn import_recipe(hdir: &Path, src: &Path, slug: &str, keep_hooks: bool) -> Result<(), String> {
     fs::create_dir_all(hdir).map_err(|e| e.to_string())?;
     let out_json = hdir.join(format!("{slug}.json"));
     if src.to_string_lossy().to_lowercase().ends_with(".json") {
-        let raw = fs::read(src).map_err(|e| e.to_string())?;
+        let raw = read_capped_regular(src, MAX_HTTPS_BYTES as u64)?;
         let Value::Object(data) = serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())?
         else {
             return Err("Recipe JSON root must be an object.".into());
@@ -137,22 +169,38 @@ fn import_recipe(hdir: &Path, src: &Path, slug: &str, keep_hooks: bool) -> Resul
             break;
         }
     }
+    let staged_rj = ["recipe.json", "handler.json"]
+        .iter()
+        .map(|nm| root.join(nm))
+        .find(|p| p.is_file());
+    let sanitized_json = if let Some(rp) = staged_rj {
+        let raw = read_capped_regular(&rp, MAX_HTTPS_BYTES as u64)?;
+        let Value::Object(data) =
+            serde_json::from_slice::<Value>(&raw).map_err(|e| format!("Invalid recipe JSON: {e}"))?
+        else {
+            return Err("Recipe JSON root must be an object.".into());
+        };
+        let sanitized = sanitize_recipe(&data, keep_hooks);
+        let mut txt =
+            serde_json::to_string_pretty(&Value::Object(sanitized)).map_err(|e| e.to_string())?;
+        txt.push('\n');
+        Some(txt)
+    } else {
+        None
+    };
     let assets_dst = hdir.join(slug);
-    if assets_dst.is_dir() {
-        let _ = fs::remove_dir_all(&assets_dst);
+    if let Ok(meta) = fs::symlink_metadata(&assets_dst) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refusing symlink destination: {}", assets_dst.display()));
+        }
+        if meta.is_dir() {
+            fs::remove_dir_all(&assets_dst).map_err(|e| e.to_string())?;
+        } else {
+            return Err(format!("Destination exists and is not a directory: {}", assets_dst.display()));
+        }
     }
     copy_no_symlinks(&root, &assets_dst)?;
-    let rj = ["recipe.json", "handler.json"]
-        .iter()
-        .map(|nm| assets_dst.join(nm))
-        .find(|p| p.is_file());
-    if let Some(rp) = rj
-        && let Ok(raw) = fs::read(&rp)
-        && let Ok(Value::Object(data)) = serde_json::from_slice::<Value>(&raw)
-    {
-        let sanitized = sanitize_recipe(&data, keep_hooks);
-        let mut txt = serde_json::to_string_pretty(&Value::Object(sanitized)).map_err(|e| e.to_string())?;
-        txt.push('\n');
+    if let Some(txt) = sanitized_json {
         write_atomic(&out_json, txt.as_bytes(), 0o644).map_err(|e| e.to_string())?;
     }
     println!(
@@ -169,7 +217,18 @@ fn export_recipe(base: &Path, hdir: &Path, slug: &str, out_zip: &Path) -> Result
     if !gp.is_file() && !hp.is_file() {
         return Err(format!("Nothing found to export for {slug}."));
     }
-    let f = File::create(out_zip).map_err(|e| e.to_string())?;
+    let parent = out_zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644));
+    }
+    let f = tmp.reopen().map_err(|e| e.to_string())?;
     let mut zw = ZipWriter::new(f);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     if hp.is_file() {
@@ -198,9 +257,42 @@ fn export_recipe(base: &Path, hdir: &Path, slug: &str, out_zip: &Path) -> Result
             zw.write_all(txt.as_bytes()).map_err(|e| e.to_string())?;
         }
     }
-    zw.finish().map_err(|e| e.to_string())?;
+    let out_file = zw.finish().map_err(|e| e.to_string())?;
+    out_file.sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(out_zip)
+        .map_err(|e| format!("persist {}: {}", out_zip.display(), e.error))?;
     println!("[split-recipe] Exported portable package -> {}", out_zip.display());
     Ok(())
+}
+
+fn parse_expected_sha256(extra_args: &[String]) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
+    let mut i = 0;
+    while i < extra_args.len() {
+        if extra_args[i] == "--sha256" {
+            if found.is_some() {
+                return Err("Duplicate --sha256 argument.".to_string());
+            }
+            let Some(raw) = extra_args.get(i + 1) else {
+                return Err("Missing hex value after --sha256.".to_string());
+            };
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Invalid --sha256 value: expected 64 hex characters.".to_string());
+            }
+            found = Some(trimmed);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(found)
+}
+
+fn verify_sha256_ct(data: &[u8], expected_lower_hex: &str) -> bool {
+    let actual = sha256_hex(data).to_ascii_lowercase();
+    actual.len() == expected_lower_hex.len()
+        && bool::from(actual.as_bytes().ct_eq(expected_lower_hex.as_bytes()))
 }
 
 fn expand_user(p: &str) -> PathBuf {
@@ -277,6 +369,13 @@ pub fn cli_main(args: &[String]) -> i32 {
             }
         }
         "--install-remote" if args.len() >= 3 && valid_slug(&args[2]) => {
+            let expected_sha = match parse_expected_sha256(&args[3..]) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return 1;
+                }
+            };
             let raw = match fetch_https(&args[1], "SplitGames-Recipe/1.0", 30, MAX_HTTPS_BYTES) {
                 Ok(b) => b,
                 Err(e) => {
@@ -284,14 +383,16 @@ pub fn cli_main(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            if let Some(idx) = args.iter().position(|a| a == "--sha256")
-                && let Some(want) = args.get(idx + 1)
-                && !sha256_hex(&raw).eq_ignore_ascii_case(want.trim())
+            if let Some(ref want) = expected_sha
+                && !verify_sha256_ct(&raw, want)
             {
                 eprintln!("ERROR: SHA256 mismatch.");
                 return 1;
             }
-            let suf = if args[1].to_lowercase().ends_with(".zip") {
+            let is_zip = reqwest::Url::parse(&args[1])
+                .ok()
+                .is_some_and(|u| u.path().to_ascii_lowercase().ends_with(".zip"));
+            let suf = if is_zip {
                 ".zip"
             } else {
                 ".json"
@@ -332,5 +433,21 @@ mod tests {
         assert!(!safe.contains_key("pre_hooks"));
         let kept = sanitize_recipe(&raw, true);
         assert!(kept.contains_key("pre_hooks"));
+    }
+
+    #[test]
+    fn sha256_flag_fails_closed_on_missing_or_invalid_digest() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_expected_sha256(&s(&[])).unwrap(), None);
+        assert!(parse_expected_sha256(&s(&["--sha256"])).is_err());
+        assert!(parse_expected_sha256(&s(&["--sha256", "abcd"])).is_err());
+        assert!(parse_expected_sha256(&s(&["--sha256", &"z".repeat(64)])).is_err());
+        let good = sha256_hex(b"hello");
+        assert_eq!(
+            parse_expected_sha256(&s(&["--sha256", &good.to_ascii_uppercase()])).unwrap(),
+            Some(good.to_ascii_lowercase())
+        );
+        assert!(verify_sha256_ct(b"hello", &good.to_ascii_lowercase()));
+        assert!(!verify_sha256_ct(b"world", &good.to_ascii_lowercase()));
     }
 }

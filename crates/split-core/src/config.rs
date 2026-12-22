@@ -11,6 +11,40 @@ use std::path::PathBuf;
 
 pub type PadOrder = Vec<String>;
 
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_capped_regular(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("normal dosya değil: {}", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("dosya boyut sınırı aşıldı ({} > {max_bytes} bayt)", meta.len()),
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("dosya boyut sınırı aşıldı (> {max_bytes} bayt)"),
+        ));
+    }
+    Ok(buf)
+}
+
 /// `hidraw`: `true`, `false` veya `"auto"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HidrawMode {
@@ -299,7 +333,9 @@ pub fn load_all_games(paths: &SplitPaths) -> Result<Vec<(String, GameConfig)>, L
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") || !path.is_file() {
+        if path.extension().and_then(|e| e.to_str()) != Some("json")
+            || !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+        {
             continue;
         }
         let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -308,7 +344,7 @@ pub fn load_all_games(paths: &SplitPaths) -> Result<Vec<(String, GameConfig)>, L
         if !valid_slug(slug) {
             continue;
         }
-        let raw = fs::read(&path)?;
+        let raw = read_capped_regular(&path, MAX_CONFIG_BYTES)?;
         let cfg: GameConfig = serde_json::from_slice(&raw)?;
         out.push((slug.to_string(), cfg));
     }
@@ -344,7 +380,9 @@ pub fn load_all_games_with_warnings(paths: &SplitPaths) -> (Vec<(String, GameCon
             }
         };
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") || !path.is_file() {
+        if path.extension().and_then(|e| e.to_str()) != Some("json")
+            || !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+        {
             continue;
         }
         let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -353,7 +391,7 @@ pub fn load_all_games_with_warnings(paths: &SplitPaths) -> (Vec<(String, GameCon
         if !valid_slug(slug) {
             continue;
         }
-        let raw = match fs::read(&path) {
+        let raw = match read_capped_regular(&path, MAX_CONFIG_BYTES) {
             Ok(r) => r,
             Err(e) => {
                 warnings.push(format!("Cannot read {}: {e}", path.display()));
@@ -375,10 +413,13 @@ pub fn load_all_games_with_warnings(paths: &SplitPaths) -> (Vec<(String, GameCon
 
 pub fn load_pad_order(paths: &SplitPaths) -> Result<PadOrder, LoadError> {
     let fp = paths.pad_order_json();
-    if !fp.is_file() {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(&fp) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+        Ok(m) if m.file_type().is_file() => {}
+        Ok(_) => return Ok(Vec::new()),
     }
-    let raw = fs::read(&fp)?;
+    let raw = read_capped_regular(&fp, MAX_CONFIG_BYTES)?;
     Ok(serde_json::from_slice(&raw)?)
 }
 
@@ -688,10 +729,31 @@ impl UiConfig {
     /// Okuma sırasında dosyayı değiştirmez; bozuksa `(default, Some(uyarı))` döner.
     pub fn load(paths: &SplitPaths) -> (Self, Option<String>) {
         let fp = paths.ui_json();
-        if !fp.is_file() {
-            return (Self::default(), None);
+        match fs::symlink_metadata(&fp) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return (
+                    Self::default(),
+                    Some(format!("Refusing symlink {}: using defaults.", fp.display())),
+                );
+            }
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => {
+                return (
+                    Self::default(),
+                    Some(format!("Non-regular {}: using defaults.", fp.display())),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
+            Err(exc) => {
+                return (
+                    Self::default(),
+                    Some(format!("Failed to load {}: {exc}", fp.display())),
+                );
+            }
         }
-        let raw = match fs::read(&fp) {
+        let raw = match read_capped_regular(&fp, MAX_CONFIG_BYTES) {
             Ok(b) => b,
             Err(exc) => return (Self::default(), Some(format!("Failed to load {}: {exc}", fp.display()))),
         };
@@ -711,7 +773,9 @@ impl UiConfig {
     /// Önceki yükleme bozuk idiyse üzerine yazmadan `.corrupt.<ts>` kopyası alır.
     pub fn save(&self, paths: &SplitPaths, had_load_err: bool) -> Result<Option<PathBuf>, AtomicError> {
         let fp = paths.ui_json();
-        let bak = if had_load_err && fp.is_file() {
+        let bak = if had_load_err
+            && fs::symlink_metadata(&fp).is_ok_and(|m| m.file_type().is_file())
+        {
             backup_corrupt_copy(&fp)?
         } else {
             None
@@ -951,5 +1015,24 @@ mod tests {
             Some(StringListOrCsv(vec!["/dev/input/event0".into(), "/dev/input/event2".into()]))
         );
         assert_eq!(cfg.extra["future_field"], true);
+    }
+
+    #[test]
+    fn refuses_symlink_and_oversized_ui_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = SplitPaths::from_roots(dir.path(), dir.path(), dir.path(), dir.path());
+        fs::create_dir_all(paths.gui_config_dir()).expect("mkdir");
+        let target = dir.path().join("secret.json");
+        fs::write(&target, r#"{"width": 1600}"#).expect("write");
+        std::os::unix::fs::symlink(&target, paths.ui_json()).expect("symlink");
+        let (cfg, warn) = UiConfig::load(&paths);
+        assert!(warn.is_some());
+        assert_eq!(cfg.width, UiConfig::default().width);
+
+        fs::remove_file(paths.ui_json()).expect("rm");
+        let huge = vec![b' '; (MAX_CONFIG_BYTES + 1) as usize];
+        fs::write(paths.ui_json(), huge).expect("huge");
+        let (_cfg2, warn2) = UiConfig::load(&paths);
+        assert!(warn2.is_some());
     }
 }

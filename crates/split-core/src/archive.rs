@@ -4,7 +4,7 @@ use crate::sysutil::{realpath_lenient, run_with_timeout, which};
 use flate2::read::MultiGzDecoder;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -66,7 +66,7 @@ pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(cand)
 }
 
-fn ensure_no_symlink_components(base_real: &Path, rel: &Path) -> Result<(), String> {
+pub(crate) fn ensure_no_symlink_components(base_real: &Path, rel: &Path) -> Result<(), String> {
     let mut cur = base_real.to_path_buf();
     for comp in rel.components() {
         let Component::Normal(name) = comp else {
@@ -80,6 +80,22 @@ fn ensure_no_symlink_components(base_real: &Path, rel: &Path) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+fn open_new_no_follow(path: &Path) -> Result<File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(nix::libc::ELOOP) {
+                format!("Refusing to overwrite symlink: {}", path.display())
+            } else {
+                e.to_string()
+            }
+        })
 }
 
 fn copy_capped<R: Read>(src: &mut R, dst: &mut File, total: &mut u64) -> Result<(), String> {
@@ -102,19 +118,22 @@ pub fn safe_extract_zip(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
     let mut archive =
         ZipArchive::new(file).map_err(|e| format!("Invalid ZIP {}: {e}", zip_path.display()))?;
 
+    let count = archive.len();
+    if count > MAX_ARCHIVE_ENTRIES {
+        return Err(format!("ZIP has too many entries: {count}"));
+    }
+
     archive
         .validate_header_consistency()
         .map_err(|e| format!("ZIP header consistency check failed: {e}"))?;
+    if archive.has_duplicate_names() {
+        return Err("ZIP contains duplicate entry names".to_string());
+    }
     if archive
         .has_overlapping_entries()
         .map_err(|e| format!("ZIP overlap check failed: {e}"))?
     {
         return Err("ZIP contains overlapping entries (possible zip bomb)".to_string());
-    }
-
-    let count = archive.len();
-    if count > MAX_ARCHIVE_ENTRIES {
-        return Err(format!("ZIP has too many entries: {count}"));
     }
 
     let mut total_written: u64 = 0;
@@ -150,6 +169,17 @@ pub fn safe_extract_zip(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
         }
 
         if entry.is_dir() {
+            if let Ok(meta) = fs::symlink_metadata(&out_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("Refusing symlink directory: {}", out_path.display()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Refusing to replace non-directory with directory: {}",
+                        out_path.display()
+                    ));
+                }
+            }
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
             if let Some(umode) = entry.unix_mode() {
                 let safe_mode = (umode & 0o777) | 0o700;
@@ -170,7 +200,7 @@ pub fn safe_extract_zip(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
             {
                 return Err(format!("Refusing to overwrite symlink: {}", out_path.display()));
             }
-            let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
+            let mut out_file = open_new_no_follow(&out_path)?;
             let copy_res = copy_capped(&mut entry, &mut out_file, &mut total_written);
             if let Err(err) = copy_res {
                 let _ = fs::remove_file(&out_path);
@@ -180,7 +210,7 @@ pub fn safe_extract_zip(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
                 Some(m) if (m & 0o777) != 0 => m & 0o777, // strips SUID/SGID/sticky
                 _ => 0o644,
             };
-            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(safe_mode));
+            let _ = out_file.set_permissions(fs::Permissions::from_mode(safe_mode));
         }
     }
     verify_no_escaping_symlinks(&dst_real)
@@ -236,20 +266,46 @@ fn safe_extract_tar_reader<R: Read>(reader: R, dst_real: &Path) -> Result<(), St
         }
         let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
         if etype == tar::EntryType::Directory {
+            if let Ok(meta) = fs::symlink_metadata(&out_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("Refusing symlink directory: {}", out_path.display()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Refusing to replace non-directory with directory: {}",
+                        out_path.display()
+                    ));
+                }
+            }
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
             let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode | 0o700));
         } else {
+            let declared = entry
+                .header()
+                .size()
+                .map_err(|e| format!("Invalid tar entry size: {e}"))?;
+            if declared > MAX_SINGLE_FILE_BYTES
+                || total_written.saturating_add(declared) > MAX_EXTRACT_BYTES
+            {
+                return Err("Archive extraction size limit exceeded".to_string());
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                if !fs::canonicalize(parent)
+                    .map_err(|e| e.to_string())?
+                    .starts_with(dst_real)
+                {
+                    return Err(format!("Parent escapes destination: {raw_path:?}"));
+                }
             }
-            let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
+            let mut out_file = open_new_no_follow(&out_path)?;
             let copy_res = copy_capped(&mut entry, &mut out_file, &mut total_written);
             if let Err(err) = copy_res {
                 let _ = fs::remove_file(&out_path);
                 return Err(err);
             }
             let safe_mode = if mode == 0 { 0o644 } else { mode };
-            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(safe_mode));
+            let _ = out_file.set_permissions(fs::Permissions::from_mode(safe_mode));
         }
     }
     verify_no_escaping_symlinks(dst_real)
@@ -299,13 +355,15 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
         Ok(())
     };
 
+    let arc_abs = fs::canonicalize(archive_path)
+        .map_err(|e| format!("Cannot resolve archive path {}: {e}", archive_path.display()))?;
     let check_tar_tvf = |tool: &Path| -> Result<(), String> {
         let mut cmd = Command::new(tool);
         cmd.arg("-tvf");
         if tool.file_name().and_then(|n| n.to_str()) == Some("tar") {
             cmd.arg("--force-local");
         }
-        cmd.arg(archive_path);
+        cmd.arg(&arc_abs);
         let tv = run_with_timeout(&mut cmd, Duration::from_secs(60))
             .ok_or_else(|| format!("{} -tvf failed or timed out", tool.display()))?;
         if !tv.status.success() {
@@ -364,7 +422,7 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
         if tool.file_name().and_then(|n| n.to_str()) == Some("tar") {
             lcmd.arg("--force-local");
         }
-        lcmd.arg(archive_path);
+        lcmd.arg(&arc_abs);
         let ls = run_with_timeout(&mut lcmd, Duration::from_secs(60))
             .ok_or_else(|| format!("{} -tf failed or timed out", tool.display()))?;
         if !ls.status.success() {
@@ -386,7 +444,7 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
         if tool.file_name().and_then(|n| n.to_str()) == Some("tar") {
             ecmd.arg("--force-local");
         }
-        ecmd.arg(archive_path)
+        ecmd.arg(&arc_abs)
             .arg("-C")
             .arg(&dst_real)
             .args(["--no-same-permissions", "--no-same-owner"]);
@@ -405,7 +463,6 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
     if is_tar_ext && let Some(tool) = which("bsdtar").or_else(|| which("tar")) {
         extract_with_tar_tool(&tool)?;
     } else if !is_tar_ext && let Some(z7) = which("7z") {
-        let arc_abs = fs::canonicalize(archive_path).unwrap_or_else(|_| archive_path.to_path_buf());
         let ls = run_with_timeout(
             Command::new(&z7)
                 .args(["l", "-slt", "-ba", "-p", "--"])
@@ -511,21 +568,63 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
         ));
     }
 
-    verify_no_escaping_symlinks(&dst_real)
+    strip_special_modes_and_check(&dst_real)
+}
+
+fn strip_special_modes_and_check(root_real: &Path) -> Result<(), String> {
+    fn walk(cur: &Path, root_real: &Path) -> Result<(), String> {
+        let rd = fs::read_dir(cur)
+            .map_err(|e| format!("Failed reading extracted dir {}: {e}", cur.display()))?;
+        for entry_res in rd {
+            let entry =
+                entry_res.map_err(|e| format!("Dir entry error in {}: {e}", cur.display()))?;
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("Stat error on {}: {e}", p.display()))?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let target = fs::read_link(&p).map_err(|e| e.to_string())?;
+                let resolved = if target.is_absolute() {
+                    realpath_lenient(&target)
+                } else {
+                    realpath_lenient(&cur.join(&target))
+                };
+                if !resolved.starts_with(root_real) {
+                    return Err(format!("Escaping symlink in archive rejected: {}", p.display()));
+                }
+            } else if ft.is_dir() {
+                let mode = meta.permissions().mode();
+                if (mode & 0o7000) != 0 {
+                    fs::set_permissions(&p, fs::Permissions::from_mode((mode & 0o777) | 0o700))
+                        .map_err(|e| e.to_string())?;
+                }
+                walk(&p, root_real)?;
+            } else if ft.is_file() {
+                let mode = meta.permissions().mode();
+                if (mode & 0o7000) != 0 {
+                    let safe = if (mode & 0o777) == 0 { 0o644 } else { mode & 0o777 };
+                    fs::set_permissions(&p, fs::Permissions::from_mode(safe))
+                        .map_err(|e| e.to_string())?;
+                }
+            } else {
+                return Err(format!("Special file rejected in extracted archive: {}", p.display()));
+            }
+        }
+        Ok(())
+    }
+    walk(root_real, root_real)
 }
 
 pub fn verify_no_escaping_symlinks(root_real: &Path) -> Result<(), String> {
     fn walk(cur: &Path, root_real: &Path) -> Result<(), String> {
-        let rd = match fs::read_dir(cur) {
-            Ok(r) => r,
-            Err(_) => return Ok(()),
-        };
-        for entry in rd.flatten() {
+        let rd = fs::read_dir(cur)
+            .map_err(|e| format!("Failed reading directory {}: {e}", cur.display()))?;
+        for entry_res in rd {
+            let entry =
+                entry_res.map_err(|e| format!("Dir entry error in {}: {e}", cur.display()))?;
             let p = entry.path();
-            let meta = match fs::symlink_metadata(&p) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("Stat error on {}: {e}", p.display()))?;
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&p).map_err(|e| e.to_string())?;
                 let resolved = if target.is_absolute() {
