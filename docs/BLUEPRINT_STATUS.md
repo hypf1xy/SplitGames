@@ -22,7 +22,7 @@ implementations in the workspace (zero new external crate dependencies added).
 | 5 | `split-core::remote` | `BGRx` default PipeWire capture format filter against caps injection (`gamescope#2489`) | `8074d90` |
 | 5 | `crates/split-rtc` | GStreamer 1.28 `webrtcsink` pipeline (`keepalive-time=1000`, `BGRx`, VA-API/x264), one-time CSPRNG `SessionToken`, `PairingState` (TTL + 3-strike lockout), `RemoteInputMsg` schema | `0c7c4a3` |
 
-## Post-Blueprint Releases (`v3.3.2` – `v3.4.3`)
+## Post-Blueprint Releases (`v3.3.2` – `v3.4.4`)
 
 | Version | Highlights | Commit(s) |
 | --- | --- | --- |
@@ -31,6 +31,7 @@ implementations in the workspace (zero new external crate dependencies added).
 | `v3.4.1` | Pinned BO2 Plutonium `net_port` per slot (`4981`–`4984`) | `c435f35` |
 | `v3.4.2` | Added `scripts/bo2-join` and `scripts/split-update`; synced docs and `PKGBUILD` to `v3.4.2` | `bc26fce` |
 | `v3.4.3` | Workspace P0/P1/P2 audit fixes (`pasta_sync`, `add`/`upgrade` SHA-256 & no-symlink walks, in-process `.tar.zst` + hardened `tar`/`7z` precheck, `handler.rs`, INI guards, `broker.rs` `Arc::ptr_eq` + sticky guard + `FrameReader` `WouldBlock` test, `virtual_pad.rs`, `save_guard.rs`, `wrap.rs`, `register.rs` XDG Exec quoting, `runner.rs` `ActiveGuard` + 64 KiB cap, `LibraryPage.qml` meta refresh), crisp pixel-aligned `16`–`256px` icons + multi-size `tray.rs`, pinned `build-appimage.sh` SHA-256s + `usr/lib/splitgames` ELF audit, `release.yml` test gate; GitHub CI & Release green | `40b3961`, `4a6123b`, `8cc116c` |
+| `v3.4.4` | Phases 1–5 security & CI hardening: `split-net` shutdown/rollback fix, `split-core` untrusted-input/archive/save/atomic-write/cmd-cap/bwrap/overlayfs/teardown hardening (`serde-saphyr 3.1.0`), `split-gui` IPC `SO_PEERCRED`/runtime dir/symlink/env hardening, `split-net-shim` `broker.rs`, CI `--locked` builds + `split-gui` tests + `scripts/split-update` ShellCheck + release tag check + `TOOLS_DIR` `0700`, `README.md`/`SECURITY.md` `bridge-nf-call-iptables` warning | `d68c3ca`, `3a46dc6`, `3c2b1fa`, `67be923`, `85e2e28`, `d3864e2` |
 
 ## Remaining Optional Follow-Ups
 - Optional: embed `str0m 0.25+` signaling server inside `split-rtc` if a GStreamer-free WebRTC path is desired.

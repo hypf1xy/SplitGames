@@ -35,9 +35,13 @@ Game slugs are restricted to `[A-Za-z0-9._-]+`, rejecting `..` and leading `.` o
 
 Config writes use atomic temp file creation and rename. Remote dependency downloads use HTTPS only (`reqwest 0.13`) and support SHA256 verification. Imported recipes strip shell hooks unless `--keep-hooks` is passed explicitly. The `split-remote` MJPEG preview binds to loopback by default and checks tokens with `subtle::ConstantTimeEq`.
 
+## Host bridge netfiltering (`split-net-setup`)
+
+`split-net-setup` temporarily sets `net.bridge.bridge-nf-call-iptables=0` globally while managing the virtual LAN bridge and attempts to restore the previous value during teardown. While active, host bridge netfiltering is bypassed, which affects Docker features such as `--icc=false` and `--userland-proxy=false`.
+
 ## Dependency audits
 
-As of December 20, 2026, `cargo audit` reports zero vulnerabilities across 459 crate dependencies (1663 advisories checked), including `serde_json 1.0.157` (RUSTSEC-2026-0650).
+As of December 22, 2026, `cargo audit 0.23.0` reports zero vulnerabilities across 467 crate dependencies (1683 advisories checked), including `serde_json 1.0.157` (RUSTSEC-2026-0650) and `serde-saphyr 3.1.0`.
 
 `.cargo/audit.toml` temporarily ignores three `unmaintained` advisories: `RUSTSEC-2026-0370` (`zvariant`), `RUSTSEC-2026-0371` (`zbus_names`), and `RUSTSEC-2026-0372` (`zvariant_derive`). Those crates were merged into `zbus 6.0` and are pulled in only by `ksni 0.3.9` (which still uses `zbus 5`). None of the three describe an exploitable vulnerability; remove `.cargo/audit.toml` once `ksni` updates to `zbus 6`.
 
