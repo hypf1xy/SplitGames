@@ -6,10 +6,10 @@ use crate::sha256::sha256_hex;
 use crate::stop;
 use crate::sysutil::{
     base_dir, ensure_dir_0700, home_dir, is_executable_file, is_mount, is_reaper_cmdline,
-    list_proc_pids, parse_kscreen_monitors, path_basename, posix_shlex_split, read_proc_cmdline,
-    read_proc_comm, read_proc_environ, read_proc_stat_state_ppid, realpath_lenient,
-    resolve_goldberg_root, resolve_tool, split_run_dir, valid_hex_color, valid_slug, which,
-    win_cmdline_quote, write_atomic,
+    list_proc_pids, path_basename, posix_shlex_split, read_proc_cmdline, read_proc_comm,
+    read_proc_environ, read_proc_stat_state_ppid, realpath_lenient, resolve_goldberg_root,
+    resolve_tool, split_run_dir, valid_hex_color, valid_slug, which, win_cmdline_quote,
+    write_atomic,
 };
 use crate::tile;
 use crate::wrap;
@@ -79,6 +79,22 @@ struct LaunchSpec {
     cwd: PathBuf,
     env: HashMap<String, String>,
     cmd: Vec<String>,
+}
+
+fn resolve_players_count(cfg: &Map<String, Value>, cli_override: Option<usize>) -> Result<usize, String> {
+    if let Some(n) = cli_override {
+        return if (1..=4).contains(&n) {
+            Ok(n)
+        } else {
+            Err(format!("--players must be 1..4: {n}"))
+        };
+    }
+    let raw = cfg_i64(cfg, "players", 2);
+    if (1..=4).contains(&raw) {
+        Ok(raw as usize)
+    } else {
+        Err(format!("Invalid players count in game config: {raw} (expected 1..4)"))
+    }
 }
 
 pub fn cli_main(args: &[String]) -> i32 {
@@ -155,7 +171,7 @@ pub fn cli_main(args: &[String]) -> i32 {
         return 1;
     };
 
-    let mut players = cfg_i64(&cfg, "players", 2) as usize;
+    let mut players_ovr: Option<usize> = None;
     let mut vertical_2p = cfg_bool(&cfg, "vertical_2p", true);
     let mut force_split = cfg_bool(&cfg, "single_monitor_split", false);
     let use_gs = !opts.iter().any(|a| a == "--no-gamescope");
@@ -177,7 +193,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             let pv = &opts[i + 1];
             match pv.parse::<usize>() {
                 Ok(n) if (1..=4).contains(&n) && pv.bytes().all(|b| b.is_ascii_digit()) => {
-                    players = n;
+                    players_ovr = Some(n);
                     i += 2;
                 }
                 _ => {
@@ -188,7 +204,7 @@ pub fn cli_main(args: &[String]) -> i32 {
         } else if let Some(pv) = a.strip_prefix("--players=") {
             match pv.parse::<usize>() {
                 Ok(n) if (1..=4).contains(&n) && pv.bytes().all(|b| b.is_ascii_digit()) => {
-                    players = n;
+                    players_ovr = Some(n);
                     i += 1;
                 }
                 _ => {
@@ -255,6 +271,13 @@ pub fn cli_main(args: &[String]) -> i32 {
         }
     }
 
+    let players = match resolve_players_count(&cfg, players_ovr) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("ERROR: {e}");
+            return 1;
+        }
+    };
     if let Some(ref pa) = pads_arg {
         for tok in pa.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if tok.parse::<i32>().is_err() {
@@ -278,7 +301,14 @@ pub fn cli_main(args: &[String]) -> i32 {
                 .collect()
         });
     for ps in &prof_names {
-        if ps.is_empty() || ps == "." || ps == ".." || ps.contains('/') || ps.contains('\\') || ps.contains('\0') || ps.starts_with('-') {
+        if ps.is_empty()
+            || ps == "."
+            || ps == ".."
+            || ps.contains('/')
+            || ps.contains('\\')
+            || ps.starts_with('-')
+            || ps.chars().any(char::is_control)
+        {
             println!("ERROR: Invalid profile name: {ps}");
             return 1;
         }
@@ -328,7 +358,7 @@ pub fn cli_main(args: &[String]) -> i32 {
         }
     }
 
-    let _ = stop::stop_game(Some(slug), true);
+    let _ = stop::stop_game_locked(Some(slug), true);
     let _ = write_atomic(&sess_file, sid.as_bytes(), 0o600);
     for old_s in (players + 1)..=4 {
         let old_log = sdir.join(format!("{slug}.p{old_s}.log"));
@@ -351,7 +381,13 @@ pub fn cli_main(args: &[String]) -> i32 {
         is_pe64(&exe_check)
     };
 
-    let mut mons = parse_kscreen_monitors();
+    let wm_early_req = if !wm_ovr.is_empty() {
+        wm_ovr.clone()
+    } else {
+        cfg_str(&cfg, "wm_backend").to_ascii_lowercase()
+    };
+    let wm_early = tile::detect_wm(&wm_early_req);
+    let mut mons = tile::get_monitors(&wm_early);
     if let Some(m) = mon_ovr
         && m < mons.len()
     {
@@ -1319,16 +1355,20 @@ pub fn cli_main(args: &[String]) -> i32 {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERROR: {e}");
-            let _ = stop::stop_game(Some(slug), true);
+            let _ = stop::stop_game_locked(Some(slug), true);
             return 1;
         }
     };
 
-    let pause_sec = cfg
+    let pause_raw = cfg
         .get("pause_between_starts")
         .and_then(|v| v.as_f64())
-        .unwrap_or(1.0)
-        .max(0.0);
+        .unwrap_or(1.0);
+    let pause_sec = if pause_raw.is_finite() {
+        pause_raw.clamp(0.0, 30.0)
+    } else {
+        1.0
+    };
     let seq_default = if cfg_bool(&cfg, "sequential_launch", true) && players > 1 && use_gs {
         10
     } else {
@@ -1346,11 +1386,11 @@ pub fn cli_main(args: &[String]) -> i32 {
         let log_fp = sdir.join(format!("{slug}.p{}.log", spec.slot));
         let Ok(logf) = File::create(&log_fp) else {
             eprintln!("ERROR: Cannot create log {}", log_fp.display());
-            let _ = stop::stop_game(Some(slug), true);
+            let _ = stop::stop_game_locked(Some(slug), true);
             return 1;
         };
         let Ok(logf_err) = logf.try_clone() else {
-            let _ = stop::stop_game(Some(slug), true);
+            let _ = stop::stop_game_locked(Some(slug), true);
             return 1;
         };
         let mut cmd = Command::new(&spec.cmd[0]);
@@ -1363,7 +1403,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             .stderr(Stdio::from(logf_err));
         let Ok(child) = spawn_detached(&mut cmd) else {
             eprintln!("ERROR: Failed to spawn {}", spec.cmd[0]);
-            let _ = stop::stop_game(Some(slug), true);
+            let _ = stop::stop_game_locked(Some(slug), true);
             return 1;
         };
         launched.push((spec.slot, child));
@@ -1655,5 +1695,19 @@ mod tests {
         let mons = vec![(0, 0, 1920, 1080)];
         let (iw, ih, ow, oh, stretch) = compute_inst_res(&cfg, &mons, 0, 3, true, false);
         assert_eq!((iw, ih, ow, oh, stretch), (636, 1076, 636, 1076, false));
+    }
+
+    #[test]
+    fn players_count_rejects_negative_and_overflow() {
+        let mut cfg = Map::new();
+        cfg.insert("players".into(), json!(-1));
+        assert!(resolve_players_count(&cfg, None).is_err());
+        assert_eq!(resolve_players_count(&cfg, Some(2)).unwrap(), 2);
+        cfg.insert("players".into(), json!(0));
+        assert!(resolve_players_count(&cfg, None).is_err());
+        cfg.insert("players".into(), json!(5));
+        assert!(resolve_players_count(&cfg, None).is_err());
+        cfg.insert("players".into(), json!(4));
+        assert_eq!(resolve_players_count(&cfg, None).unwrap(), 4);
     }
 }

@@ -601,6 +601,9 @@ pub fn build_probe(
 }
 
 fn contains_ip_token(text: &str, ip: &str) -> bool {
+    if ip.is_empty() {
+        return false;
+    }
     let bytes = text.as_bytes();
     let needle = ip.as_bytes();
     let mut start = 0;
@@ -1060,5 +1063,8 @@ mod tests {
             .unwrap();
         assert_eq!(bo2_sug.tier, MatchTier::Suggested);
         assert!(bo2_sug.needs_confirmation);
+        assert!(!contains_ip_token("127.0.0.1", ""));
+        assert!(contains_ip_token("host=127.0.0.1;", "127.0.0.1"));
+        assert!(!contains_ip_token("host=127.0.0.10;", "127.0.0.1"));
     }
 }

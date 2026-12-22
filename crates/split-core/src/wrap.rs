@@ -426,15 +426,23 @@ fn inst_str_list(inst: &Map<String, Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn load_inst(slot: u32) -> Map<String, Value> {
-    let sdir = split_run_dir();
-    let gslug = std::env::var("SPLIT_GAME").unwrap_or_default();
+fn resolve_inst_candidates(sdir: &Path, gslug: &str, slot: u32) -> Vec<PathBuf> {
     let mut cands = Vec::new();
-    if !gslug.is_empty() {
+    if !gslug.is_empty() && valid_slug(gslug) {
         cands.push(sdir.join(format!("inst-{gslug}-{slot}.json")));
     }
     cands.push(sdir.join(format!("inst-{slot}.json")));
-    for fp in cands {
+    cands
+}
+
+fn load_inst(slot: u32) -> Map<String, Value> {
+    let sdir = split_run_dir();
+    let gslug = std::env::var("SPLIT_GAME").unwrap_or_default();
+    if !gslug.is_empty() && !valid_slug(&gslug) {
+        eprintln!("[split-wrap] WARN: Ignoring invalid SPLIT_GAME slug in load_inst.");
+        return Map::new();
+    }
+    for fp in resolve_inst_candidates(&sdir, &gslug, slot) {
         if fp.is_file()
             && let Ok(txt) = fs::read_to_string(&fp)
             && let Ok(Value::Object(map)) = serde_json::from_str(&txt)
@@ -580,15 +588,17 @@ fn is_safe_host_bind_path(raw: &str, real_rt: &Path) -> bool {
     let rt_real_sysd = rt_real.join("systemd");
     for check in [p, rp.as_path()] {
         if check == Path::new("/")
-            || check == Path::new("/dev")
-            || check == Path::new("/proc")
-            || check == Path::new("/sys")
             || check == real_rt
             || check == rt_real.as_path()
         {
             return false;
         }
         for bad_pref in [
+            Path::new("/dev"),
+            Path::new("/proc"),
+            Path::new("/sys"),
+            Path::new("/tmp"),
+            Path::new("/var/tmp"),
             Path::new(crate::sandbox::UINPUT_DEV),
             Path::new("/run/dbus"),
             Path::new("/run/systemd"),
@@ -597,7 +607,7 @@ fn is_safe_host_bind_path(raw: &str, real_rt: &Path) -> bool {
             rt_real_bus.as_path(),
             rt_real_sysd.as_path(),
         ] {
-            if check.starts_with(bad_pref) {
+            if check.starts_with(bad_pref) || bad_pref.starts_with(check) {
                 return false;
             }
         }
@@ -1748,9 +1758,15 @@ mod tests {
         for bad in [
             "/",
             "/dev",
+            "/dev/input",
             "/dev/uinput",
             "/proc",
             "/sys",
+            "/tmp",
+            "/tmp/evil",
+            "/var/tmp",
+            "/run",
+            "/run/user",
             "/run/dbus/system_bus_socket",
             "/run/systemd/private",
             "/run/user/1000",
@@ -1786,6 +1802,18 @@ mod tests {
         assert_eq!(
             env.get("PRESSURE_VESSEL_FILESYSTEMS_RO").map(String::as_str),
             Some("/run/user/1000/a.conf:/run/user/1000/b.conf")
+        );
+    }
+
+    #[test]
+    fn resolve_inst_candidates_blocks_traversal_slug() {
+        let sdir = Path::new("/run/user/1000/split-run");
+        let bad = resolve_inst_candidates(sdir, "../evil", 1);
+        assert_eq!(bad, vec![sdir.join("inst-1.json")]);
+        let good = resolve_inst_candidates(sdir, "demo", 2);
+        assert_eq!(
+            good,
+            vec![sdir.join("inst-demo-2.json"), sdir.join("inst-2.json")]
         );
     }
 }

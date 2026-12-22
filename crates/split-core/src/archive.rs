@@ -59,6 +59,7 @@ pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     }
     fs::create_dir_all(root).ok();
     let root_r = realpath_lenient(root);
+    ensure_no_symlink_components(&root_r, &clean)?;
     let cand = realpath_lenient(&root_r.join(&clean));
     if !cand.starts_with(&root_r) || cand == root_r {
         return Err(format!("Path escapes root: {rel:?}"));
@@ -751,11 +752,16 @@ mod tests {
     }
 
     #[test]
-    fn safe_join_blocks_traversal() {
+    fn safe_join_blocks_traversal_and_interior_symlinks() {
         let dir = tempfile::tempdir().expect("td");
         assert!(safe_join(dir.path(), "../secret").is_err());
         assert!(safe_join(dir.path(), "/etc/passwd").is_err());
         assert!(safe_join(dir.path(), "sub/file.ini").is_ok());
+        let inside = dir.path().join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let sym = dir.path().join("sym");
+        std::os::unix::fs::symlink(&inside, &sym).unwrap();
+        assert!(safe_join(dir.path(), "sym/file.ini").is_err());
     }
 }
 

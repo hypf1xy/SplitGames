@@ -371,14 +371,40 @@ fn main() -> ExitCode {
             let mut pfd = [PollFd::new(borrowed_fd.as_fd(), PollFlags::POLLIN)];
             match poll(&mut pfd, PollTimeout::from(500u16)) {
                 Ok(n) if n > 0 => {
+                    let rev = pfd[0].revents().unwrap_or(PollFlags::empty());
+                    if wayland_poll_should_exit(rev) {
+                        drop(guard);
+                        break;
+                    }
                     let _ = guard.read();
                 }
-                _ => {
+                Ok(_) => drop(guard),
+                Err(nix::errno::Errno::EINTR) => drop(guard),
+                Err(_) => {
                     drop(guard);
+                    break;
                 }
             }
         }
     }
 
     ExitCode::SUCCESS
+}
+
+fn wayland_poll_should_exit(revents: PollFlags) -> bool {
+    revents.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+        && !revents.contains(PollFlags::POLLIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_exit_check_handles_hangup_and_error() {
+        assert!(wayland_poll_should_exit(PollFlags::POLLHUP));
+        assert!(wayland_poll_should_exit(PollFlags::POLLERR));
+        assert!(!wayland_poll_should_exit(PollFlags::POLLIN));
+        assert!(!wayland_poll_should_exit(PollFlags::POLLIN | PollFlags::POLLHUP));
+    }
 }

@@ -2,10 +2,11 @@
 
 use crate::audio;
 use crate::sysutil::{
-    base_dir, is_mount, is_reaper_cmdline, list_proc_pids, path_basename, read_mounts,
-    read_proc_cmdline, read_proc_comm, read_proc_environ, realpath_lenient, remove_dir_force,
-    split_run_dir, valid_slug,
+    base_dir, ensure_dir_0700, is_mount, is_reaper_cmdline, list_proc_pids, path_basename,
+    read_mounts, read_proc_cmdline, read_proc_comm, read_proc_environ, realpath_lenient,
+    remove_dir_force, split_run_dir, valid_slug,
 };
+use nix::fcntl::{Flock, FlockArg};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, getpid, getppid, getuid};
 use regex::Regex;
@@ -313,6 +314,67 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
         return 1;
     }
 
+    let _lock_guard = if let Some(s) = slug {
+        let sdir = split_run_dir();
+        if let Err(e) = ensure_dir_0700(&sdir) {
+            if !quiet {
+                println!("ERROR: Cannot prepare runtime directory {}: {e}", sdir.display());
+            }
+            return 1;
+        }
+        let lock_fp = sdir.join(format!("{s}.lock"));
+        let Ok(lock_file) = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .mode(0o600)
+            .open(&lock_fp)
+        else {
+            if !quiet {
+                println!("ERROR: Cannot open lock file {}", lock_fp.display());
+            }
+            return 1;
+        };
+        let mut guard = None;
+        let mut cur_file = lock_file;
+        for attempt in 0..20 {
+            match Flock::lock(cur_file, FlockArg::LockExclusiveNonblock) {
+                Ok(g) => {
+                    guard = Some(g);
+                    break;
+                }
+                Err((f, _)) => {
+                    if attempt == 19 {
+                        if !quiet {
+                            println!("ERROR: A launch/stop operation is already running for {s}.");
+                        }
+                        return 1;
+                    }
+                    cur_file = f;
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        guard
+    } else {
+        None
+    };
+
+    stop_game_locked(slug, quiet)
+}
+
+pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
+    if let Some(s) = slug
+        && !valid_slug(s)
+    {
+        if !quiet {
+            println!("ERROR: Invalid game slug: {s}");
+        }
+        return 1;
+    }
+
     let sdir = split_run_dir();
     let base = base_dir();
     let tmp_base = base.join("tmp");
@@ -495,11 +557,12 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
     let rem_mounts = get_target_mounts(&mnt_prefixes, false);
     let rem_fuse = find_fuse_pids(&mnt_prefixes);
     let active_mounts: HashSet<String> = rem_mounts.iter().cloned().collect();
+    let mounts_clear = !used_lazy && rem_fuse.is_empty() && rem_mounts.is_empty();
 
-    if used_lazy || !rem_fuse.is_empty() {
+    if !mounts_clear {
         if !quiet {
             println!(
-                "[split-stop] WARN: Skipping tmp/ removal while lazy unmount or fuse-overlayfs is still active."
+                "[split-stop] WARN: Skipping tmp/ removal and post-hooks while mounts or fuse-overlayfs remain active."
             );
         }
     } else if target_tmp.is_dir() && realpath_lenient(&target_tmp).starts_with(&tmp_real) {
@@ -514,8 +577,9 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
         }
     }
 
-    // 6. Handler post hook (in-process via split-core::handler)
-    if sdir.is_dir()
+    // 6. Handler post hook (in-process via split-core::handler) — only after mounts are gone
+    if mounts_clear
+        && sdir.is_dir()
         && let Ok(hre) = Regex::new(r"^handler-ctx-(.+)-([1-4])\.json$")
     {
         let mut hfnames: Vec<String> = fs::read_dir(&sdir)
@@ -564,7 +628,7 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
 
     // 7. ovl-links cleanup (only when no lazy unmount / live fuse)
     let ovl_lroot = sdir.join("ovl-links");
-    if !used_lazy && rem_fuse.is_empty() && ovl_lroot.is_dir() {
+    if mounts_clear && ovl_lroot.is_dir() {
         let ol_re = slug.and_then(|s| Regex::new(&format!(r"^{}-[0-9]+$", regex::escape(s))).ok());
         if let Ok(rd) = fs::read_dir(&ovl_lroot) {
             for e in rd.flatten() {
@@ -592,7 +656,7 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
         let sess_re = slug.and_then(|s| Regex::new(&format!(r"^{}\.(session|reaper\.pid)$", regex::escape(s))).ok());
         let cold_re = slug.and_then(|s| Regex::new(&format!(r"^coldclient-{}-[0-9]+\.ini$", regex::escape(s))).ok());
         let gspid_re = slug.and_then(|s| Regex::new(&format!(r"^gspid-{}-[0-9]+$", regex::escape(s))).ok());
-        let ct_re = slug.and_then(|s| Regex::new(&format!(r"^(cc|tmp|rt)-{}-[0-9]+$", regex::escape(s))).ok());
+        let ct_re = slug.and_then(|s| Regex::new(&format!(r"^(cc|tmp|rt|mh)-{}-[0-9]+$", regex::escape(s))).ok());
 
         if let Ok(rd) = fs::read_dir(&sdir) {
             for e in rd.flatten() {
@@ -602,11 +666,15 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
                     continue;
                 };
                 if meta.is_dir() && !meta.file_type().is_symlink() {
+                    if !mounts_clear {
+                        continue;
+                    }
                     let rm_dir = match &ct_re {
                         None => {
                             fnm.starts_with("cc-")
                                 || fnm.starts_with("tmp-")
                                 || fnm.starts_with("rt-")
+                                || fnm.starts_with("mh-")
                         }
                         Some(re) => re.is_match(&fnm),
                     };
@@ -616,6 +684,9 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
                     continue;
                 }
                 if fnm.ends_with(".log") {
+                    continue;
+                }
+                if !mounts_clear && fnm.starts_with("handler-ctx-") {
                     continue;
                 }
                 let rm = match slug {

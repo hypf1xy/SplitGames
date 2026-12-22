@@ -333,6 +333,28 @@ pub(crate) fn list_proc_pids() -> Vec<i32> {
     pids
 }
 
+fn unescape_proc_mount_path(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && (b'0'..=b'7').contains(&b[i + 1])
+            && (b'0'..=b'7').contains(&b[i + 2])
+            && (b'0'..=b'7').contains(&b[i + 3])
+        {
+            let val = ((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub(crate) fn read_mounts() -> Vec<(String, String)> {
     let Ok(text) = fs::read_to_string("/proc/mounts") else {
         return Vec::new();
@@ -343,10 +365,35 @@ pub(crate) fn read_mounts() -> Vec<(String, String)> {
         let _src = it.next();
         let Some(mp) = it.next() else { continue };
         let Some(fstype) = it.next() else { continue };
-        let decoded = mp.replace("\\040", " ").replace("\\011", "\t");
-        out.push((decoded, fstype.to_string()));
+        out.push((unescape_proc_mount_path(mp), fstype.to_string()));
     }
     out
+}
+
+pub(crate) fn active_mounts_under(target: &Path) -> Vec<String> {
+    let lex = normalize_lexical(target).to_string_lossy().into_owned();
+    let real = realpath_lenient(target).to_string_lossy().into_owned();
+    let mut roots = vec![lex.trim_end_matches('/').to_string()];
+    let real_t = real.trim_end_matches('/').to_string();
+    if real_t != roots[0] {
+        roots.push(real_t);
+    }
+    read_mounts()
+        .into_iter()
+        .map(|(mp, _)| mp)
+        .filter(|mp| {
+            let mp_t = mp.trim_end_matches('/');
+            let mp_real = realpath_lenient(Path::new(mp)).to_string_lossy().into_owned();
+            let mp_rt = mp_real.trim_end_matches('/');
+            roots.iter().any(|r| {
+                if r.is_empty() {
+                    return mp_t.is_empty();
+                }
+                let pref = format!("{r}/");
+                mp_t == r || mp_t.starts_with(&pref) || mp_rt == r || mp_rt.starts_with(&pref)
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn is_mount(path: &Path) -> bool {
@@ -580,10 +627,10 @@ pub(crate) fn copy_dir_recursive_symlinks(src: &Path, dst: &Path) -> io::Result<
 }
 
 pub(crate) fn is_reaper_cmdline(parts: &[String], target_slug: Option<&str>) -> bool {
-    if !parts.iter().any(|p| p == "--reaper") {
+    let Some(reaper_pos) = parts.iter().position(|p| p == "--reaper") else {
         return false;
-    }
-    let is_bin = parts.iter().take(3).any(|a| {
+    };
+    let is_bin = parts.iter().take(reaper_pos.min(3)).any(|a| {
         let bn = path_basename(a);
         bn == "split-run" || bn == "splitgames" || bn == "split-cli"
     });
@@ -591,7 +638,7 @@ pub(crate) fn is_reaper_cmdline(parts: &[String], target_slug: Option<&str>) -> 
         return false;
     }
     match target_slug {
-        Some(slug) => parts.iter().any(|p| p == slug),
+        Some(slug) => parts.get(reaper_pos + 1).map(String::as_str) == Some(slug),
         None => true,
     }
 }
@@ -677,5 +724,23 @@ mod sysutil_hardening_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unescapes_proc_mounts_octal_sequences() {
+        assert_eq!(unescape_proc_mount_path("/tmp/my\\040dir\\012line\\134slash\\011tab"), "/tmp/my dir\nline\\slash\ttab");
+        assert_eq!(unescape_proc_mount_path("/tmp/\\134040keep"), "/tmp/\\040keep");
+    }
+
+    #[test]
+    fn reaper_cmdline_matches_exact_slug_after_reaper_flag() {
+        let a = ["split-run", "--reaper", "demo", "demo.exe", "123"]
+            .map(str::to_string);
+        assert!(is_reaper_cmdline(&a, Some("demo")));
+        assert!(is_reaper_cmdline(&a, None));
+
+        let other = ["split-run", "--reaper", "other-game", "demo", "123"]
+            .map(str::to_string);
+        assert!(!is_reaper_cmdline(&other, Some("demo")));
     }
 }

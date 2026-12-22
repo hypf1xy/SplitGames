@@ -52,7 +52,12 @@ fn read_cstr(buf: &[u8], pos: &mut usize) -> Result<String, String> {
     Ok(s)
 }
 
-fn read_map(buf: &[u8], pos: &mut usize) -> Result<Vec<(String, VdfVal)>, String> {
+const MAX_VDF_DEPTH: usize = 64;
+
+fn read_map(buf: &[u8], pos: &mut usize, depth: usize) -> Result<Vec<(String, VdfVal)>, String> {
+    if depth > MAX_VDF_DEPTH {
+        return Err("Binary VDF nesting depth exceeded".to_string());
+    }
     let mut out = Vec::new();
     while *pos < buf.len() {
         let tag = buf[*pos];
@@ -62,7 +67,7 @@ fn read_map(buf: &[u8], pos: &mut usize) -> Result<Vec<(String, VdfVal)>, String
         }
         let key = read_cstr(buf, pos)?;
         let val = match tag {
-            TYPE_MAP => VdfVal::Map(read_map(buf, pos)?),
+            TYPE_MAP => VdfVal::Map(read_map(buf, pos, depth + 1)?),
             TYPE_STR => VdfVal::Str(read_cstr(buf, pos)?),
             TYPE_INT => {
                 let end = *pos + 4;
@@ -86,7 +91,7 @@ pub fn load_binary_vdf(path: &Path) -> Result<Vec<(String, VdfVal)>, String> {
     }
     let raw = fs::read(path).map_err(|e| e.to_string())?;
     let mut pos = 0usize;
-    let mut root = read_map(&raw, &mut pos)?;
+    let mut root = read_map(&raw, &mut pos, 0)?;
     if !root
         .iter()
         .any(|(k, v)| k == "shortcuts" && matches!(v, VdfVal::Map(_)))
@@ -97,7 +102,10 @@ pub fn load_binary_vdf(path: &Path) -> Result<Vec<(String, VdfVal)>, String> {
     Ok(root)
 }
 
-fn encode_map(entries: &[(String, VdfVal)], out: &mut Vec<u8>) -> Result<(), String> {
+fn encode_map(entries: &[(String, VdfVal)], out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
+    if depth > MAX_VDF_DEPTH {
+        return Err("Binary VDF nesting depth exceeded".to_string());
+    }
     for (k, v) in entries {
         if k.contains('\0') {
             return Err("NUL byte in VDF key".to_string());
@@ -107,7 +115,7 @@ fn encode_map(entries: &[(String, VdfVal)], out: &mut Vec<u8>) -> Result<(), Str
                 out.push(TYPE_MAP);
                 out.extend_from_slice(k.as_bytes());
                 out.push(0);
-                encode_map(sub, out)?;
+                encode_map(sub, out, depth + 1)?;
                 out.push(TYPE_END);
             }
             VdfVal::Int(n) => {
@@ -133,7 +141,7 @@ fn encode_map(entries: &[(String, VdfVal)], out: &mut Vec<u8>) -> Result<(), Str
 
 pub fn save_binary_vdf(path: &Path, root: &[(String, VdfVal)]) -> Result<(), String> {
     let mut raw = Vec::new();
-    encode_map(root, &mut raw)?;
+    encode_map(root, &mut raw, 0)?;
     raw.push(TYPE_END);
     if path.is_file() {
         let bak = PathBuf::from(format!("{}.bak.{}", path.display(), unix_timestamp()));
@@ -482,10 +490,10 @@ mod proptests {
             entries in prop::collection::vec(("[^\0]{0,16}", vdf_val_strategy()), 0..6),
         ) {
             let mut buf = Vec::new();
-            encode_map(&entries, &mut buf).expect("encode valid VDF map");
+            encode_map(&entries, &mut buf, 0).expect("encode valid VDF map");
             buf.push(TYPE_END);
             let mut pos = 0usize;
-            let decoded = read_map(&buf, &mut pos).expect("decode valid VDF map");
+            let decoded = read_map(&buf, &mut pos, 0).expect("decode valid VDF map");
             prop_assert_eq!(pos, buf.len());
             prop_assert_eq!(decoded, entries);
         }
@@ -495,7 +503,17 @@ mod proptests {
             data in prop::collection::vec(any::<u8>(), 0..256),
         ) {
             let mut pos = 0usize;
-            let _ = read_map(&data, &mut pos);
+            let _ = read_map(&data, &mut pos, 0);
         }
+    }
+
+    #[test]
+    fn binary_vdf_rejects_excessive_nesting_depth() {
+        let mut raw = Vec::new();
+        for _ in 0..=MAX_VDF_DEPTH + 2 {
+            raw.extend_from_slice(&[TYPE_MAP, b'a', 0]);
+        }
+        let mut pos = 0usize;
+        assert!(read_map(&raw, &mut pos, 0).is_err());
     }
 }

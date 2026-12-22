@@ -234,6 +234,40 @@ pub fn unload_kwin_and_cleanup() {
     let _ = fs::remove_file(state_path);
 }
 
+pub fn parse_hyprland_monitors_json(raw: &[u8]) -> Vec<(i32, i32, i32, i32)> {
+    let mut mons = Vec::new();
+    let Ok(Value::Array(arr)) = serde_json::from_slice(raw) else {
+        return mons;
+    };
+    for m in arr {
+        let Some(obj) = m.as_object() else { continue };
+        if obj
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let x = obj.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let y = obj.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let phys_w = obj.get("width").and_then(Value::as_i64).unwrap_or(1920).max(1) as f64;
+        let phys_h = obj.get("height").and_then(Value::as_i64).unwrap_or(1080).max(1) as f64;
+        let scale = obj
+            .get("scale")
+            .and_then(Value::as_f64)
+            .filter(|&s| s.is_finite() && s > 0.05)
+            .unwrap_or(1.0);
+        let transform = obj.get("transform").and_then(Value::as_i64).unwrap_or(0);
+        let mut lw = ((phys_w / scale).round() as i32).max(1);
+        let mut lh = ((phys_h / scale).round() as i32).max(1);
+        if matches!(transform, 1 | 3 | 5 | 7) {
+            std::mem::swap(&mut lw, &mut lh);
+        }
+        mons.push((x, y, lw, lh));
+    }
+    mons
+}
+
 pub fn get_monitors(wm: &str) -> Vec<(i32, i32, i32, i32)> {
     let mut mons = Vec::new();
     if wm == "hyprland"
@@ -243,22 +277,8 @@ pub fn get_monitors(wm: &str) -> Vec<(i32, i32, i32, i32)> {
             Duration::from_secs(3),
         )
         && out.status.success()
-        && let Ok(Value::Array(arr)) = serde_json::from_slice(&out.stdout)
     {
-        for m in arr {
-            if let Some(obj) = m.as_object()
-                && !obj
-                    .get("disabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            {
-                let x = obj.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
-                let y = obj.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
-                let w = obj.get("width").and_then(Value::as_i64).unwrap_or(1920) as i32;
-                let h = obj.get("height").and_then(Value::as_i64).unwrap_or(1080) as i32;
-                mons.push((x, y, w, h));
-            }
-        }
+        mons = parse_hyprland_monitors_json(&out.stdout);
     } else if wm == "niri"
         && which("niri").is_some()
         && let Some(out) = run_with_timeout(
@@ -1025,5 +1045,16 @@ mod tests {
         assert!(js.contains("function cleanup()"));
         assert!(js.contains("disconnectWin"));
         assert!(js.contains("bindWs(workspace.windowRemoved, onRemoved)"));
+    }
+
+    #[test]
+    fn hyprland_monitors_apply_scale_and_rotation_transform() {
+        let raw = br#"[
+            {"x":0,"y":0,"width":3840,"height":2160,"scale":2.0,"transform":0,"disabled":false},
+            {"x":1920,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":1,"disabled":false},
+            {"x":3000,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":0,"disabled":true}
+        ]"#;
+        let mons = parse_hyprland_monitors_json(raw);
+        assert_eq!(mons, vec![(0, 0, 1920, 1080), (1920, 0, 1080, 1920)]);
     }
 }

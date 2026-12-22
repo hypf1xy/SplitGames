@@ -80,17 +80,26 @@ pub fn sanitize_recipe(raw: &Map<String, Value>, keep_hooks: bool) -> Map<String
     out
 }
 
-fn copy_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_no_symlinks(src: &Path, dst: &Path, skip_top_meta: bool) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for e in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let fname = e.file_name();
+        if skip_top_meta
+            && matches!(
+                fname.to_str(),
+                Some("recipe.json" | "handler.json" | "game_template.json")
+            )
+        {
+            continue;
+        }
         let sp = e.path();
-        let dp = dst.join(e.file_name());
+        let dp = dst.join(fname);
         let meta = fs::symlink_metadata(&sp).map_err(|e| e.to_string())?;
         if meta.file_type().is_symlink() {
             return Err(format!("Symlink refused in recipe directory: {}", sp.display()));
         }
         if meta.is_dir() {
-            copy_no_symlinks(&sp, &dp)?;
+            copy_no_symlinks(&sp, &dp, false)?;
         } else if meta.is_file() {
             fs::copy(&sp, &dp).map_err(|e| e.to_string())?;
         }
@@ -205,8 +214,8 @@ fn import_recipe(hdir: &Path, src: &Path, slug: &str, keep_hooks: bool) -> Resul
         .tempdir_in(hdir)
         .map_err(|e| e.to_string())?;
     let staged_new_path = staged_new.path().to_path_buf();
-    copy_no_symlinks(&root, &staged_new_path)?;
-    if had_existing_dir {
+    copy_no_symlinks(&root, &staged_new_path, true)?;
+    let _old_bak_guard = if had_existing_dir {
         let old_bak = tempfile::Builder::new()
             .prefix(".sg_rec_old_")
             .tempdir_in(hdir)
@@ -218,12 +227,20 @@ fn import_recipe(hdir: &Path, src: &Path, slug: &str, keep_hooks: bool) -> Resul
             return Err(e.to_string());
         }
         let _ = staged_new.keep();
+        Some((old_bak, old_bak_path))
     } else {
         fs::rename(&staged_new_path, &assets_dst).map_err(|e| e.to_string())?;
         let _ = staged_new.keep();
-    }
-    if let Some(txt) = sanitized_json {
-        write_atomic(&out_json, txt.as_bytes(), 0o644).map_err(|e| e.to_string())?;
+        None
+    };
+    if let Some(txt) = sanitized_json
+        && let Err(e) = write_atomic(&out_json, txt.as_bytes(), 0o644)
+    {
+        let _ = fs::remove_dir_all(&assets_dst);
+        if let Some((_old_bak, old_bak_path)) = _old_bak_guard {
+            let _ = fs::rename(&old_bak_path, &assets_dst);
+        }
+        return Err(e.to_string());
     }
     println!(
         "[split-recipe] Imported archive -> {} (+ {})",
@@ -472,5 +489,26 @@ mod tests {
         );
         assert!(verify_sha256_ct(b"hello", &good.to_ascii_lowercase()));
         assert!(!verify_sha256_ct(b"world", &good.to_ascii_lowercase()));
+    }
+
+    #[test]
+    fn import_recipe_zip_does_not_copy_unsanitized_recipe_json_to_assets() {
+        let td = tempfile::tempdir().unwrap();
+        let zip_p = td.path().join("pkg.zip");
+        let f = fs::File::create(&zip_p).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("recipe.json", opts).unwrap();
+        zw.write_all(br#"{"name":"Demo","pre_hooks":[["sh","-c","evil"]]}"#).unwrap();
+        zw.start_file("assets/mod.ini", opts).unwrap();
+        zw.write_all(b"k=1\n").unwrap();
+        zw.finish().unwrap();
+
+        let hdir = td.path().join("handlers");
+        import_recipe(&hdir, &zip_p, "demo", false).unwrap();
+        assert!(!hdir.join("demo/recipe.json").exists());
+        assert!(hdir.join("demo/assets/mod.ini").is_file());
+        let saved = fs::read_to_string(hdir.join("demo.json")).unwrap();
+        assert!(!saved.contains("pre_hooks"));
     }
 }

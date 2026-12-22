@@ -125,6 +125,7 @@ pub fn build_webrtcsink_pipeline(cfg: &RtcSessionConfig) -> Result<Vec<String>, 
         "-e".to_owned(),
         "webrtcsink".to_owned(),
         "name=ws".to_owned(),
+        format!("signaller::uri=ws://127.0.0.1:{}", cfg.port),
         "pipewiresrc".to_owned(),
         "do-timestamp=true".to_owned(),
         "keepalive-time=1000".to_owned(),
@@ -242,7 +243,7 @@ pub enum PairingOutcome {
     NotWaiting,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum PairingState {
     Idle,
     AwaitingPin {
@@ -252,6 +253,26 @@ pub enum PairingState {
     },
     Paired,
     LockedOut,
+}
+
+impl std::fmt::Debug for PairingState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::AwaitingPin {
+                expires_at,
+                attempts,
+                ..
+            } => f
+                .debug_struct("AwaitingPin")
+                .field("pin", &"<redacted>")
+                .field("expires_at", expires_at)
+                .field("attempts", attempts)
+                .finish(),
+            Self::Paired => f.write_str("Paired"),
+            Self::LockedOut => f.write_str("LockedOut"),
+        }
+    }
 }
 
 impl PairingState {
@@ -318,6 +339,7 @@ mod tests {
         let cfg = RtcSessionConfig::for_slot(2, "dead-island-2", 47989, true).expect("cfg");
         let pipe = build_webrtcsink_pipeline(&cfg).expect("pipeline");
         assert!(pipe.contains(&"webrtcsink".to_owned()));
+        assert!(pipe.contains(&"signaller::uri=ws://127.0.0.1:47989".to_owned()));
         assert!(pipe.contains(&"keepalive-time=1000".to_owned()));
         assert!(pipe.contains(&"target-object=splitgames-gamescope-2".to_owned()));
         assert!(
@@ -385,6 +407,7 @@ mod tests {
 
         let mut ok_state =
             PairingState::start_pin("482913", t0, Duration::from_secs(60)).expect("pin");
+        assert!(!format!("{ok_state:?}").contains("482913"));
         assert_eq!(
             ok_state.submit_pin("000000", t0 + Duration::from_secs(5)),
             PairingOutcome::WrongPin { attempts_left: 2 }

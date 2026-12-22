@@ -8,8 +8,8 @@ use crate::emu_cfg::walk_find_ci;
 use crate::register::register_game;
 use crate::sha256::sha256_hex;
 use crate::sysutil::{
-    base_dir, copy_dir_recursive_symlinks, home_dir, list_proc_pids, normalize_lexical,
-    read_mounts, read_proc_environ, resolve_goldberg_root, valid_slug, write_atomic,
+    active_mounts_under, base_dir, copy_dir_recursive_symlinks, home_dir, list_proc_pids,
+    normalize_lexical, read_proc_environ, resolve_goldberg_root, valid_slug, write_atomic,
 };
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -29,8 +29,7 @@ const BAD_SEGS: &[&str] = &[
 ];
 
 fn is_running_or_mounted(base: &Path, slug: &str) -> bool {
-    let pref = format!("{}/", base.join("tmp").join(slug).to_string_lossy().trim_end_matches('/'));
-    if read_mounts().iter().any(|(mp, _)| mp.starts_with(&pref)) {
+    if !active_mounts_under(&base.join("tmp").join(slug)).is_empty() {
         return true;
     }
     for pid in list_proc_pids() {
@@ -121,6 +120,47 @@ fn find_gameroot_eos(root: &Path, is_native: bool) -> Vec<PathBuf> {
     hits
 }
 
+fn resolve_appimage_target_dir(home: &Path, base: &Path, slug: &str, cur_gr_raw: &str) -> PathBuf {
+    let cur_gr = if cur_gr_raw.is_empty() {
+        PathBuf::new()
+    } else {
+        normalize_lexical(Path::new(cur_gr_raw))
+    };
+    let home_norm = normalize_lexical(home);
+    let base_norm = normalize_lexical(base);
+    let unsafe_exact = [
+        normalize_lexical(&home.join("Applications")),
+        home_norm.clone(),
+        normalize_lexical(&home.join(".local")),
+        normalize_lexical(&home.join(".local/bin")),
+        base_norm.clone(),
+        PathBuf::from("/"),
+        PathBuf::from("/opt"),
+    ];
+    let unsafe_prefixes = [
+        "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin",
+        "/srv", "/sys", "/tmp", "/usr", "/var",
+    ];
+    let is_unsafe_prefix = (!cur_gr.starts_with(&home_norm)
+        && !cur_gr.starts_with(&base_norm)
+        && unsafe_prefixes.iter().any(|p| cur_gr.starts_with(p)))
+        || cur_gr.starts_with(base_norm.join("games"))
+        || cur_gr.starts_with(base_norm.join("profiles"))
+        || cur_gr.starts_with(base_norm.join("handlers"))
+        || cur_gr.starts_with(base_norm.join("tools"))
+        || cur_gr.starts_with(base_norm.join("tmp"));
+
+    if cur_gr.as_os_str().is_empty()
+        || unsafe_exact.contains(&cur_gr)
+        || is_unsafe_prefix
+        || !cur_gr.parent().is_some_and(Path::is_dir)
+    {
+        base.join("apps").join(slug)
+    } else {
+        cur_gr
+    }
+}
+
 fn upgrade_appimage_game(home: &Path, base: &Path, slug: &str, src_ai: &Path) -> Result<(), String> {
     if !src_ai.is_file() {
         return Err(format!("ERROR: AppImage not found: {}", src_ai.display()));
@@ -141,28 +181,7 @@ fn upgrade_appimage_game(home: &Path, base: &Path, slug: &str, src_ai: &Path) ->
         return Err("ERROR: --appimage is only supported for native Linux games.".into());
     }
     let cur_gr_raw = cfg.get("gameroot").and_then(Value::as_str).unwrap_or("");
-    let cur_gr = if cur_gr_raw.is_empty() {
-        PathBuf::new()
-    } else {
-        normalize_lexical(Path::new(cur_gr_raw))
-    };
-    let unsafe_gr = [
-        normalize_lexical(&home.join("Applications")),
-        normalize_lexical(home),
-        normalize_lexical(base),
-        PathBuf::from("/"),
-        PathBuf::from("/usr"),
-        PathBuf::from("/opt"),
-        PathBuf::from("/bin"),
-    ];
-    let target_dir = if cur_gr.as_os_str().is_empty()
-        || unsafe_gr.contains(&cur_gr)
-        || !cur_gr.parent().is_some_and(Path::is_dir)
-    {
-        base.join("apps").join(slug)
-    } else {
-        cur_gr
-    };
+    let target_dir = resolve_appimage_target_dir(home, base, slug, cur_gr_raw);
     let parent_dir = target_dir
         .parent()
         .ok_or_else(|| "Invalid target directory".to_string())?;
@@ -992,9 +1011,14 @@ pub fn cli_main(args: &[String]) -> i32 {
         } else if !a.starts_with('-') {
             let mut sg = a.to_string();
             if let Some(st) = sg.strip_suffix("-split-screen")
+                && valid_slug(st)
                 && !base.join("games").join(format!("{sg}.json")).exists()
             {
                 sg = st.to_string();
+            }
+            if !valid_slug(&sg) {
+                println!("ERROR: Invalid game slug: {a}");
+                return 1;
             }
             targets.push(sg);
             i += 1;
@@ -1125,5 +1149,27 @@ mod tests {
         assert_eq!(id2.len(), 32);
         assert_ne!(id2, id1);
         assert!(id2.starts_with("0002"));
+    }
+
+    #[test]
+    fn appimage_target_dir_rejects_system_subdirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let base = tmp.path().join("base");
+        fs::create_dir_all(home.join("Applications/Demo")).unwrap();
+        let expected_fallback = base.join("apps/demo");
+
+        for bad in ["/usr/bin", "/etc/demo", "/var/tmp/demo", "/opt", &home.to_string_lossy()] {
+            assert_eq!(
+                resolve_appimage_target_dir(&home, &base, "demo", bad),
+                expected_fallback,
+                "should reject {bad}"
+            );
+        }
+        let custom = home.join("Applications/Demo");
+        assert_eq!(
+            resolve_appimage_target_dir(&home, &base, "demo", &custom.to_string_lossy()),
+            custom
+        );
     }
 }

@@ -877,9 +877,18 @@ pub fn update_desktop_shortcut(desktop_path: &Path, shortcut: &str) -> Result<()
         read_capped_regular_file(desktop_path, 256 * 1024).map_err(|e| e.to_string())?;
     let raw = String::from_utf8(raw_bytes)
         .map_err(|e| format!("Refusing non-UTF-8 {}: {e}", desktop_path.display()))?;
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let mut updated = false;
+    let mut insert_at: Option<usize> = None;
+    let mut in_desktop_entry = false;
     for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_desktop_entry && insert_at.is_none() {
+                insert_at = Some(out.len());
+            }
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+        }
         if line.starts_with("X-KDE-Shortcuts=") {
             out.push(format!("X-KDE-Shortcuts={sc}"));
             updated = true;
@@ -888,7 +897,12 @@ pub fn update_desktop_shortcut(desktop_path: &Path, shortcut: &str) -> Result<()
         }
     }
     if !updated {
-        out.push(format!("X-KDE-Shortcuts={sc}"));
+        let line = format!("X-KDE-Shortcuts={sc}");
+        if let Some(pos) = insert_at {
+            out.insert(pos, line);
+        } else {
+            out.push(line);
+        }
     }
     let mut payload = out.join("\n");
     payload.push('\n');
@@ -1460,5 +1474,21 @@ mod tests {
             file_url_to_local_path("file:///tmp/evil%00.exe"),
             String::new()
         );
+    }
+
+    #[test]
+    fn update_desktop_shortcut_inserts_into_desktop_entry_section() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dp = dir.path().join("split-stop.desktop");
+        fs::write(
+            &dp,
+            "[Desktop Entry]\nType=Application\nName=Stop\n\n[Desktop Action P1]\nName=Action\n",
+        )
+        .unwrap();
+        update_desktop_shortcut(&dp, "Meta+Shift+Escape").unwrap();
+        let after = fs::read_to_string(&dp).unwrap();
+        let sc_pos = after.find("X-KDE-Shortcuts=Meta+Shift+Escape").unwrap();
+        let action_pos = after.find("[Desktop Action P1]").unwrap();
+        assert!(sc_pos < action_pos, "shortcut placed outside [Desktop Entry]: {after}");
     }
 }

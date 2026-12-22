@@ -313,7 +313,7 @@ fn run() -> Result<(), String> {
             if !active[idx] {
                 continue;
             }
-            drain_slot(idx, &slots, &mut state);
+            drain_slot(idx, &slots, &active, &mut state);
         }
     }
 
@@ -550,7 +550,7 @@ fn open_raw_tx_socket() -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
-fn drain_slot(src_idx: usize, slots: &[SlotEndpoint], state: &mut RelayState) {
+fn drain_slot(src_idx: usize, slots: &[SlotEndpoint], active: &[bool], state: &mut RelayState) {
     let src_ep = &slots[src_idx];
     let src_slot = src_ep.slot;
     let stat_idx = (src_slot - 1) as usize;
@@ -591,6 +591,7 @@ fn drain_slot(src_idx: usize, slots: &[SlotEndpoint], state: &mut RelayState) {
         let dst_port = pkt.dst_port;
         let payload_len = pkt.payload.len();
         if payload_len > MAX_UDP_PAYLOAD_LEN {
+            state.stats[stat_idx].err = state.stats[stat_idx].err.saturating_add(1);
             continue;
         }
         // rewrite_buf icinde payload'u kopyalayarak rx_buf borrow'unu serbest birakiyoruz.
@@ -607,8 +608,8 @@ fn drain_slot(src_idx: usize, slots: &[SlotEndpoint], state: &mut RelayState) {
                     GOLDBERG_PREFIX[2],
                     src_slot,
                 );
-                for dst_ep in slots {
-                    if dst_ep.slot == src_slot {
+                for (dst_idx, dst_ep) in slots.iter().enumerate() {
+                    if !active[dst_idx] || dst_ep.slot == src_slot {
                         continue;
                     }
                     let new_dst = Ipv4Addr::new(
@@ -667,12 +668,13 @@ fn drain_slot(src_idx: usize, slots: &[SlotEndpoint], state: &mut RelayState) {
                     continue;
                 }
 
-                for dst_ep in slots {
-                    let matched = match pkt_kind {
-                        PacketKind::EosBroadcast => dst_ep.slot != src_slot,
-                        PacketKind::EosPeer(tslot) => dst_ep.slot == tslot,
-                        PacketKind::Goldberg => false,
-                    };
+                for (dst_idx, dst_ep) in slots.iter().enumerate() {
+                    let matched = active[dst_idx]
+                        && match pkt_kind {
+                            PacketKind::EosBroadcast => dst_ep.slot != src_slot,
+                            PacketKind::EosPeer(tslot) => dst_ep.slot == tslot,
+                            PacketKind::Goldberg => false,
+                        };
                     if !matched {
                         continue;
                     }
@@ -749,7 +751,11 @@ fn classify_and_parse(frame: &[u8], rx_slot: u8) -> Option<ParsedUdp<'_>> {
         return None;
     }
     let end_off = udp_off + ulen;
-    if tot_len < ihl + ulen || frame.len() < end_off {
+    if tot_len < ihl + ulen
+        || tot_len > IPV4_HDR_LEN + UDP_HDR_LEN + MAX_UDP_PAYLOAD_LEN
+        || frame.len() < ETH_HDR_LEN + tot_len
+        || frame.len() < end_off
+    {
         return None;
     }
 

@@ -182,6 +182,8 @@ pub(super) fn check_emu_username_mismatch(p_ovl: &Path, pname: &str, slot: usize
         return;
     }
     let mut stack = vec![p_ovl.to_path_buf()];
+    let mut checked_eos = false;
+    let mut checked_gal = false;
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
@@ -192,7 +194,8 @@ pub(super) fn check_emu_username_mismatch(p_ovl: &Path, pname: &str, slot: usize
                 continue;
             }
             let fnm = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if fnm == "nemirtingasepicemu.json" {
+            if fnm == "nemirtingasepicemu.json" && !checked_eos {
+                checked_eos = true;
                 if let Ok(raw) = fs::read_to_string(&p)
                     && let Ok(v) = serde_json::from_str::<Value>(&raw)
                     && let Some(eu) = v
@@ -205,9 +208,10 @@ pub(super) fn check_emu_username_mismatch(p_ovl: &Path, pname: &str, slot: usize
                 {
                     println!("  [WARN] P{slot} EOS username ({eu}) != {pname}. Run: split-upgrade {slug}");
                 }
-                break;
+                continue;
             }
-            if fnm == "nemirtingasgalaxyemu.json" {
+            if fnm == "nemirtingasgalaxyemu.json" && !checked_gal {
+                checked_gal = true;
                 if let Ok(raw) = fs::read_to_string(&p)
                     && let Ok(v) = serde_json::from_str::<Value>(&raw)
                     && let Some(gu) = v.get("username").and_then(Value::as_str)
@@ -216,7 +220,7 @@ pub(super) fn check_emu_username_mismatch(p_ovl: &Path, pname: &str, slot: usize
                 {
                     println!("  [WARN] P{slot} Galaxy username ({gu}) != {pname}. Run: split-upgrade {slug}");
                 }
-                break;
+                continue;
             }
         }
     }

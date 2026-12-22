@@ -12,7 +12,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -125,12 +125,7 @@ pub fn install_sunshine_app(slug: &str, slot: u8, apps_path: &Path) -> Result<St
         let raw = fs::read(apps_path).map_err(|e| e.to_string())?;
         match serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())? {
             Value::Object(m) => m,
-            _ => {
-                let mut d = Map::new();
-                d.insert("env".into(), Value::Object(Map::new()));
-                d.insert("apps".into(), Value::Array(Vec::new()));
-                d
-            }
+            _ => return Err("apps.json root must be a JSON object.".to_string()),
         }
     } else {
         let mut d = Map::new();
@@ -346,12 +341,29 @@ fn run_mjpeg(bind: &str, port: u16, fps: u32, allow_lan: bool) -> i32 {
     let _ = io::stdout().flush();
 
     let tok_arc = Arc::new(tok);
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    const MAX_PREVIEW_CLIENTS: usize = 16;
     while !STOP_SERVER.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if active_clients.load(Ordering::Acquire) >= MAX_PREVIEW_CLIENTS {
+                    drop(stream);
+                    continue;
+                }
                 let _ = stream.set_nonblocking(false);
                 let t = Arc::clone(&tok_arc);
-                thread::spawn(move || handle_preview_client(stream, &t, fps_c));
+                let cnt = Arc::clone(&active_clients);
+                cnt.fetch_add(1, Ordering::AcqRel);
+                thread::spawn(move || {
+                    struct ClientGuard(Arc<AtomicUsize>);
+                    impl Drop for ClientGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = ClientGuard(cnt);
+                    handle_preview_client(stream, &t, fps_c);
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -790,5 +802,14 @@ mod pipewire_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn install_sunshine_app_rejects_non_object_apps_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("apps.json");
+        fs::write(&apps, "[1, 2, 3]\n").unwrap();
+        assert!(install_sunshine_app("demo", 1, &apps).is_err());
+        assert_eq!(fs::read_to_string(&apps).unwrap(), "[1, 2, 3]\n");
     }
 }

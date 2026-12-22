@@ -64,8 +64,10 @@ pub fn run_chord(slug: &str, sid: &str, hold_sec: f64, event_paths: &[String]) {
                 .iter()
                 .map(|w| PollFd::new(w.dev.as_fd(), PollFlags::POLLIN))
                 .collect();
-            if poll(&mut pfds, timeout).is_err() {
-                break;
+            match poll(&mut pfds, timeout) {
+                Ok(_) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break,
             }
             pfds.iter()
                 .enumerate()

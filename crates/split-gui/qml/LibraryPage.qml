@@ -66,11 +66,15 @@ Item {
 
     onMonitorsChanged: if (selMon > monitors.length) selMon = 0
 
-    function syncControlsFromSelected() {
+    function syncControlsFromSelected(forceReload) {
         const row = lib.selectedRow
-        if (row < 0) return
+        if (row < 0) {
+            lastSlug = ""
+            cfgFps = 0; cfgNoOverlay = false; cfgGbMode = "none"; cfgEosMode = "none"; cfgNetBackend = "none"
+            return
+        }
         const sg = lib.gameModel.slugAt(row)
-        if (sg === lastSlug) { refreshSelectedMeta(sg); return }
+        if (!forceReload && sg === lastSlug) { refreshSelectedMeta(sg); return }
         lastSlug = sg
         selMon = 0
         selPlayers = lib.gameModel.playersAt(row) || 2
@@ -118,6 +122,9 @@ Item {
         target: lib.backend
         function onNativePicked(tok, fp) { if (tok === "lib_scan") lib.handleScanPath(fp) }
         function onNativePickerFallback(tok) { if (tok === "lib_scan") { scanDlg.currentFolder = lib.backend.homeUrl; scanDlg.open() } }
+        function onGameSaved(savedSlug) {
+            if (savedSlug === lib.backend.selectedSlug) lib.syncControlsFromSelected(true)
+        }
     }
     function doLaunch() {
         if (lib.selectedRow < 0) return
@@ -145,9 +152,9 @@ Item {
         grid.positionViewAtIndex(nextIdx, GridView.Contain)
     }
 
-    onSelectedRowChanged: syncControlsFromSelected()
+    onSelectedRowChanged: syncControlsFromSelected(false)
     onVisibleChanged: if (visible && lib.selectedRow >= 0) refreshSelectedMeta(lib.gameModel.slugAt(lib.selectedRow))
-    Component.onCompleted: syncControlsFromSelected()
+    Component.onCompleted: syncControlsFromSelected(true)
 
     RowLayout {
         anchors.fill: parent

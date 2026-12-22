@@ -612,10 +612,16 @@ fn run_supervised(
     cmd.env_clear();
     cmd.envs(env.iter());
 
-    // SAFETY: Closure icinde yalnizca async-signal-safe sigprocmask ve setsid cagrilir.
+    // SAFETY: Closure icinde yalnizca async-signal-safe sigprocmask, signal ve setsid cagrilir.
     unsafe {
         cmd.pre_exec(move || {
             if libc::sigprocmask(libc::SIG_SETMASK, &orig_raw, ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::signal(libc::SIGPIPE, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR {
                 return Err(io::Error::last_os_error());
             }
             if libc::setsid() == -1 {

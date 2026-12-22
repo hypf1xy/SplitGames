@@ -362,14 +362,18 @@ pub fn apply_text_replace_with_encoding(
             .build()
             .map_err(|e| format!("Invalid regex {pattern:?}: {e}"))?;
         let mut buf = String::with_capacity(txt.len().min(64 * 1024));
+        let mut expanded = String::new();
         let mut last = 0usize;
-        for m in re.find_iter(&txt) {
+        for caps in re.captures_iter(&txt) {
+            let m = caps.get(0).expect("full match");
             let seg = &txt[last..m.start()];
-            if buf.len().saturating_add(seg.len()).saturating_add(repl.len()) > max_out {
+            expanded.clear();
+            caps.expand(repl, &mut expanded);
+            if buf.len().saturating_add(seg.len()).saturating_add(expanded.len()) > max_out {
                 return Err("Text patch output exceeds size limit".to_string());
             }
             buf.push_str(seg);
-            buf.push_str(repl);
+            buf.push_str(&expanded);
             last = m.end();
         }
         let tail = &txt[last..];
@@ -434,12 +438,16 @@ struct XPathStep {
     attr_eq: Option<(String, String)>,
 }
 
-fn parse_xpath(xpath: &str) -> Vec<XPathStep> {
+fn parse_xpath(xpath: &str) -> (Vec<XPathStep>, bool) {
     let mut s = xpath.trim();
+    let mut anchored_root = false;
     if let Some(rest) = s.strip_prefix("./") {
         s = rest;
-    } else if s.starts_with('/') {
-        s = s.trim_start_matches('/');
+    } else if s.starts_with("//") {
+        // Preserve leading `//` so the first step gets `descendant = true`
+    } else if let Some(rest) = s.strip_prefix('/') {
+        s = rest;
+        anchored_root = true;
     }
     let mut steps = Vec::new();
     let mut rest = s;
@@ -473,7 +481,7 @@ fn parse_xpath(xpath: &str) -> Vec<XPathStep> {
             attr_eq,
         });
     }
-    steps
+    (steps, anchored_root)
 }
 
 fn step_matches(step: &XPathStep, tag: &str, attrs: &[(String, String)]) -> bool {
@@ -486,14 +494,18 @@ fn step_matches(step: &XPathStep, tag: &str, attrs: &[(String, String)]) -> bool
     true
 }
 
-fn xpath_matches_stack(steps: &[XPathStep], stack: &[(String, Vec<(String, String)>)]) -> bool {
+fn xpath_matches_stack(
+    steps: &[XPathStep],
+    anchored_root: bool,
+    stack: &[(String, Vec<(String, String)>)],
+) -> bool {
     if steps.is_empty() || stack.is_empty() {
         return false;
     }
-    // `/root/child` gibi kok ogeyi iceren tam XPath'leri de destekle; digerlerinde ElementTree uyumu icin stack[1..].
-    let path = if steps.len() >= 2
-        && !steps[0].descendant
-        && step_matches(&steps[0], &stack[0].0, &stack[0].1)
+    let path = if anchored_root
+        || steps[0].descendant
+        || (steps.len() >= 2 && step_matches(&steps[0], &stack[0].0, &stack[0].1))
+        || (stack.len() == 1 && step_matches(&steps[0], &stack[0].0, &stack[0].1))
     {
         stack
     } else if stack.len() > 1 {
@@ -580,8 +592,8 @@ pub fn apply_xml_patch(
         ));
     }
 
-    let steps = parse_xpath(xpath);
-    if steps.len() > MAX_XPATH_STEPS || xpath.matches("//").count() > 6 {
+    let (steps, anchored_root) = parse_xpath(xpath);
+    if steps.is_empty() || steps.len() > MAX_XPATH_STEPS || xpath.matches("//").count() > 6 {
         return Err(format!("XPath exceeds max complexity ({MAX_XPATH_STEPS}): {xpath:?}"));
     }
     let mut reader = Reader::from_str(&xml);
@@ -613,7 +625,7 @@ pub fn apply_xml_patch(
                 if replace_text_depth.is_some_and(|d| stack.len() > d) {
                     continue;
                 }
-                if !patched && xpath_matches_stack(&steps, &stack) {
+                if !patched && xpath_matches_stack(&steps, anchored_root, &stack) {
                     patched = true;
                     if let Some(target_attr) = attr_opt {
                         let mut ne = BytesStart::new(tag);
@@ -658,7 +670,7 @@ pub fn apply_xml_patch(
                 let tag = e.name().into_inner().to_string();
                 let attrs = collect_attrs(&e)?;
                 stack.push((tag.clone(), attrs.clone()));
-                let matched = !patched && xpath_matches_stack(&steps, &stack);
+                let matched = !patched && xpath_matches_stack(&steps, anchored_root, &stack);
                 if matched {
                     patched = true;
                     if let Some(target_attr) = attr_opt {
@@ -1256,5 +1268,25 @@ k=1
         assert!(copy_regular_capped(&src, &dst, 4).is_err());
         copy_regular_capped(&src, &dst, 64).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn regex_capture_groups_and_xpath_root_descendant_work() {
+        let td = tempfile::tempdir().unwrap();
+        let tf = td.path().join("cap.txt");
+        std::fs::write(&tf, "Width=800\nHeight=600\n").unwrap();
+        apply_text_replace(&tf, r"(Width)=([0-9]+)", "$1=1280 (was $2)", true).unwrap();
+        let txt = std::fs::read_to_string(&tf).unwrap();
+        assert!(txt.contains("Width=1280 (was 800)"), "got: {txt}");
+
+        let xf = td.path().join("root.xml");
+        std::fs::write(&xf, "<root><a><deep>old</deep></a></root>").unwrap();
+        apply_xml_patch(&xf, "//deep", "new", None).unwrap();
+        assert!(std::fs::read_to_string(&xf).unwrap().contains("<deep>new</deep>"));
+
+        let xf2 = td.path().join("single.xml");
+        std::fs::write(&xf2, "<root>old</root>").unwrap();
+        apply_xml_patch(&xf2, "/root", "new", None).unwrap();
+        assert!(std::fs::read_to_string(&xf2).unwrap().contains("<root>new</root>"));
     }
 }

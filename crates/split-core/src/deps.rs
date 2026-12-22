@@ -9,10 +9,11 @@ use crate::sysutil::{
 use crate::upgrade::upgrade_goldberg_source;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 
 const MAX_DEP_BYTES: usize = 512 * 1024 * 1024; // 512 MiB cap for Goldberg/BepInEx archives
 
@@ -70,9 +71,26 @@ fn check_all() -> serde_json::Value {
 }
 
 fn install_target(archive: &Path, dest_kind: &str, expected_sha: &str) -> Result<(), String> {
-    if !expected_sha.trim().is_empty() {
-        let bytes = fs::read(archive).map_err(|e| e.to_string())?;
-        if !sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha.trim()) {
+    let sha_want = expected_sha.trim().to_ascii_lowercase();
+    if !sha_want.is_empty() {
+        if sha_want.len() != 64 || !sha_want.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid --sha256 value: expected 64 hex characters.".into());
+        }
+        let meta = fs::metadata(archive).map_err(|e| e.to_string())?;
+        if meta.len() > MAX_DEP_BYTES as u64 {
+            return Err(format!("Archive exceeds {MAX_DEP_BYTES} byte limit."));
+        }
+        let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+        fs::File::open(archive)
+            .map_err(|e| e.to_string())?
+            .take((MAX_DEP_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_DEP_BYTES {
+            return Err(format!("Archive exceeds {MAX_DEP_BYTES} byte limit."));
+        }
+        let got = sha256_hex(&bytes);
+        if !bool::from(got.as_bytes().ct_eq(sha_want.as_bytes())) {
             return Err("SHA256 mismatch.".into());
         }
     }
@@ -95,10 +113,33 @@ fn install_target(archive: &Path, dest_kind: &str, expected_sha: &str) -> Result
         .tempdir_in(&tools_dir)
         .map_err(|e| e.to_string())?;
     safe_extract_archive(archive, stage.path())?;
-    if target != tools_dir && target.is_dir() {
-        let _ = fs::remove_dir_all(&target);
+    if target == tools_dir {
+        copy_dir_recursive_symlinks(stage.path(), &target).map_err(|e| e.to_string())?;
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o755));
+        }
+        let mut had_old = false;
+        let bak_td = tempfile::Builder::new()
+            .prefix(".sg_dep_bak_")
+            .tempdir_in(&tools_dir)
+            .map_err(|e| e.to_string())?;
+        let bak_dir = bak_td.path().join("prev");
+        if target.exists() {
+            fs::rename(&target, &bak_dir).map_err(|e| e.to_string())?;
+            had_old = true;
+        }
+        let stage_path = stage.path().to_path_buf();
+        if let Err(e) = fs::rename(&stage_path, &target) {
+            if had_old && bak_dir.exists() && !target.exists() {
+                let _ = fs::rename(&bak_dir, &target);
+            }
+            return Err(e.to_string());
+        }
+        let _ = stage.keep();
     }
-    copy_dir_recursive_symlinks(stage.path(), &target).map_err(|e| e.to_string())?;
     println!("[split-deps] Installed {dest_kind} -> {}", target.display());
     Ok(())
 }
@@ -114,6 +155,50 @@ fn expand_user(p: &str) -> PathBuf {
     }
 }
 
+fn parse_dep_opts(args: &[String], allow_pos_file: bool) -> Result<BTreeMap<String, String>, String> {
+    let mut opts = BTreeMap::new();
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(rest) = a.strip_prefix("--") {
+            let (k, v) = if let Some((kk, vv)) = rest.split_once('=') {
+                i += 1;
+                (kk, vv.to_string())
+            } else {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("Missing value after --{rest}"));
+                };
+                if val.starts_with("--") {
+                    return Err(format!("Missing value after --{rest}"));
+                }
+                i += 2;
+                (rest, val.clone())
+            };
+            if !matches!(k, "url" | "dest" | "sha256" | "file" | "repo") {
+                return Err(format!("Unknown flag: --{k}"));
+            }
+            if opts.contains_key(k) {
+                return Err(format!("Duplicate flag: --{k}"));
+            }
+            if v.trim().is_empty() {
+                return Err(format!("Empty value for --{k}"));
+            }
+            opts.insert(k.to_string(), v);
+        } else if allow_pos_file && i == 1 && !opts.contains_key("file") {
+            opts.insert("file".to_string(), a.to_string());
+            i += 1;
+        } else {
+            return Err(format!("Unexpected argument: {a}"));
+        }
+    }
+    Ok(opts)
+}
+
+fn is_zip_url(url: &str) -> bool {
+    let path_part = url.split(['?', '#']).next().unwrap_or(url);
+    path_part.to_ascii_lowercase().ends_with(".zip")
+}
+
 pub fn cli_main(args: &[String]) -> i32 {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
@@ -126,18 +211,13 @@ pub fn cli_main(args: &[String]) -> i32 {
         println!("{}", serde_json::to_string_pretty(&check_all()).unwrap_or_default());
         return 0;
     }
-    let mut opts = BTreeMap::new();
-    let mut i = 1;
-    while i < args.len() {
-        if let Some(k) = args[i].strip_prefix("--")
-            && i + 1 < args.len()
-        {
-            opts.insert(k.to_string(), args[i + 1].clone());
-            i += 2;
-        } else {
-            i += 1;
+    let opts = match parse_dep_opts(args, cmd == "--install-file") {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return 1;
         }
-    }
+    };
     match cmd {
         "--install-archive" => {
             let url = opts.get("url").map(String::as_str).unwrap_or("");
@@ -153,7 +233,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let suf = if url.to_lowercase().ends_with(".zip") {
+            let suf = if is_zip_url(url) {
                 ".zip"
             } else {
                 ".tar.gz"
@@ -178,15 +258,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             }
         }
         "--install-file" => {
-            let raw_fp = opts
-                .get("file")
-                .cloned()
-                .or_else(|| {
-                    args.get(1)
-                        .filter(|a| !a.starts_with("--"))
-                        .cloned()
-                })
-                .unwrap_or_default();
+            let raw_fp = opts.get("file").cloned().unwrap_or_default();
             let fp = expand_user(&raw_fp);
             let Some(dest) = opts.get("dest") else {
                 return 1;
@@ -220,5 +292,21 @@ pub fn cli_main(args: &[String]) -> i32 {
             0
         }
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dep_opts_reject_missing_sha256_and_zip_query_is_detected() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(parse_dep_opts(&s(&["--install-archive", "--url", "https://x/a.zip", "--dest", "tools", "--sha256"]), false).is_err());
+        assert!(parse_dep_opts(&s(&["--install-archive", "--url", "https://x/a.zip", "--sha256", "--dest", "tools"]), false).is_err());
+        assert!(parse_dep_opts(&s(&["--install-archive", "--bogus", "1"]), false).is_err());
+        assert!(parse_dep_opts(&s(&["--install-file", "/tmp/a.zip", "--dest", "bepinex_x64"]), true).is_ok());
+        assert!(is_zip_url("https://example.com/BepInEx.zip?download=1#top"));
+        assert!(!is_zip_url("https://example.com/archive.tar.gz?file=a.zip"));
     }
 }

@@ -87,7 +87,10 @@ Window {
 
     function applyPageSwitch(idx) {
         root.pageIndex = idx
-        if (idx === 1 && String(appBackend.selectedSlug).length > 0 && editorPage.slug !== appBackend.selectedSlug) editorPage.loadGame(appBackend.selectedSlug)
+        if (idx === 1) {
+            if (String(appBackend.selectedSlug).length > 0 && editorPage.slug !== appBackend.selectedSlug) editorPage.loadGame(appBackend.selectedSlug)
+            else if (String(appBackend.selectedSlug).length === 0) { editorPage.slug = ""; editorPage.rawObj = ({}); editorPage.jsonDirty = false; editorPage.loadedSnap = "" }
+        }
         else if (idx === 2) { appBackend.refreshManagerData(); mgrPage.refreshPlugins() }
         else if (idx === 4) appBackend.refreshRelayStats()
         else if (idx === 5 && !settingsPage.hasUnsavedChanges()) settingsPage.loadFromJson(appBackend.uiCfgJson)
@@ -201,7 +204,14 @@ Window {
         function onPadNavAction(action) { if (!appBackend.anySessionRunning && root.pageIndex === 0 && root.active) libPage.handlePadNav(action) }
         function onAnySessionRunningChanged() { root.syncGamepad() }
         function onUiCfgJsonChanged() { if (!settingsPage.hasUnsavedChanges()) settingsPage.loadFromJson(appBackend.uiCfgJson) }
-        function onGamesModelUpdated() { sharedGameModel.syncFromStore(); libPage.syncFiltered(); if (root.pageIndex === 6) fixesPage.refresh() }
+        function onGamesModelUpdated() {
+            sharedGameModel.syncFromStore()
+            libPage.syncFiltered()
+            if (editorPage.slug && sharedGameModel.indexOfSlug(editorPage.slug) < 0) {
+                editorPage.slug = ""; editorPage.rawObj = ({}); editorPage.jsonDirty = false; editorPage.loadedSnap = ""
+            }
+            if (root.pageIndex === 6) fixesPage.refresh()
+        }
         function onPadsModelUpdated() { sharedPadModel.syncFromStore() }
         function onProfilesModelUpdated() { sharedProfileModel.syncFromStore() }
     }

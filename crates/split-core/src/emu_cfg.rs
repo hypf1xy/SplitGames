@@ -7,21 +7,35 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Minimal ordered INI model preserving case and writing `key=value` with no spaces around `=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IniEntry {
+    Kv(String, String),
+    Raw(String),
+}
+
+/// Minimal ordered INI model preserving comments, blank lines, preamble lines, and key order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OrderedIni {
-    pub(crate) sections: Vec<(String, Vec<(String, String)>)>,
+    pub(crate) preamble: Vec<IniEntry>,
+    pub(crate) sections: Vec<(String, Vec<IniEntry>)>,
 }
 
 impl OrderedIni {
     pub(crate) fn parse(text: &str) -> Self {
         let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut preamble: Vec<IniEntry> = Vec::new();
+        let mut sections: Vec<(String, Vec<IniEntry>)> = Vec::new();
         let mut cur_idx: Option<usize> = None;
 
         for raw in stripped.lines() {
             let st = raw.trim();
             if st.is_empty() || st.starts_with('#') || st.starts_with(';') {
+                let entry = IniEntry::Raw(raw.to_string());
+                if let Some(idx) = cur_idx {
+                    sections[idx].1.push(entry);
+                } else {
+                    preamble.push(entry);
+                }
                 continue;
             }
             if st.starts_with('[') && st.ends_with(']') && st.len() >= 2 {
@@ -34,51 +48,89 @@ impl OrderedIni {
                 }
                 continue;
             }
-            if let Some(idx) = cur_idx
-                && let Some((k, v)) = st.split_once('=')
-            {
+            if let Some((k, v)) = st.split_once('=') {
                 let key = k.trim().to_string();
                 let val = v.trim().to_string();
-                let kvs = &mut sections[idx].1;
-                if let Some(pair) = kvs.iter_mut().find(|(ek, _)| ek == &key) {
-                    pair.1 = val;
+                let entries = if let Some(idx) = cur_idx {
+                    &mut sections[idx].1
                 } else {
-                    kvs.push((key, val));
+                    &mut preamble
+                };
+                if let Some(IniEntry::Kv(_, ev)) = entries
+                    .iter_mut()
+                    .find(|e| matches!(e, IniEntry::Kv(ek, _) if ek == &key))
+                {
+                    *ev = val;
+                } else {
+                    entries.push(IniEntry::Kv(key, val));
+                }
+            } else {
+                let entry = IniEntry::Raw(raw.to_string());
+                if let Some(idx) = cur_idx {
+                    sections[idx].1.push(entry);
+                } else {
+                    preamble.push(entry);
                 }
             }
         }
-        Self { sections }
+        Self { preamble, sections }
     }
 
     pub(crate) fn set(&mut self, section: &str, key: &str, value: &str) {
-        let idx = if let Some(pos) = self.sections.iter().position(|(s, _)| s == section) {
-            pos
+        let entries = if section.is_empty() {
+            &mut self.preamble
         } else {
-            self.sections.push((section.to_string(), Vec::new()));
-            self.sections.len() - 1
+            let idx = if let Some(pos) = self.sections.iter().position(|(s, _)| s == section) {
+                pos
+            } else {
+                self.sections.push((section.to_string(), Vec::new()));
+                self.sections.len() - 1
+            };
+            &mut self.sections[idx].1
         };
-        let kvs = &mut self.sections[idx].1;
-        if let Some(pair) = kvs.iter_mut().find(|(ek, _)| ek == key) {
-            pair.1 = value.to_string();
+        if let Some(IniEntry::Kv(_, ev)) = entries
+            .iter_mut()
+            .find(|e| matches!(e, IniEntry::Kv(ek, _) if ek == key))
+        {
+            *ev = value.to_string();
         } else {
-            kvs.push((key.to_string(), value.to_string()));
+            let mut insert_at = entries.len();
+            while insert_at > 0 && matches!(&entries[insert_at - 1], IniEntry::Raw(s) if s.trim().is_empty()) {
+                insert_at -= 1;
+            }
+            entries.insert(insert_at, IniEntry::Kv(key.to_string(), value.to_string()));
         }
     }
 
     pub(crate) fn render(&self) -> String {
         let mut lines = Vec::new();
-        for (sec, kvs) in &self.sections {
-            lines.push(format!("[{sec}]"));
-            for (k, v) in kvs {
-                lines.push(format!("{k}={v}"));
+        for ent in &self.preamble {
+            match ent {
+                IniEntry::Kv(k, v) => lines.push(format!("{k}={v}")),
+                IniEntry::Raw(r) => lines.push(r.clone()),
             }
-            lines.push(String::new());
+        }
+        for (i, (sec, kvs)) in self.sections.iter().enumerate() {
+            if (i > 0 || !self.preamble.is_empty())
+                && !lines.last().is_some_and(|l| l.is_empty())
+            {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{sec}]"));
+            for ent in kvs {
+                match ent {
+                    IniEntry::Kv(k, v) => lines.push(format!("{k}={v}")),
+                    IniEntry::Raw(r) => lines.push(r.clone()),
+                }
+            }
         }
         let mut out = lines.join("\n");
         while out.ends_with('\n') {
             out.pop();
         }
-        out.push('\n');
+        if !out.is_empty() {
+            out.push('\n');
+        }
         out
     }
 
@@ -86,8 +138,10 @@ impl OrderedIni {
         let mut root = Map::new();
         for (sec, kvs) in &self.sections {
             let mut smap = Map::new();
-            for (k, v) in kvs {
-                smap.insert(k.clone(), Value::String(v.clone()));
+            for ent in kvs {
+                if let IniEntry::Kv(k, v) = ent {
+                    smap.insert(k.clone(), Value::String(v.clone()));
+                }
             }
             root.insert(sec.clone(), Value::Object(smap));
         }
@@ -563,5 +617,18 @@ mod tests {
         assert!(valid_hex32("0123456789abcdef0123456789ABCDEF"));
         assert!(!valid_hex32("012345"));
         assert!(!valid_hex32("0123456789abcdef0123456789abcdeg"));
+    }
+
+    #[test]
+    fn ordered_ini_preserves_comments_blank_lines_and_preamble() {
+        let src = "; header comment\nroot_key=1\n\n[Video]\n# res comment\nWidth=800\n";
+        let mut ini = OrderedIni::parse(src);
+        ini.set("Video", "Width", "1280");
+        ini.set("", "root_key", "2");
+        let rendered = ini.render();
+        assert_eq!(
+            rendered,
+            "; header comment\nroot_key=2\n\n[Video]\n# res comment\nWidth=1280\n"
+        );
     }
 }

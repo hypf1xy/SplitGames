@@ -3,7 +3,7 @@
 use crate::register::sanitize_desktop_title;
 use crate::status::{dir_size, fmt_size};
 use crate::stop;
-use crate::sysutil::{base_dir, home_dir, read_mounts, realpath_lenient, split_run_dir, valid_slug, which};
+use crate::sysutil::{active_mounts_under, base_dir, home_dir, realpath_lenient, split_run_dir, valid_slug, which};
 use regex::Regex;
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -132,13 +132,7 @@ pub fn cli_main(args: &[String]) -> i32 {
         eprintln!("[split-remove] WARN: stop returned exit code {stop_rc} for {slug}");
     }
 
-    let tmp_str = tmp_slug.to_string_lossy().into_owned();
-    let mnt_pref = format!("{tmp_str}/");
-    let still_mnt: Vec<String> = read_mounts()
-        .into_iter()
-        .map(|(mp, _)| mp)
-        .filter(|mp| mp == &tmp_str || mp.starts_with(&mnt_pref))
-        .collect();
+    let still_mnt = active_mounts_under(&tmp_slug);
     if !still_mnt.is_empty() {
         println!("ERROR: Active mount remains; removal aborted: {still_mnt:?}");
         return 1;

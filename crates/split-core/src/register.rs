@@ -117,7 +117,8 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
         .unwrap_or(slug);
     let title = format!("{gname} (Split-Screen)");
     let lslug = format!("{slug}-split-screen");
-    let icon = find_icon_for_slug(&home, slug, cfg.get("lutris_slug").and_then(Value::as_str));
+    let icon = find_icon_for_slug(&home, slug, cfg.get("lutris_slug").and_then(Value::as_str))
+        .replace(['\r', '\n', '\0'], " ");
 
     let db_path = home.join(".local/share/lutris/pga.db");
     let games_dir = home.join(".local/share/lutris/games");
@@ -160,10 +161,10 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
     let tile_bin = home.join(".local/bin/split-tile");
     let q_slug = shlex_quote(slug);
 
+    let run_exe_yaml = yaml_single_quote(&run_bin.display().to_string());
     let yml_path = games_dir.join(format!("{cfgname}.yml"));
     let yml = format!(
-        "game:\n  args: {q_slug} --wait\n  exe: {}\nsystem:\n  disable_runtime: true\n  gamemode: false\n  mangohud: false\n",
-        run_bin.display()
+        "game:\n  args: {q_slug} --wait\n  exe: {run_exe_yaml}\nsystem:\n  disable_runtime: true\n  gamemode: false\n  mangohud: false\n"
     );
     write_atomic(&yml_path, yml.as_bytes(), 0o644).map_err(|e| e.to_string())?;
 
@@ -284,6 +285,11 @@ pub fn cli_main(args: &[String]) -> i32 {
     }
 }
 
+fn yaml_single_quote(s: &str) -> String {
+    let cleaned = s.replace(['\r', '\n', '\0'], "");
+    format!("'{}'", cleaned.replace('\'', "''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +299,9 @@ mod tests {
         assert_eq!(sanitize_desktop_title("A/B: C..D\n"), "A_B: C_D_");
         assert_eq!(shlex_quote("dead-island-2"), "dead-island-2");
         assert_eq!(shlex_quote("a b'c"), "'a b'\"'\"'c'");
+        assert_eq!(
+            yaml_single_quote("/home/user's game/bin\n/split-run"),
+            "'/home/user''s game/bin/split-run'"
+        );
     }
 }

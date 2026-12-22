@@ -50,7 +50,7 @@ pub fn socket_path(paths: &SplitPaths) -> PathBuf {
     {
         return run_user.join("split-gui.sock");
     }
-    PathBuf::from(format!("/tmp/split-gui-{uid}.sock"))
+    PathBuf::from(format!("/tmp/split-gui-{uid}/split-gui.sock"))
 }
 
 pub fn try_notify_existing(sock: &Path) -> bool {
@@ -64,6 +64,9 @@ pub fn try_notify_existing(sock: &Path) -> bool {
     let Ok(mut stream) = UnixStream::connect(sock) else {
         return false;
     };
+    if !peer_uid_matches(&stream, my_uid) {
+        return false;
+    }
     let _ = stream.write_all(b"show");
     let _ = stream.flush();
     true
@@ -87,18 +90,26 @@ impl Drop for IpcGuard {
 }
 
 pub fn spawn_server(sock: PathBuf, qt_thread: CxxQtThread<qobject::SplitApp>) -> Option<IpcGuard> {
+    use std::os::unix::fs::DirBuilderExt;
     let my_uid = current_uid();
     if let Some(parent) = sock.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).ok()?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .ok()?;
         let pmeta = fs::symlink_metadata(parent).ok()?;
-        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+        if pmeta.file_type().is_symlink()
+            || !pmeta.file_type().is_dir()
+            || pmeta.uid() != my_uid
+            || (pmeta.mode() & 0o1000) != 0
+        {
             return None;
         }
-        let is_sticky = (pmeta.mode() & 0o1000) != 0;
-        if pmeta.uid() == my_uid && !is_sticky {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if (pmeta.mode() & 0o777) != 0o700 {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).ok()?;
         }
     }
     if let Ok(meta) = fs::symlink_metadata(&sock) {

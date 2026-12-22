@@ -109,17 +109,40 @@ fn handle_client(mut stream: UnixStream, peers: PeerMap, stop: Arc<AtomicBool>) 
                     if frame.slot_id == 0 || frame.slot_id > MAX_SLOTS {
                         break;
                     }
+                    let vip = if frame.dst_ipv4 == [0, 0, 0, 0] {
+                        default_virtual_ip(frame.slot_id)
+                    } else if frame.dst_ipv4 == default_virtual_ip(frame.slot_id) {
+                        frame.dst_ipv4
+                    } else {
+                        break;
+                    };
                     let Ok(cloned) = stream.try_clone() else {
                         break;
                     };
-                    let vip = if frame.dst_ipv4 == [0, 0, 0, 0] {
-                        default_virtual_ip(frame.slot_id)
-                    } else {
-                        frame.dst_ipv4
-                    };
                     let writer = Arc::new(Mutex::new(cloned));
+                    let mut conflict = false;
+                    if let Ok(mut guard) = peers.lock() {
+                        if let Some(existing) = guard.get(&frame.slot_id)
+                            && registered
+                                .as_ref()
+                                .is_none_or(|(id, w)| *id != frame.slot_id || !Arc::ptr_eq(&existing.writer, w))
+                        {
+                            conflict = true;
+                        } else {
+                            guard.insert(
+                                frame.slot_id,
+                                PeerEntry {
+                                    virtual_ip: vip,
+                                    writer: Arc::clone(&writer),
+                                },
+                            );
+                        }
+                    }
+                    if conflict {
+                        break;
+                    }
                     if let Some((old_id, old_writer)) =
-                        registered.replace((frame.slot_id, Arc::clone(&writer)))
+                        registered.replace((frame.slot_id, writer))
                         && old_id != frame.slot_id
                         && let Ok(mut guard) = peers.lock()
                         && guard
@@ -127,15 +150,6 @@ fn handle_client(mut stream: UnixStream, peers: PeerMap, stop: Arc<AtomicBool>) 
                             .is_some_and(|p| Arc::ptr_eq(&p.writer, &old_writer))
                     {
                         guard.remove(&old_id);
-                    }
-                    if let Ok(mut guard) = peers.lock() {
-                        guard.insert(
-                            frame.slot_id,
-                            PeerEntry {
-                                virtual_ip: vip,
-                                writer,
-                            },
-                        );
                     }
                 }
                 MsgType::UdpBroadcast | MsgType::UdpUnicast | MsgType::Heartbeat => {
@@ -163,6 +177,21 @@ fn handle_client(mut stream: UnixStream, peers: PeerMap, stop: Arc<AtomicBool>) 
     }
 }
 
+fn current_euid() -> u32 {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:")
+                && let Some(euid_str) = rest.split_whitespace().nth(1)
+                && let Ok(uid) = euid_str.parse::<u32>()
+            {
+                return uid;
+            }
+        }
+    }
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX)
+}
+
 pub struct UserspaceRelayBroker {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
@@ -178,17 +207,23 @@ impl UserspaceRelayBroker {
             ));
         }
         use std::os::unix::fs::MetadataExt;
-        let my_uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX);
+        let my_uid = current_euid();
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
             let pmeta = fs::symlink_metadata(parent)?;
             if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
                 return Err(BrokerError::InvalidSocketPath(parent.display().to_string()));
             }
-            let is_shared = (pmeta.mode() & 0o1002) != 0;
-            if !is_shared && pmeta.uid() == my_uid {
+            if pmeta.uid() != my_uid || (pmeta.mode() & 0o1000) != 0 {
+                return Err(BrokerError::InvalidSocketPath(parent.display().to_string()));
+            }
+            if (pmeta.mode() & 0o777) != 0o700 {
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
             }
         }
@@ -364,5 +399,68 @@ mod tests {
             UserspaceRelayBroker::spawn(&regular),
             Err(BrokerError::NotASocket(_))
         ));
+
+        let _ = fs::remove_file("/tmp/split-broker-world.sock");
+        assert!(matches!(
+            UserspaceRelayBroker::spawn(Path::new("/tmp/split-broker-world.sock")),
+            Err(BrokerError::InvalidSocketPath(_))
+        ));
+    }
+
+    #[test]
+    fn refuses_slot_hijack_and_foreign_virtual_ip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock = tmp.path().join("lan.sock");
+        let broker = UserspaceRelayBroker::spawn(&sock).expect("spawn");
+
+        let mut c1 = connect_and_register(&sock, 1);
+        thread::sleep(Duration::from_millis(40));
+
+        // Attacker attempts to take over occupied slot 1
+        let hijack = connect_and_register(&sock, 1);
+        thread::sleep(Duration::from_millis(40));
+        let mut c2 = connect_and_register(&sock, 2);
+        thread::sleep(Duration::from_millis(40));
+
+        let bc = RelayFrame {
+            msg_type: MsgType::UdpBroadcast,
+            slot_id: 1,
+            dst_ipv4: [255, 255, 255, 255],
+            dst_port: 47584,
+            src_port: 47584,
+            payload: b"legit".to_vec(),
+        };
+        write_frame(&mut c1, &bc).expect("legit c1 still owns slot 1");
+        let got = read_frame(&mut c2).expect("read2").expect("frame2");
+        assert_eq!(got.payload, b"legit");
+        drop(hijack);
+
+        // Spoofed virtual IP outside 10.200.1.<slot_id> must be rejected
+        let mut spoof = UnixStream::connect(&sock).expect("connect");
+        write_frame(
+            &mut spoof,
+            &RelayFrame {
+                msg_type: MsgType::RegisterSlot,
+                slot_id: 3,
+                dst_ipv4: [10, 200, 1, 2],
+                dst_port: 0,
+                src_port: 0,
+                payload: Vec::new(),
+            },
+        )
+        .expect("send spoof reg");
+        thread::sleep(Duration::from_millis(40));
+        write_frame(&mut c1, &RelayFrame {
+            msg_type: MsgType::UdpUnicast,
+            slot_id: 1,
+            dst_ipv4: [10, 200, 1, 2],
+            dst_port: 47585,
+            src_port: 47586,
+            payload: b"only-c2".to_vec(),
+        }).expect("send uc");
+        let u2 = read_frame(&mut c2).expect("c2 intact").expect("frame");
+        assert_eq!(u2.payload, b"only-c2");
+
+        broker.shutdown();
     }
 }

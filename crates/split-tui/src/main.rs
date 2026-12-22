@@ -123,31 +123,44 @@ impl App {
                 } else {
                     self.sel = 0;
                 }
+                self.sync_from_selected();
                 self.msg = "Refreshed.".to_string();
             }
             KeyCode::Char('t') => {
-                let _ = Command::new(bin_path(&self.paths, "split-tile"))
+                self.msg = match Command::new(bin_path(&self.paths, "split-tile"))
                     .arg("swap")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status();
-                self.msg = "Screen swap sent.".to_string();
+                    .status()
+                {
+                    Ok(s) if s.success() => "Screen swap sent.".to_string(),
+                    Ok(s) => format!("Screen swap failed (rc={}).", s.code().unwrap_or(1)),
+                    Err(e) => format!("Screen swap error: {e}"),
+                };
             }
             KeyCode::Char('X') => {
-                let _ = Command::new(bin_path(&self.paths, "split-stop"))
+                self.msg = match Command::new(bin_path(&self.paths, "split-stop"))
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status();
-                self.msg = "Stopped all.".to_string();
+                    .status()
+                {
+                    Ok(s) if s.success() => "Stopped all.".to_string(),
+                    Ok(s) => format!("Stop all failed (rc={}).", s.code().unwrap_or(1)),
+                    Err(e) => format!("Stop all error: {e}"),
+                };
             }
             KeyCode::Char('x') if !self.games.is_empty() => {
                 let sg = self.games[self.sel].0.clone();
-                let _ = Command::new(bin_path(&self.paths, "split-stop"))
+                self.msg = match Command::new(bin_path(&self.paths, "split-stop"))
                     .arg(&sg)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status();
-                self.msg = format!("Stopped {sg}.");
+                    .status()
+                {
+                    Ok(s) if s.success() => format!("Stopped {sg}."),
+                    Ok(s) => format!("Stop {sg} failed (rc={}).", s.code().unwrap_or(1)),
+                    Err(e) => format!("Stop {sg} error: {e}"),
+                };
             }
             KeyCode::Enter | KeyCode::Char('l') if !self.games.is_empty() => {
                 let sg = self.games[self.sel].0.clone();
@@ -303,4 +316,79 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "split-tui-test-{}-{}",
+                std::process::id(),
+                n
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn refresh_resyncs_selected_game_config_and_stop_reports_error() {
+        let td = TestDir::new();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        fs::create_dir_all(paths.games_dir()).unwrap();
+        fs::write(
+            paths.game_json("demo"),
+            r#"{"name":"Demo","players":2,"vertical_2p":true,"netns":false}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(paths.clone());
+        assert_eq!(app.players, 2);
+        assert!(app.vertical);
+        assert!(!app.netns);
+
+        fs::write(
+            paths.game_json("demo"),
+            r#"{"name":"Demo","players":4,"vertical_2p":false,"netns":true}"#,
+        )
+        .unwrap();
+        app.handle_key(KeyCode::Char('r'));
+        assert_eq!(app.players, 4);
+        assert!(!app.vertical);
+        assert!(app.netns);
+
+        let bad_paths = SplitPaths::from_roots(
+            td.path().join("nobin"),
+            td.path(),
+            td.path(),
+            td.path(),
+        );
+        app.paths = bad_paths.clone();
+        let fake_bin = bad_paths.bin_dir().join("split-stop");
+        fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
+        fs::write(&fake_bin, "#!/bin/sh\nexit 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        app.handle_key(KeyCode::Char('X'));
+        assert!(app.msg.contains("failed (rc=2)"), "got: {}", app.msg);
+    }
 }

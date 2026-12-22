@@ -447,6 +447,8 @@ pub struct SplitAppRust {
     status_busy: bool,
     relay_busy: bool,
     launch_guard_until: Option<Instant>,
+    last_gp_ui: (bool, bool, i32, bool, bool),
+    last_gp_sent: Option<(bool, bool, bool, Vec<String>)>,
     assign_picked: Vec<usize>,
     active_counter: Arc<AtomicI32>,
     quitting: Arc<AtomicBool>,
@@ -533,6 +535,8 @@ impl Default for SplitAppRust {
             status_busy: false,
             relay_busy: false,
             launch_guard_until: None,
+            last_gp_ui: (false, false, 0, true, true),
+            last_gp_sent: None,
             assign_picked: Vec::new(),
             active_counter: Arc::new(AtomicI32::new(0)),
             quitting: Arc::new(AtomicBool::new(false)),
@@ -657,7 +661,7 @@ impl qobject::SplitApp {
         let runners = list_proton_runners(&paths);
         let cur_slug = self.selected_slug().to_string();
         let chosen = if games.iter().any(|(s, _)| s == &cur_slug) {
-            cur_slug
+            cur_slug.clone()
         } else {
             games.first().map(|(s, _)| s.clone()).unwrap_or_default()
         };
@@ -691,16 +695,20 @@ impl qobject::SplitApp {
             .set_runners_json(QString::from(runners_json.as_str()));
         self.as_mut().rebuild_games_json();
         if !chosen.is_empty() {
+            let same_selected = chosen == cur_slug;
             self.as_mut().select_game(&QString::from(chosen.as_str()));
-            if !keep_order.is_empty() {
+            if same_selected && !keep_order.is_empty() {
                 self.as_mut().rust_mut().pad_order = keep_order;
             }
             let (p, v, f) = self.current_game_defaults();
             self.as_mut().update_preview(p, v, f);
         } else {
+            self.as_mut().rust_mut().pad_order.clear();
             self.as_mut().set_selected_slug(QString::default());
             self.as_mut().set_preview_slots_json(QString::from("[]"));
             self.as_mut().set_pad_map_text(QString::from("-"));
+            self.as_mut().update_selected_state();
+            self.as_mut().refresh_log_sources();
         }
         self.as_mut().poll_status();
         self.as_mut().refresh_manager_data();
@@ -801,6 +809,7 @@ impl qobject::SplitApp {
         self.as_mut().set_any_session_running(any_run);
         self.as_mut().rebuild_games_json();
         self.as_mut().update_selected_state();
+        self.as_mut().apply_gamepad_config();
     }
 
     pub fn refresh_relay_stats(mut self: Pin<&mut Self>) {
@@ -887,13 +896,7 @@ impl qobject::SplitApp {
         else {
             return;
         };
-        let def: Vec<i32> = (0..self.rust().pads.len().max(4) as i32).collect();
-        let order = cfg
-            .pads
-            .as_ref()
-            .filter(|l| !l.0.is_empty())
-            .and_then(|l| l.0.iter().map(|s| s.parse::<i32>().ok()).collect())
-            .unwrap_or(def);
+        let order = resolve_pad_order(Some(&cfg), self.rust().pads.len());
         self.as_mut().rust_mut().pad_order = order;
         self.as_mut().set_selected_slug(slug.clone());
         self.as_mut().update_preview(
@@ -1111,6 +1114,7 @@ impl qobject::SplitApp {
             },
         );
         self.as_mut().rust_mut().launch_guard_until = Some(Instant::now() + Duration::from_secs(5));
+        self.as_mut().apply_gamepad_config();
         let p_line = format!("> {}", cmd.join(" "));
         self.as_mut()
             .append_gui_log_line(&QString::from(p_line.as_str()));
@@ -1362,17 +1366,11 @@ impl qobject::SplitApp {
         self.as_mut().set_ui_cfg_json(QString::from(js.as_str()));
     }
 
-    pub fn sync_gamepad(
-        mut self: Pin<&mut Self>,
-        test_on: bool,
-        nav_wanted: bool,
-        page_index: i32,
-        window_active: bool,
-        window_visible: bool,
-    ) {
+    fn apply_gamepad_config(mut self: Pin<&mut Self>) {
         if *self.smoke_mode() {
             return;
         }
+        let (test_on, nav_wanted, page_index, window_active, window_visible) = self.rust().last_gp_ui;
         let guard = self
             .rust()
             .launch_guard_until
@@ -1386,8 +1384,12 @@ impl qobject::SplitApp {
             .iter()
             .filter_map(|p| p.get("event").and_then(Value::as_str).map(str::to_string))
             .collect();
-        if let Some(gp) = &self.rust().gp_handle {
-            gp.configure(eff_test, eff_nav, paused, paths);
+        let next_sent = (eff_test, eff_nav, paused, paths.clone());
+        if self.rust().last_gp_sent.as_ref() != Some(&next_sent) {
+            if let Some(gp) = &self.rust().gp_handle {
+                gp.configure(eff_test, eff_nav, paused, paths);
+            }
+            self.as_mut().rust_mut().last_gp_sent = Some(next_sent);
         }
         if !eff_test && !test_on && !*self.assign_mode() {
             self.as_mut().set_pad_test_text(QString::from(
@@ -1395,6 +1397,19 @@ impl qobject::SplitApp {
             ));
             self.as_mut().set_pad_test_level(0);
         }
+    }
+
+    pub fn sync_gamepad(
+        mut self: Pin<&mut Self>,
+        test_on: bool,
+        nav_wanted: bool,
+        page_index: i32,
+        window_active: bool,
+        window_visible: bool,
+    ) {
+        self.as_mut().rust_mut().last_gp_ui =
+            (test_on, nav_wanted, page_index, window_active, window_visible);
+        self.as_mut().apply_gamepad_config();
     }
 
     pub(crate) fn on_pad_event(
@@ -1545,51 +1560,14 @@ impl qobject::SplitApp {
             return;
         };
         let sg = self.selected_slug().to_string();
-        let target = match kind.to_string().as_str() {
-            "base" => paths.split_root(),
-            "run" => paths.run_dir(),
-            "handlers" => {
-                let d = paths.handlers_dir();
-                let _ = fs::create_dir_all(&d);
-                d
-            }
-            "recipes" => {
-                let d = paths.split_root().join("recipes");
-                let _ = fs::create_dir_all(&d);
-                d
-            }
-            "ui_json" => {
-                let _ = fs::create_dir_all(paths.gui_config_dir());
-                let f = paths.ui_json();
-                if f.exists() {
-                    f
-                } else {
-                    paths.gui_config_dir()
-                }
-            }
-            "saves" => {
-                let prof = self
-                    .rust()
-                    .games
-                    .iter()
-                    .find(|(s, _)| s == &sg)
-                    .and_then(|(_, c)| c.profiles.as_ref())
-                    .and_then(|p| p.first())
-                    .map(String::as_str)
-                    .unwrap_or("Player1");
-                let gs = paths.profiles_dir().join(prof).join("gamesaves").join(&sg);
-                if gs.is_dir() {
-                    gs
-                } else {
-                    paths.profiles_dir().join(prof)
-                }
-            }
-            "overlay" => {
-                let ov = paths.games_dir().join(&sg);
-                if ov.is_dir() { ov } else { paths.games_dir() }
-            }
-            "game_json" => paths.game_json(&sg),
-            _ => return,
+        let Some(target) = resolve_open_folder_target(
+            &paths,
+            &kind.to_string(),
+            &sg,
+            &self.rust().games,
+        ) else {
+            self.set_status_message(QString::from("No valid game selected."));
+            return;
         };
         if target.exists() {
             let _ = qobject::sg_open_local_path(&QString::from(target.to_string_lossy().as_ref()));
@@ -2029,124 +2007,23 @@ impl qobject::SplitApp {
 
     pub fn apply_emu_cfg(&self, slug: &QString, payload_json: &QString) -> QString {
         let sg = slug.to_string();
+        if !valid_slug(&sg) {
+            return QString::from("Invalid game slug.");
+        }
         let Some(paths) = &self.rust().paths else {
             return QString::from("Paths unavailable.");
         };
         let ec = paths.bin_dir().join("split-emu-cfg");
-        if sg.is_empty() || !ec.is_file() {
+        if !ec.is_file() {
             return QString::from("split-emu-cfg not found.");
         }
         let Ok(v) = serde_json::from_str::<Value>(&payload_json.to_string()) else {
             return QString::from("Invalid payload.");
         };
-        let s_or = |k: &str, fb: &str| {
-            v.get(k)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fb)
-                .to_string()
+        let cmds = match build_apply_emu_cfg_cmds(&sg, &v) {
+            Ok(c) => c,
+            Err(e) => return QString::from(e.as_str()),
         };
-        let b_str = |k: &str| {
-            if v.get(k).and_then(Value::as_bool).unwrap_or(false) {
-                "true"
-            } else {
-                "false"
-            }
-        };
-        let mut cmds: Vec<Vec<String>> = Vec::new();
-        if v.get("eos_mode").and_then(Value::as_str) == Some("dll") {
-            cmds.push(vec![
-                "--set-eos".into(),
-                sg.clone(),
-                "--unlock-dlcs".into(),
-                b_str("eos_dlcs").into(),
-                "--voice".into(),
-                b_str("eos_voice").into(),
-                "--language".into(),
-                s_or("eos_lang", "en"),
-                "--appid".into(),
-                s_or("eos_appid", &sg),
-            ]);
-            if let Some(slots) = v.get("slots").and_then(Value::as_array) {
-                for (i, slot) in slots.iter().enumerate() {
-                    let epic = slot
-                        .get("epic")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    let puid = slot
-                        .get("puid")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if !epic.is_empty() || !puid.is_empty() {
-                        let mut c = vec!["--set-eos-slot".into(), sg.clone(), (i + 1).to_string()];
-                        if !epic.is_empty() {
-                            c.extend(["--epic-id".into(), epic.into()]);
-                        }
-                        if !puid.is_empty() {
-                            c.extend(["--puid".into(), puid.into()]);
-                        }
-                        cmds.push(c);
-                    }
-                }
-            }
-        }
-        if v.get("galaxy_mode").and_then(Value::as_str) == Some("dll") {
-            cmds.push(vec![
-                "--set-galaxy".into(),
-                sg.clone(),
-                "--language".into(),
-                s_or("gal_lang", "english"),
-                "--product-id".into(),
-                s_or("gal_pid", "0"),
-                "--overlay".into(),
-                b_str("gal_ovl").into(),
-            ]);
-            if let Some(slots) = v.get("slots").and_then(Value::as_array) {
-                for (i, slot) in slots.iter().enumerate() {
-                    let gid = slot.get("gid").and_then(Value::as_str).unwrap_or("").trim();
-                    if !gid.is_empty() {
-                        cmds.push(vec![
-                            "--set-galaxy-slot".into(),
-                            sg.clone(),
-                            (i + 1).to_string(),
-                            "--galaxy-id".into(),
-                            gid.into(),
-                        ]);
-                    }
-                }
-            }
-        }
-        if v.get("gb_mode").and_then(Value::as_str).unwrap_or("none") != "none" {
-            let port = v.get("gb_port").and_then(Value::as_i64).unwrap_or(47584);
-            cmds.push(vec![
-                "--set-goldberg".into(),
-                sg.clone(),
-                "--unlock-all".into(),
-                if v.get("gb_unlock").and_then(Value::as_bool).unwrap_or(false) {
-                    "1"
-                } else {
-                    "0"
-                }
-                .into(),
-                "--offline".into(),
-                if v.get("gb_offline")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    "1"
-                } else {
-                    "0"
-                }
-                .into(),
-                "--listen-port".into(),
-                port.to_string(),
-                "--language".into(),
-                s_or("gb_lang", "english"),
-            ]);
-        }
         for args in cmds {
             match Command::new(&ec)
                 .args(&args)
@@ -2641,13 +2518,10 @@ impl qobject::SplitApp {
             let mut hbytes = serde_json::to_vec_pretty(&handler).unwrap_or_default();
             hbytes.push(b'\n');
             let handler_path = paths.handlers_dir().join(format!("{sg}.json"));
-            if handler_path.is_file() {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let bak = paths.handlers_dir().join(format!("{sg}.json.bak.{ts}"));
-                let _ = std::fs::copy(&handler_path, &bak);
+            if let Err(e) =
+                atomic_backup_regular_file(&handler_path, &paths.handlers_dir(), &format!("{sg}.json"))
+            {
+                return QString::from(json!({"err": e.to_string()}).to_string().as_str());
             }
             if let Err(e) = split_core::atomic::atomic_write_bytes(&handler_path, &hbytes, 0o600) {
                 return QString::from(json!({"err": e.to_string()}).to_string().as_str());
@@ -2744,6 +2618,7 @@ impl qobject::SplitApp {
             "launch" => {
                 if code != 0 {
                     self.as_mut().rust_mut().launch_guard_until = None;
+                    self.as_mut().apply_gamepad_config();
                 }
                 self.as_mut().poll_status();
                 self.as_mut().refresh_log_sources();
@@ -2753,8 +2628,15 @@ impl qobject::SplitApp {
                 if let Some(paths) = self.rust().paths.clone() {
                     let pads = get_pads(&paths);
                     crate::models::publish_pads_from_values(&pads);
-                    let (pcount, order) =
-                        (pads.len() as i32, (0..pads.len().max(4) as i32).collect());
+                    let pcount = pads.len() as i32;
+                    let sg = self.selected_slug().to_string();
+                    let sel_cfg = self
+                        .rust()
+                        .games
+                        .iter()
+                        .find(|(s, _)| s == &sg)
+                        .map(|(_, c)| c);
+                    let order = resolve_pad_order(sel_cfg, pads.len());
                     {
                         let mut r = self.as_mut().rust_mut();
                         r.pads = pads;
@@ -2981,4 +2863,329 @@ fn build_game_probe(paths: &SplitPaths, slug: &str, cfg: &GameConfig) -> split_s
         hook_parts.join("\n"),
         Some(&paths.home),
     )
+}
+
+fn resolve_pad_order(cfg: Option<&GameConfig>, pad_count: usize) -> Vec<i32> {
+    let def: Vec<i32> = (0..pad_count.max(4) as i32).collect();
+    cfg.and_then(|c| c.pads.as_ref())
+        .filter(|l| !l.0.is_empty())
+        .and_then(|l| l.0.iter().map(|s| s.parse::<i32>().ok()).collect())
+        .unwrap_or(def)
+}
+
+fn resolve_open_folder_target(
+    paths: &SplitPaths,
+    kind: &str,
+    sg: &str,
+    games: &[(String, GameConfig)],
+) -> Option<PathBuf> {
+    match kind {
+        "base" => Some(paths.split_root()),
+        "run" => Some(paths.run_dir()),
+        "handlers" => {
+            let d = paths.handlers_dir();
+            let _ = fs::create_dir_all(&d);
+            Some(d)
+        }
+        "recipes" => {
+            let d = paths.split_root().join("recipes");
+            let _ = fs::create_dir_all(&d);
+            Some(d)
+        }
+        "ui_json" => {
+            let _ = fs::create_dir_all(paths.gui_config_dir());
+            let f = paths.ui_json();
+            Some(if f.exists() { f } else { paths.gui_config_dir() })
+        }
+        "saves" => {
+            if !valid_slug(sg) {
+                return None;
+            }
+            let prof = games
+                .iter()
+                .find(|(s, _)| s == sg)
+                .and_then(|(_, c)| c.profiles.as_ref())
+                .and_then(|p| p.first())
+                .map(String::as_str)
+                .unwrap_or("Player1");
+            let gs = paths.profiles_dir().join(prof).join("gamesaves").join(sg);
+            Some(if gs.is_dir() {
+                gs
+            } else {
+                paths.profiles_dir().join(prof)
+            })
+        }
+        "overlay" => {
+            if !valid_slug(sg) {
+                return None;
+            }
+            let ov = paths.games_dir().join(sg);
+            Some(if ov.is_dir() { ov } else { paths.games_dir() })
+        }
+        "game_json" => valid_slug(sg).then(|| paths.game_json(sg)),
+        _ => None,
+    }
+}
+
+fn build_apply_emu_cfg_cmds(sg: &str, v: &Value) -> Result<Vec<Vec<String>>, String> {
+    if !valid_slug(sg) {
+        return Err("Invalid game slug.".into());
+    }
+    let s_or = |k: &str, fb: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fb)
+            .to_string()
+    };
+    let b_str = |k: &str| {
+        if v.get(k).and_then(Value::as_bool).unwrap_or(false) {
+            "true"
+        } else {
+            "false"
+        }
+    };
+    let mut cmds: Vec<Vec<String>> = Vec::new();
+    if v.get("eos_mode").and_then(Value::as_str) == Some("dll") {
+        cmds.push(vec![
+            "--set-eos".into(),
+            sg.to_string(),
+            "--unlock-dlcs".into(),
+            b_str("eos_dlcs").into(),
+            "--voice".into(),
+            b_str("eos_voice").into(),
+            "--language".into(),
+            s_or("eos_lang", "en"),
+            "--appid".into(),
+            s_or("eos_appid", sg),
+        ]);
+        if let Some(slots) = v.get("slots").and_then(Value::as_array) {
+            for (i, slot) in slots.iter().enumerate() {
+                let epic = slot
+                    .get("epic")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let puid = slot
+                    .get("puid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !epic.is_empty() || !puid.is_empty() {
+                    let mut c = vec!["--set-eos-slot".into(), sg.to_string(), (i + 1).to_string()];
+                    if !epic.is_empty() {
+                        c.extend(["--epic-id".into(), epic.into()]);
+                    }
+                    if !puid.is_empty() {
+                        c.extend(["--puid".into(), puid.into()]);
+                    }
+                    cmds.push(c);
+                }
+            }
+        }
+    }
+    if v.get("galaxy_mode").and_then(Value::as_str) == Some("dll") {
+        cmds.push(vec![
+            "--set-galaxy".into(),
+            sg.to_string(),
+            "--language".into(),
+            s_or("gal_lang", "english"),
+            "--product-id".into(),
+            s_or("gal_pid", "0"),
+            "--overlay".into(),
+            b_str("gal_ovl").into(),
+        ]);
+        if let Some(slots) = v.get("slots").and_then(Value::as_array) {
+            for (i, slot) in slots.iter().enumerate() {
+                let gid = slot.get("gid").and_then(Value::as_str).unwrap_or("").trim();
+                if !gid.is_empty() {
+                    cmds.push(vec![
+                        "--set-galaxy-slot".into(),
+                        sg.to_string(),
+                        (i + 1).to_string(),
+                        "--galaxy-id".into(),
+                        gid.into(),
+                    ]);
+                }
+            }
+        }
+    }
+    if v.get("gb_mode").and_then(Value::as_str).unwrap_or("none") != "none" {
+        let port = v
+            .get("gb_port")
+            .and_then(Value::as_i64)
+            .unwrap_or(47584)
+            .clamp(1024, 65535);
+        cmds.push(vec![
+            "--set-goldberg".into(),
+            sg.to_string(),
+            "--unlock-all".into(),
+            if v.get("gb_unlock").and_then(Value::as_bool).unwrap_or(false) {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+            "--offline".into(),
+            if v.get("gb_offline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+            "--listen-port".into(),
+            port.to_string(),
+            "--language".into(),
+            s_or("gb_lang", "english"),
+        ]);
+    }
+    if cmds.is_empty() {
+        return Err(
+            "No emulator mode is enabled (enable Goldberg, EOS, or Galaxy before applying).".into(),
+        );
+    }
+    Ok(cmds)
+}
+
+fn atomic_backup_regular_file(
+    src: &Path,
+    dir: &Path,
+    stem: &str,
+) -> std::io::Result<Option<PathBuf>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MAX_HANDLER_BYTES: u64 = 1024 * 1024;
+    let f = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(src)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_HANDLER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "handler file is not a regular <=1 MiB file",
+        ));
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_HANDLER_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_HANDLER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "handler file exceeds 1 MiB limit",
+        ));
+    }
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for seq in 0u32..100 {
+        let bak = if seq == 0 {
+            dir.join(format!("{stem}.bak.{ms}"))
+        } else {
+            dir.join(format!("{stem}.bak.{ms}.{seq}"))
+        };
+        if !bak.exists() {
+            split_core::atomic::atomic_write_bytes(&bak, &buf, 0o600)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            return Ok(Some(bak));
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique backup filename",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use split_core::config::StringListOrCsv;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "split-gui-bridge-test-{}-{}",
+                std::process::id(),
+                n
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_pad_order_preserves_custom_pads() {
+        let cfg = GameConfig {
+            pads: Some(StringListOrCsv(vec!["2".into(), "0".into()])),
+            ..Default::default()
+        };
+        assert_eq!(resolve_pad_order(Some(&cfg), 4), vec![2, 0]);
+        assert_eq!(resolve_pad_order(None, 2), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn resolve_open_folder_target_rejects_empty_or_traversal_slug() {
+        let td = TestDir::new();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        assert!(resolve_open_folder_target(&paths, "saves", "", &[]).is_none());
+        assert!(resolve_open_folder_target(&paths, "overlay", "../etc", &[]).is_none());
+        assert!(resolve_open_folder_target(&paths, "game_json", "..", &[]).is_none());
+        assert_eq!(
+            resolve_open_folder_target(&paths, "game_json", "demo", &[]),
+            Some(paths.game_json("demo"))
+        );
+    }
+
+    #[test]
+    fn build_apply_emu_cfg_cmds_rejects_none_and_bad_slug() {
+        assert!(build_apply_emu_cfg_cmds("../evil", &json!({"gb_mode": "dll"})).is_err());
+        assert!(
+            build_apply_emu_cfg_cmds(
+                "demo",
+                &json!({"eos_mode": "none", "galaxy_mode": "none", "gb_mode": "none"})
+            )
+            .is_err()
+        );
+        let cmds =
+            build_apply_emu_cfg_cmds("demo", &json!({"gb_mode": "dll", "gb_port": 99999})).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].contains(&"65535".to_string()));
+    }
+
+    #[test]
+    fn atomic_backup_regular_file_rejects_symlink() {
+        let td = TestDir::new();
+        let real = td.path().join("real.json");
+        fs::write(&real, b"{}").unwrap();
+        let sym = td.path().join("demo.json");
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+        assert!(atomic_backup_regular_file(&sym, td.path(), "demo.json").is_err());
+        let first = atomic_backup_regular_file(&real, td.path(), "real.json")
+            .unwrap()
+            .unwrap();
+        assert!(first.is_file());
+    }
 }

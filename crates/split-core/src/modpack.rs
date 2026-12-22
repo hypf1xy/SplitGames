@@ -37,7 +37,7 @@ fn save_game(p: &Path, m: &Map<String, Value>) -> Result<(), String> {
     write_atomic(p, txt.as_bytes(), 0o644).map_err(|e| e.to_string())
 }
 
-fn exe_overlay_dir(base: &Path, slug: &str, cfg: &Map<String, Value>) -> PathBuf {
+fn exe_overlay_dir(base: &Path, slug: &str, cfg: &Map<String, Value>) -> Result<PathBuf, String> {
     let exe = cfg.get("exe").and_then(Value::as_str).unwrap_or("").replace('\\', "/");
     let exe_dir = exe
         .rsplit_once('/')
@@ -45,10 +45,13 @@ fn exe_overlay_dir(base: &Path, slug: &str, cfg: &Map<String, Value>) -> PathBuf
         .unwrap_or("");
     let ovl = base.join("games").join(slug).join("overlay");
     if exe_dir.is_empty() || exe_dir == "." {
-        ovl
-    } else {
-        ovl.join(exe_dir)
+        return Ok(ovl);
     }
+    let clean = crate::archive::validate_rel_path(exe_dir)?;
+    if clean.as_os_str().is_empty() {
+        return Ok(ovl);
+    }
+    safe_join(&ovl, exe_dir)
 }
 
 fn plugin_root(target_dir: &Path) -> PathBuf {
@@ -77,7 +80,13 @@ pub fn cli_main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let target_dir = exe_overlay_dir(&base, slug, &cfg);
+    let target_dir = match exe_overlay_dir(&base, slug, &cfg) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return 1;
+        }
+    };
     let pr = plugin_root(&target_dir);
 
     match cmd {
@@ -278,5 +287,24 @@ pub fn cli_main(args: &[String]) -> i32 {
             0
         }
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exe_overlay_dir_rejects_traversal_and_absolute_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Map::new();
+        cfg.insert("exe".into(), Value::String("bin/game.exe".into()));
+        let ok_dir = exe_overlay_dir(tmp.path(), "demo", &cfg).unwrap();
+        assert!(ok_dir.ends_with("games/demo/overlay/bin"));
+
+        for bad in ["../outside/game.exe", "/usr/bin/game.exe", "a/../../etc/game.exe"] {
+            cfg.insert("exe".into(), Value::String(bad.into()));
+            assert!(exe_overlay_dir(tmp.path(), "demo", &cfg).is_err(), "should reject {bad}");
+        }
     }
 }

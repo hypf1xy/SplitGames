@@ -172,6 +172,7 @@ from pathlib import Path
 appdir = Path(sys.argv[1]).resolve()
 lib_dir = str((appdir / "usr" / "lib").resolve()) + os.sep
 env = os.environ.copy()
+env["LC_ALL"] = "C"
 env["LD_LIBRARY_PATH"] = str((appdir / "usr" / "lib").resolve())
 
 targets = []
@@ -182,13 +183,15 @@ for sub in ("usr/bin", "usr/qml", "usr/plugins", "usr/lib"):
     for p in sorted(base.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
-        if sub in ("usr/bin", "usr/lib/splitgames") or p.name.endswith(".so") or ".so." in p.name:
+        if sub == "usr/bin" or p.name.endswith(".so") or ".so." in p.name:
             targets.append(p)
 
 sensitive = re.compile(r"^(libQt6|libKF6|libKirigami|libicu)")
 errors = []
 for t in targets:
     res = subprocess.run(["ldd", str(t)], env=env, text=True, capture_output=True)
+    if res.returncode != 0:
+        errors.append(f"{t.relative_to(appdir)}: ldd exited {res.returncode}: {res.stderr.strip()}")
     for line in res.stdout.splitlines():
         s = line.strip()
         if "not found" in s:

@@ -109,17 +109,23 @@ case "$CMD" in
     if [[ -r /proc/sys/net/bridge/bridge-nf-call-iptables ]]; then
       cur_bnf="$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || true)"
       if [[ -n "$cur_bnf" && "$cur_bnf" != "0" ]]; then
-        printf '%s\n' "$cur_bnf" > "$STATE_DIR/prev_bridge_nf_iptables"
-        # Not: Docker kullanan sistemlerde global bridge-nf-call-iptables=0 trafigi etkileyebilir.
-        sysctl -q -w net.bridge.bridge-nf-call-iptables=0 2>/dev/null || echo "UYARI: bridge-nf-call-iptables=0 ayarlanamadi." >&2
+        # Not: Docker kullanan sistemlerde global bridge-nf-call-iptables=0 trafigi (orn. --icc=false) etkileyebilir.
+        if sysctl -q -w net.bridge.bridge-nf-call-iptables=0 2>/dev/null; then
+          printf '%s\n' "$cur_bnf" > "$STATE_DIR/prev_bridge_nf_iptables"
+          echo "UYARI: Host genelinde bridge-nf-call-iptables=0 ayarlandi (Docker --icc=false kurallarini etkileyebilir)." >&2
+        else
+          echo "UYARI: bridge-nf-call-iptables=0 ayarlanamadi." >&2
+        fi
       fi
     fi
 
     for i in 1 2 3 4; do
       ip netns add "split-p$i"
-      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
-      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
-      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.lo.disable_ipv6=1 2>/dev/null || true
+      if ip netns exec "split-p$i" test -e /proc/sys/net/ipv6/conf/all/disable_ipv6; then
+        ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.all.disable_ipv6=1
+        ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.default.disable_ipv6=1
+        ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.lo.disable_ipv6=1
+      fi
       ip -n "split-p$i" link set lo up
       ip link add "veth-sp$i" type veth peer name "sp$i" netns "split-p$i"
       ip link set "veth-sp$i" master br-split

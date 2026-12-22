@@ -82,11 +82,24 @@ fn g_str(d: &Map<String, Value>, key: &str, fallback: &str) -> String {
     }
 }
 
+fn is_single_path_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+}
+
 fn g_bool(d: &Map<String, Value>, key: &str, fallback: bool) -> bool {
     match d.get(key) {
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
-        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            _ => fallback,
+        },
         Some(Value::Null) => false,
         Some(_) => fallback,
         None => fallback,
@@ -1299,7 +1312,9 @@ fn find_steam_install_dir(home: &Path, steam_appid: &str) -> Option<PathBuf> {
         let acf = r.join(format!("steamapps/appmanifest_{aid}.acf"));
         if let Ok(raw) = fs::read(&acf) {
             let txt = String::from_utf8_lossy(&raw);
-            if let Some(caps) = re.captures(&txt) {
+            if let Some(caps) = re.captures(&txt)
+                && is_single_path_segment(&caps[1])
+            {
                 let idir = r.join("steamapps/common").join(&caps[1]);
                 if idir.is_dir() {
                     return Some(idir);
@@ -1590,6 +1605,10 @@ fn escape_like(s: &str) -> String {
         .replace('_', "\\_")
 }
 
+fn valid_add_goldberg_mode(mode: &str) -> bool {
+    matches!(mode, "auto" | "dll" | "steamclient" | "none")
+}
+
 pub fn cli_main(args: &[String]) -> i32 {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
@@ -1645,13 +1664,20 @@ pub fn cli_main(args: &[String]) -> i32 {
                 None
             }
         };
+        let need_val = |flag: &str, v: Option<String>| -> Result<String, i32> {
+            v.ok_or_else(|| {
+                println!("ERROR: {flag} requires a value");
+                1
+            })
+        };
         if a == "--slug" {
-            slug = next(&mut i);
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            slug = Some(v);
         } else if let Some(v) = a.strip_prefix("--slug=") {
             slug = Some(v.to_string());
             i += 1;
         } else if a == "--players" {
-            let Some(pv) = next(&mut i) else { continue };
+            let Ok(pv) = need_val(a, next(&mut i)) else { return 1 };
             let Ok(n) = pv.parse::<i64>() else {
                 println!("ERROR: --players must be 1..4");
                 return 1;
@@ -1673,7 +1699,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             players = Some(n);
             i += 1;
         } else if a == "--appid" {
-            let Some(av) = next(&mut i) else { continue };
+            let Ok(av) = need_val(a, next(&mut i)) else { return 1 };
             if av.is_empty() || !av.bytes().all(|b| b.is_ascii_digit()) {
                 println!("ERROR: --appid must be numeric");
                 return 1;
@@ -1687,59 +1713,106 @@ pub fn cli_main(args: &[String]) -> i32 {
             appid = av.parse::<u64>().ok();
             i += 1;
         } else if a == "--runner" {
-            runner_opt = next(&mut i).map(|s| s.to_lowercase());
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            runner_opt = Some(v.to_lowercase());
         } else if let Some(v) = a.strip_prefix("--runner=") {
             runner_opt = Some(v.to_lowercase());
             i += 1;
         } else if a == "--proton" {
-            proton_opt = next(&mut i).map(|s| s.trim().to_string());
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            proton_opt = Some(v.trim().to_string());
         } else if let Some(v) = a.strip_prefix("--proton=") {
             proton_opt = Some(v.trim().to_string());
             i += 1;
         } else if a == "--steam-runtime" {
-            srt_opt = next(&mut i).map(|s| s.trim().to_lowercase());
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            srt_opt = Some(v.trim().to_lowercase());
         } else if let Some(v) = a.strip_prefix("--steam-runtime=") {
             srt_opt = Some(v.trim().to_lowercase());
             i += 1;
         } else if a == "--goldberg" {
-            if let Some(v) = next(&mut i) {
-                gb_mode = v;
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            let low = v.trim().to_lowercase();
+            if !valid_add_goldberg_mode(&low) {
+                println!("ERROR: Invalid --goldberg mode '{v}' (expected auto|dll|steamclient|none)");
+                return 1;
+            }
+            if low != "auto" {
+                gb_mode = low;
                 gb_explicit = true;
             }
         } else if let Some(v) = a.strip_prefix("--goldberg=") {
-            gb_mode = v.to_string();
-            gb_explicit = true;
+            let low = v.trim().to_lowercase();
+            if !valid_add_goldberg_mode(&low) {
+                println!("ERROR: Invalid --goldberg mode '{v}' (expected auto|dll|steamclient|none)");
+                return 1;
+            }
+            if low != "auto" {
+                gb_mode = low;
+                gb_explicit = true;
+            }
             i += 1;
         } else if a == "--gb-variant" {
-            gb_variant = next(&mut i).map(|s| s.to_lowercase());
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            let low = v.trim().to_lowercase();
+            if !matches!(low.as_str(), "regular" | "experimental") {
+                println!("ERROR: Invalid --gb-variant '{v}' (expected regular|experimental)");
+                return 1;
+            }
+            gb_variant = Some(low);
         } else if let Some(v) = a.strip_prefix("--gb-variant=") {
-            gb_variant = Some(v.to_lowercase());
+            let low = v.trim().to_lowercase();
+            if !matches!(low.as_str(), "regular" | "experimental") {
+                println!("ERROR: Invalid --gb-variant '{v}' (expected regular|experimental)");
+                return 1;
+            }
+            gb_variant = Some(low);
             i += 1;
         } else if a == "--eos" {
-            if let Some(v) = next(&mut i) {
-                eos_mode = v;
-                eos_explicit = true;
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            let low = v.trim().to_lowercase();
+            if !matches!(low.as_str(), "auto" | "dll" | "none") {
+                println!("ERROR: Invalid --eos mode '{v}' (expected auto|dll|none)");
+                return 1;
             }
+            eos_mode = low;
+            eos_explicit = true;
         } else if let Some(v) = a.strip_prefix("--eos=") {
-            eos_mode = v.to_string();
+            let low = v.trim().to_lowercase();
+            if !matches!(low.as_str(), "auto" | "dll" | "none") {
+                println!("ERROR: Invalid --eos mode '{v}' (expected auto|dll|none)");
+                return 1;
+            }
+            eos_mode = low;
             eos_explicit = true;
             i += 1;
         } else if a == "--eos-appid" {
-            eos_appid_opt = next(&mut i);
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            eos_appid_opt = Some(v);
         } else if let Some(v) = a.strip_prefix("--eos-appid=") {
             eos_appid_opt = Some(v.to_string());
             i += 1;
         } else if a == "--galaxy" {
-            if let Some(v) = next(&mut i) {
-                galaxy_mode = v.to_lowercase();
-                galaxy_explicit = true;
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            let low = v.trim().to_lowercase();
+            if !matches!(low.as_str(), "auto" | "dll" | "none") {
+                println!("ERROR: Invalid --galaxy mode '{v}' (expected auto|dll|none)");
+                return 1;
             }
+            galaxy_mode = low;
+            galaxy_explicit = true;
         } else if let Some(v) = a.strip_prefix("--galaxy=") {
-            galaxy_mode = v.to_lowercase();
+            let low = v.trim().to_lowercase();
+            if !matches!(low.as_str(), "auto" | "dll" | "none") {
+                println!("ERROR: Invalid --galaxy mode '{v}' (expected auto|dll|none)");
+                return 1;
+            }
+            galaxy_mode = low;
             galaxy_explicit = true;
             i += 1;
         } else if a == "--galaxy-appid" {
-            galaxy_appid_opt = next(&mut i);
+            let Ok(v) = need_val(a, next(&mut i)) else { return 1 };
+            galaxy_appid_opt = Some(v);
         } else if let Some(v) = a.strip_prefix("--galaxy-appid=") {
             galaxy_appid_opt = Some(v.to_string());
             i += 1;
@@ -1759,7 +1832,10 @@ pub fn cli_main(args: &[String]) -> i32 {
                 "--reset-ids" => reset_ids = true,
                 "--no-register" => reg_opt = Some(false),
                 "--register" => reg_opt = Some(true),
-                _ => {}
+                other => {
+                    println!("ERROR: Unknown option: {other}");
+                    return 1;
+                }
             }
             i += 1;
         }
@@ -1852,7 +1928,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                     };
                 if let Some((nm, sg, cp_opt, run_opt)) = row
                     && let Some(cp) = cp_opt
-                    && !cp.is_empty()
+                    && is_single_path_segment(&cp)
                 {
                     let cy = lutris_games.join(format!("{cp}.yml"));
                     if cy.is_file() {
@@ -3347,5 +3423,27 @@ mod tests {
         pb[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
         fs::write(&pe, pb).unwrap();
         assert_eq!(detect_binary(&pe), (false, "x64"));
+    }
+
+    #[test]
+    fn g_bool_and_single_segment_validation() {
+        let mut m = Map::new();
+        m.insert("f1".into(), Value::String("false".into()));
+        m.insert("f2".into(), Value::String("0".into()));
+        m.insert("f3".into(), Value::String("no".into()));
+        m.insert("t1".into(), Value::String("true".into()));
+        assert!(!g_bool(&m, "f1", true));
+        assert!(!g_bool(&m, "f2", true));
+        assert!(!g_bool(&m, "f3", true));
+        assert!(g_bool(&m, "t1", false));
+        assert!(is_single_path_segment("My Game"));
+        assert!(!is_single_path_segment("../evil"));
+        assert!(!is_single_path_segment("a/b"));
+        assert!(!is_single_path_segment(".."));
+        assert!(valid_add_goldberg_mode("dll"));
+        assert!(valid_add_goldberg_mode("steamclient"));
+        assert!(!valid_add_goldberg_mode("bogus"));
+        assert_eq!(cli_main(&["demo".into(), "--unknown-flag".into()]), 1);
+        assert_eq!(cli_main(&["demo".into(), "--goldberg=bogus".into()]), 1);
     }
 }
