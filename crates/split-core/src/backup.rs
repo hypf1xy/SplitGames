@@ -231,7 +231,8 @@ fn is_allowed_split_rel(sub: &str) -> bool {
     let parts: Vec<&str> = sub.split('/').collect();
     match parts.as_slice() {
         ["games", name] | ["handlers", name] => {
-            is_valid_backup_segment(name) && name.ends_with(".json")
+            name.strip_suffix(".json")
+                .is_some_and(crate::validate::valid_slug)
         }
         ["profiles", pname, "steam", "settings", "configs.user.ini"]
         | ["profiles", pname, "windata", "AppData", "Roaming", "GSE Saves", "settings", "configs.user.ini"]
@@ -324,6 +325,7 @@ pub fn import_backup(
     let mut report = ImportReport::default();
     let mut total_bytes = 0u64;
     let mut seen_manifest = false;
+    let mut seen_dests: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut pending: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
     let entries = tar
@@ -359,10 +361,16 @@ pub fn import_backup(
             if m.format != BACKUP_FORMAT {
                 return Err(format!("Unsupported backup format: {:?}", m.format));
             }
+            if seen_manifest {
+                return Err("Duplicate manifest.json in backup archive".to_string());
+            }
             seen_manifest = true;
             continue;
         };
 
+        if !seen_dests.insert(dst.clone()) {
+            return Err(format!("Duplicate entry in backup archive: {path_raw:?}"));
+        }
         let data = read_entry_capped(&mut entry, &mut total_bytes)?;
         if fs::symlink_metadata(&dst).is_ok() && !force {
             report.skipped_existing += 1;
@@ -586,6 +594,34 @@ mod tests {
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert!(import_backup(&paths, &bad_split, false, true).is_err());
+
+        let bad_slug = td.path().join("badslug.tar.zst");
+        {
+            let f = File::create(&bad_slug).unwrap();
+            let enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            let mut tar = Builder::new(enc);
+            append_bytes(&mut tar, "split-screen/games/-evil.json", b"{}").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(import_backup(&paths, &bad_slug, false, true).is_err());
+
+        let dup_arc = td.path().join("dup.tar.zst");
+        {
+            let f = File::create(&dup_arc).unwrap();
+            let enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            let mut tar = Builder::new(enc);
+            let m = serde_json::to_vec(&BackupManifest {
+                format: BACKUP_FORMAT.to_string(),
+                version: "1".to_string(),
+                created_unix: 0,
+                files: 1,
+            }).unwrap();
+            append_bytes(&mut tar, "manifest.json", &m).unwrap();
+            append_bytes(&mut tar, "split-screen/pad_order.json", b"[]\n").unwrap();
+            append_bytes(&mut tar, "split-screen/pad_order.json", b"[]\n").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(import_backup(&paths, &dup_arc, false, true).is_err());
     }
 
     proptest! {

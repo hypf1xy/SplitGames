@@ -40,7 +40,7 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], mode: u32) -> Result<(), Ato
     let mut tmp = Builder::new().prefix(".tmp_").tempfile_in(parent)?;
     tmp.as_file_mut().write_all(data)?;
     tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+        .set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())
@@ -66,11 +66,12 @@ pub fn save_game_json<T: Serialize>(
     let target = paths.game_json(slug);
     let mut backup_created = None;
 
-    if target.is_file() {
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
         let backups = paths.backups_dir();
         fs::create_dir_all(&backups)?;
         let bak_path = backups.join(format!("{slug}.json.bak.{}", unix_timestamp()));
-        fs::copy(&target, &bak_path)?;
+        let raw = read_regular_no_follow(&target)?;
+        atomic_write_bytes(&bak_path, &raw, 0o600)?;
         backup_created = Some(bak_path);
     }
 
@@ -90,8 +91,41 @@ pub fn save_game_json<T: Serialize>(
 }
 
 /// Bozuk dosyayı kopyalayarak `<dosya>.corrupt.<ts>` olarak yedekler (orijinali ezmeden önce).
+fn read_regular_no_follow(path: &Path) -> Result<Vec<u8>, AtomicError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MAX_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(AtomicError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("normal dosya değil: {}", path.display()),
+        )));
+    }
+    if meta.len() > MAX_BACKUP_BYTES {
+        return Err(AtomicError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("yedeklenecek dosya boyut sınırı aşıldı: {}", path.display()),
+        )));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    f.take(MAX_BACKUP_BYTES.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_BACKUP_BYTES {
+        return Err(AtomicError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("yedeklenecek dosya boyut sınırı aşıldı: {}", path.display()),
+        )));
+    }
+    Ok(buf)
+}
+
 pub fn backup_corrupt_copy(path: &Path) -> Result<Option<PathBuf>, AtomicError> {
-    if !path.is_file() {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         return Ok(None);
     }
     let file_name = path
@@ -99,7 +133,8 @@ pub fn backup_corrupt_copy(path: &Path) -> Result<Option<PathBuf>, AtomicError> 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "ui.json".to_string());
     let backup_path = path.with_file_name(format!("{file_name}.corrupt.{}", unix_timestamp()));
-    fs::copy(path, &backup_path)?;
+    let raw = read_regular_no_follow(path)?;
+    atomic_write_bytes(&backup_path, &raw, 0o600)?;
     Ok(Some(backup_path))
 }
 
@@ -116,6 +151,15 @@ mod tests {
         atomic_write_json(&fp, &payload, 0o600).expect("write");
         let mode = fs::metadata(&fp).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+
+        let fp_suid = dir.path().join("suid.bin");
+        atomic_write_bytes(&fp_suid, b"ok", 0o4755).expect("write suid");
+        let smode = fs::metadata(&fp_suid).expect("stat").permissions().mode() & 0o7777;
+        assert_eq!(smode, 0o0755);
+
+        let sym = dir.path().join("sym.json");
+        std::os::unix::fs::symlink(&fp, &sym).expect("symlink");
+        assert!(backup_corrupt_copy(&sym).expect("skip symlink").is_none());
     }
 
     #[test]

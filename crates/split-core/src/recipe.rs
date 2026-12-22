@@ -189,17 +189,39 @@ fn import_recipe(hdir: &Path, src: &Path, slug: &str, keep_hooks: bool) -> Resul
         None
     };
     let assets_dst = hdir.join(slug);
+    let mut had_existing_dir = false;
     if let Ok(meta) = fs::symlink_metadata(&assets_dst) {
         if meta.file_type().is_symlink() {
             return Err(format!("Refusing symlink destination: {}", assets_dst.display()));
         }
         if meta.is_dir() {
-            fs::remove_dir_all(&assets_dst).map_err(|e| e.to_string())?;
+            had_existing_dir = true;
         } else {
             return Err(format!("Destination exists and is not a directory: {}", assets_dst.display()));
         }
     }
-    copy_no_symlinks(&root, &assets_dst)?;
+    let staged_new = tempfile::Builder::new()
+        .prefix(".sg_rec_new_")
+        .tempdir_in(hdir)
+        .map_err(|e| e.to_string())?;
+    let staged_new_path = staged_new.path().to_path_buf();
+    copy_no_symlinks(&root, &staged_new_path)?;
+    if had_existing_dir {
+        let old_bak = tempfile::Builder::new()
+            .prefix(".sg_rec_old_")
+            .tempdir_in(hdir)
+            .map_err(|e| e.to_string())?;
+        let old_bak_path = old_bak.path().join("prev");
+        fs::rename(&assets_dst, &old_bak_path).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::rename(&staged_new_path, &assets_dst) {
+            let _ = fs::rename(&old_bak_path, &assets_dst);
+            return Err(e.to_string());
+        }
+        let _ = staged_new.keep();
+    } else {
+        fs::rename(&staged_new_path, &assets_dst).map_err(|e| e.to_string())?;
+        let _ = staged_new.keep();
+    }
     if let Some(txt) = sanitized_json {
         write_atomic(&out_json, txt.as_bytes(), 0o644).map_err(|e| e.to_string())?;
     }
@@ -283,7 +305,7 @@ fn parse_expected_sha256(extra_args: &[String]) -> Result<Option<String>, String
             found = Some(trimmed);
             i += 2;
         } else {
-            i += 1;
+            return Err(format!("Unknown argument: {}", extra_args[i]));
         }
     }
     Ok(found)
@@ -442,6 +464,7 @@ mod tests {
         assert!(parse_expected_sha256(&s(&["--sha256"])).is_err());
         assert!(parse_expected_sha256(&s(&["--sha256", "abcd"])).is_err());
         assert!(parse_expected_sha256(&s(&["--sha256", &"z".repeat(64)])).is_err());
+        assert!(parse_expected_sha256(&s(&["--sh256", &"a".repeat(64)])).is_err());
         let good = sha256_hex(b"hello");
         assert_eq!(
             parse_expected_sha256(&s(&["--sha256", &good.to_ascii_uppercase()])).unwrap(),

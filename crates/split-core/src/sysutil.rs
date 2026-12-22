@@ -15,12 +15,7 @@ use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
 pub(crate) fn valid_slug(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('.')
-        && !s.starts_with('-')
-        && !s.contains("..")
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    crate::validate::valid_slug(s)
 }
 
 pub(crate) fn valid_evdev_path(s: &str) -> bool {
@@ -81,9 +76,10 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8], mode: u32) -> io::Result
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(content)?;
-    tmp.as_file().flush()?;
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
+    tmp.as_file_mut().write_all(content)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+    tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -184,16 +180,17 @@ pub(crate) fn path_basename(s: &str) -> &str {
 pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
-    let mut out_pipe = child.stdout.take()?;
-    let mut err_pipe = child.stderr.take()?;
+    let out_pipe = child.stdout.take()?;
+    let err_pipe = child.stderr.take()?;
+    const MAX_CMD_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
     let t_out = thread::spawn(move || {
         let mut v = Vec::new();
-        let _ = out_pipe.read_to_end(&mut v);
+        let _ = out_pipe.take(MAX_CMD_OUTPUT_BYTES + 1).read_to_end(&mut v);
         v
     });
     let t_err = thread::spawn(move || {
         let mut v = Vec::new();
-        let _ = err_pipe.read_to_end(&mut v);
+        let _ = err_pipe.take(MAX_CMD_OUTPUT_BYTES + 1).read_to_end(&mut v);
         v
     });
     let start = Instant::now();
@@ -212,6 +209,9 @@ pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<O
     };
     let stdout = t_out.join().unwrap_or_default();
     let stderr = t_err.join().unwrap_or_default();
+    if stdout.len() as u64 > MAX_CMD_OUTPUT_BYTES || stderr.len() as u64 > MAX_CMD_OUTPUT_BYTES {
+        return None;
+    }
     Some(Output {
         status,
         stdout,

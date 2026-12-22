@@ -313,7 +313,8 @@ fn copy_and_verify(
             actual: actual_src,
         });
     }
-    atomic_write_bytes(dst, &data, mode)?;
+    let safe_mode = if (mode & 0o777) == 0 { 0o600 } else { mode & 0o777 };
+    atomic_write_bytes(dst, &data, safe_mode)?;
     let (written, _) = read_regular_file_checked(dst)?;
     let actual_dst = sha256_hex(&written);
     if actual_dst != expected_sha256 {
@@ -547,6 +548,13 @@ pub fn rollback_to_snapshot(
 ) -> Result<RollbackReport, SaveGuardError> {
     validate_game_id(game_id)?;
     let manifest = verify_snapshot(snapshot_dir)?;
+    if manifest.game_id != game_id {
+        return Err(SaveGuardError::IntegrityMismatch {
+            path: MANIFEST_FILE_NAME.to_owned(),
+            expected: game_id.to_owned(),
+            actual: manifest.game_id,
+        });
+    }
 
     let safety_backup = if master_dir.exists() {
         let (bak, _) = create_snapshot(snapshots_root, game_id, master_dir, "pre-rollback")?;
@@ -703,6 +711,13 @@ mod tests {
         assert!(matches!(
             create_snapshot(&snaps, "safe-id", &master, "sym"),
             Err(SaveGuardError::SymlinkRefused(_))
+        ));
+
+        let (good_snap, _) = create_snapshot(&snaps, "game-a", &tmp.path().join("empty"), "a")
+            .expect("snap a");
+        assert!(matches!(
+            rollback_to_snapshot(&snaps, "game-b", &tmp.path().join("out-b"), &good_snap, false),
+            Err(SaveGuardError::IntegrityMismatch { .. })
         ));
     }
 

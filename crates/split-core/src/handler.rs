@@ -351,6 +351,7 @@ pub fn apply_text_replace_with_encoding(
     }
     let raw = read_capped_regular_handler(path, MAX_TEXT_BYTES)?;
     let (txt, detected_enc) = decode_text_bytes(&raw, enc_hint)?;
+    let max_out = (MAX_TEXT_BYTES as usize).saturating_add(1024 * 1024);
     let out = if use_regex {
         if pattern.len() > MAX_REGEX_PATTERN_LEN {
             return Err(format!("Regex pattern exceeds {MAX_REGEX_PATTERN_LEN} bytes"));
@@ -360,9 +361,44 @@ pub fn apply_text_replace_with_encoding(
             .dfa_size_limit(1024 * 1024)
             .build()
             .map_err(|e| format!("Invalid regex {pattern:?}: {e}"))?;
-        re.replace_all(&txt, regex::NoExpand(repl)).into_owned()
-    } else {
+        let mut buf = String::with_capacity(txt.len().min(64 * 1024));
+        let mut last = 0usize;
+        for m in re.find_iter(&txt) {
+            let seg = &txt[last..m.start()];
+            if buf.len().saturating_add(seg.len()).saturating_add(repl.len()) > max_out {
+                return Err("Text patch output exceeds size limit".to_string());
+            }
+            buf.push_str(seg);
+            buf.push_str(repl);
+            last = m.end();
+        }
+        let tail = &txt[last..];
+        if buf.len().saturating_add(tail.len()) > max_out {
+            return Err("Text patch output exceeds size limit".to_string());
+        }
+        buf.push_str(tail);
+        buf
+    } else if pattern.is_empty() {
+        if repl.len().saturating_mul(txt.chars().count().saturating_add(1)).saturating_add(txt.len()) > max_out {
+            return Err("Text patch output exceeds size limit".to_string());
+        }
         txt.replace(pattern, repl)
+    } else {
+        let mut buf = String::with_capacity(txt.len().min(64 * 1024));
+        let mut rest = txt.as_str();
+        while let Some(pos) = rest.find(pattern) {
+            if buf.len().saturating_add(pos).saturating_add(repl.len()) > max_out {
+                return Err("Text patch output exceeds size limit".to_string());
+            }
+            buf.push_str(&rest[..pos]);
+            buf.push_str(repl);
+            rest = &rest[pos + pattern.len()..];
+        }
+        if buf.len().saturating_add(rest.len()) > max_out {
+            return Err("Text patch output exceeds size limit".to_string());
+        }
+        buf.push_str(rest);
+        buf
     };
     let out_bytes = encode_text(&out, enc_hint.unwrap_or(detected_enc));
     write_atomic(path, &out_bytes, 0o644).map_err(|e| e.to_string())
@@ -545,8 +581,8 @@ pub fn apply_xml_patch(
     }
 
     let steps = parse_xpath(xpath);
-    if steps.len() > MAX_XPATH_STEPS {
-        return Err(format!("XPath exceeds max depth ({MAX_XPATH_STEPS}): {xpath:?}"));
+    if steps.len() > MAX_XPATH_STEPS || xpath.matches("//").count() > 6 {
+        return Err(format!("XPath exceeds max complexity ({MAX_XPATH_STEPS}): {xpath:?}"));
     }
     let mut reader = Reader::from_str(&xml);
     reader.config_mut().check_comments = true;
@@ -1171,6 +1207,7 @@ mod proptests {
         }
         let long_xp = vec!["a"; MAX_XPATH_STEPS + 2].join("/");
         assert!(apply_xml_patch(&fp, &long_xp, "v", None).is_err());
+        assert!(apply_xml_patch(&fp, "//a//a//a//a//a//a//a", "v", None).is_err());
 
         let deep_fp = td.path().join("deep.xml");
         let deep = format!(
@@ -1201,6 +1238,8 @@ k=1
 
         let huge_pat = "a".repeat(MAX_REGEX_PATTERN_LEN + 1);
         assert!(apply_text_replace_with_encoding(&real, &huge_pat, "2", true, None).is_err());
+        let huge_repl = "x".repeat(MAX_TEXT_BYTES as usize + 1024 * 1024 + 1);
+        assert!(apply_text_replace_with_encoding(&real, "1", &huge_repl, false, None).is_err());
     }
 
     #[test]
