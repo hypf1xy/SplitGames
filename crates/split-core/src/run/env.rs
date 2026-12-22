@@ -230,7 +230,11 @@ pub(super) fn resolve_proton(cfg: &Map<String, Value>) -> Option<PathBuf> {
     };
     let candidate = if !proton_exp.as_os_str().is_empty() && proton_exp.is_absolute() {
         proton_exp
-    } else if !proton_name.is_empty() {
+    } else if !proton_name.is_empty()
+        && !proton_exp
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         wine_root.join(&proton_name)
     } else {
         PathBuf::new()
@@ -283,6 +287,10 @@ pub(super) fn sanitized_base_env() -> HashMap<String, String> {
         "STEAM_RUNTIME",
         "PRESSURE_VESSEL_RUNTIME",
         "LD_PRELOAD",
+        "LD_AUDIT",
+        "BASH_ENV",
+        "ENV",
+        "GCONV_PATH",
         "MANGOHUD",
         "MANGOHUD_CONFIG",
         "MANGOHUD_DLSYM",

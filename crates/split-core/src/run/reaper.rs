@@ -23,7 +23,7 @@ pub(super) fn run_reaper(
     let sess_file = sdir.join(format!("{slug}.session"));
     let rpid_file = sdir.join(format!("{slug}.reaper.pid"));
     let mypid_s = getpid().as_raw().to_string();
-    let _ = fs::write(&rpid_file, &mypid_s);
+    let _ = write_atomic(&rpid_file, mypid_s.as_bytes(), 0o600);
 
     let mut late_done = !use_gs || exp_players == 0 || init_gs >= exp_players;
     let late_dl = Instant::now() + Duration::from_secs(60);

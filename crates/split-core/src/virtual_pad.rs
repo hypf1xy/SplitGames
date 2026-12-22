@@ -117,7 +117,18 @@ pub fn map_event_to_x360(ev: InputEvent, src_abs: &BTreeMap<u16, AbsInfo>) -> Op
     }
 }
 
+fn validate_uinput_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 80 {
+        return Err(format!("Invalid virtual gamepad name length: {}", name.len()));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Virtual gamepad name must not contain control characters".into());
+    }
+    Ok(())
+}
+
 pub fn create_virtual_x360(name: &str) -> Result<VirtualDevice, String> {
+    validate_uinput_name(name)?;
     let mut keys = AttributeSet::<KeyCode>::new();
     for &k in X360_KEYS {
         keys.insert(k);
@@ -800,5 +811,19 @@ mod tests {
         stored.insert(2, (1, 1, 0, 100));
         assert_eq!(allocate_ff_slot_id(-1, &stored, 3), None);
         assert_eq!(allocate_ff_slot_id(1, &stored, 3), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod uinput_name_tests {
+    use super::*;
+
+    #[test]
+    fn validates_uinput_device_name() {
+        assert!(validate_uinput_name("SplitGames Virtual Xbox 360").is_ok());
+        assert!(validate_uinput_name("").is_err());
+        assert!(validate_uinput_name(&"A".repeat(81)).is_err());
+        assert!(validate_uinput_name("pad\nACTION=add").is_err());
+        assert!(validate_uinput_name("pad\0x").is_err());
     }
 }

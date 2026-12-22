@@ -509,6 +509,102 @@ fn append_pv_ro_path(env: &mut HashMap<String, String>, path: &Path) {
     env.insert("PRESSURE_VESSEL_FILESYSTEMS_RO".into(), parts.join(":"));
 }
 
+fn is_valid_display_num(dnum: &str) -> bool {
+    !dnum.is_empty() && dnum.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_tmp_subpath(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\n') {
+        return false;
+    }
+    let p = Path::new(raw);
+    if !p.is_absolute()
+        || !p.starts_with("/tmp")
+        || p == Path::new("/tmp")
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let tmp_real = realpath_lenient(Path::new("/tmp"));
+    let rp = realpath_lenient(p);
+    rp.starts_with(&tmp_real) && rp != tmp_real
+}
+
+fn is_safe_runtime_bind(real_rt: &Path, candidate: &Path) -> bool {
+    let Some(cs) = candidate.to_str() else {
+        return false;
+    };
+    if cs.is_empty()
+        || cs.contains('\0')
+        || cs.contains('\n')
+        || !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(rel) = candidate.strip_prefix(real_rt) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() || rel == Path::new("bus") || rel.starts_with("systemd") {
+        return false;
+    }
+    let rt_real = realpath_lenient(real_rt);
+    let cand_real = realpath_lenient(candidate);
+    let Ok(rel_real) = cand_real.strip_prefix(&rt_real) else {
+        return false;
+    };
+    !(rel_real.as_os_str().is_empty()
+        || rel_real == Path::new("bus")
+        || rel_real.starts_with("systemd"))
+}
+
+fn is_safe_host_bind_path(raw: &str, real_rt: &Path) -> bool {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\n') {
+        return false;
+    }
+    let p = Path::new(raw);
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let rt_real = realpath_lenient(real_rt);
+    let rp = realpath_lenient(p);
+    let rt_bus = real_rt.join("bus");
+    let rt_sysd = real_rt.join("systemd");
+    let rt_real_bus = rt_real.join("bus");
+    let rt_real_sysd = rt_real.join("systemd");
+    for check in [p, rp.as_path()] {
+        if check == Path::new("/")
+            || check == Path::new("/dev")
+            || check == Path::new("/proc")
+            || check == Path::new("/sys")
+            || check == real_rt
+            || check == rt_real.as_path()
+        {
+            return false;
+        }
+        for bad_pref in [
+            Path::new(crate::sandbox::UINPUT_DEV),
+            Path::new("/run/dbus"),
+            Path::new("/run/systemd"),
+            rt_bus.as_path(),
+            rt_sysd.as_path(),
+            rt_real_bus.as_path(),
+            rt_real_sysd.as_path(),
+        ] {
+            if check.starts_with(bad_pref) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
     let sdir = split_run_dir();
     let env_user_map: Map<String, Value> = inst
@@ -526,13 +622,18 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
                 .unwrap_or("")
                 .to_string()
         });
+    if !gslug.is_empty() && !valid_slug(&gslug) {
+        eprintln!("[split-wrap] ERROR: Invalid SPLIT_GAME slug: {gslug}");
+        return 1;
+    }
     let use_gs = inst_bool(inst, "use_gamescope", true);
     let gs_pid = if use_gs { find_gamescope_pid() } else { 0 };
     if gs_pid > 1 && !gslug.is_empty() {
         let _ = ensure_dir_0700(&sdir);
-        let _ = fs::write(
-            sdir.join(format!("gspid-{gslug}-{slot}")),
-            gs_pid.to_string(),
+        let _ = write_atomic(
+            &sdir.join(format!("gspid-{gslug}-{slot}")),
+            gs_pid.to_string().as_bytes(),
+            0o600,
         );
     }
 
@@ -614,6 +715,7 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             let p = PathBuf::from(cf);
             if p.is_absolute()
                 && !cf.contains('\0')
+                && !cf.contains('\n')
                 && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
                 && p.is_file()
             {
@@ -685,19 +787,21 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         let disp = env.get("DISPLAY").cloned().unwrap_or_default();
         if let Some(rest) = disp.strip_prefix(':') {
             let dnum = rest.split('.').next().unwrap_or("");
-            let xsock = format!("/tmp/.X11-unix/X{dnum}");
-            if Path::new(&xsock).exists() {
-                bwrap_args.extend([
-                    "--dir".into(),
-                    "/tmp/.X11-unix".into(),
-                    "--ro-bind".into(),
-                    xsock.clone(),
-                    xsock,
-                ]);
+            if is_valid_display_num(dnum) {
+                let xsock = format!("/tmp/.X11-unix/X{dnum}");
+                if Path::new(&xsock).exists() {
+                    bwrap_args.extend([
+                        "--dir".into(),
+                        "/tmp/.X11-unix".into(),
+                        "--ro-bind".into(),
+                        xsock.clone(),
+                        xsock,
+                    ]);
+                }
             }
         }
         let xauth = env.get("XAUTHORITY").cloned().unwrap_or_default();
-        if xauth.starts_with("/tmp/") && Path::new(&xauth).exists() {
+        if is_safe_tmp_subpath(&xauth) && Path::new(&xauth).exists() {
             bwrap_args.extend(["--ro-bind".into(), xauth.clone(), xauth]);
         }
     }
@@ -722,7 +826,7 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             return 1;
         }
         match fs::symlink_metadata(&slot_rt) {
-            Ok(m) if m.uid() == getuid().as_raw() => {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() && m.uid() == getuid().as_raw() => {
                 let _ = fs::set_permissions(&slot_rt, fs::Permissions::from_mode(0o700));
             }
             _ => {
@@ -751,13 +855,14 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         let xauth_rt = env.get("XAUTHORITY").cloned().unwrap_or_default();
         if !xauth_rt.is_empty() {
             let xap = Path::new(&xauth_rt);
-            if let Ok(rel) = xap.strip_prefix(&real_rt)
+            if is_safe_runtime_bind(&real_rt, xap)
+                && let Ok(rel) = xap.strip_prefix(&real_rt)
                 && xap.exists()
             {
                 if let Some(par) = slot_rt.join(rel).parent() {
                     let _ = ensure_dir_0700(par);
                 }
-                bwrap_args.extend(["--bind".into(), xauth_rt.clone(), xauth_rt]);
+                bwrap_args.extend(["--ro-bind".into(), xauth_rt.clone(), xauth_rt]);
             }
         }
         if let Some(ref mhp) = mh_config_path
@@ -779,10 +884,18 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
                 } else {
                     real_rt.join(&wdisp)
                 };
-                if wsock.starts_with(&real_rt) && wsock.exists() {
+                if is_safe_runtime_bind(&real_rt, &wsock) && wsock.exists() {
                     let ws = wsock.to_string_lossy().into_owned();
                     bwrap_args.extend(["--bind".into(), ws.clone(), ws]);
                 }
+            }
+        }
+        for sys_sock in [
+            crate::sandbox::SYSTEM_DBUS_SOCKET,
+            crate::sandbox::SYSTEMD_PRIVATE_SOCKET,
+        ] {
+            if Path::new(sys_sock).exists() {
+                bwrap_args.extend(["--ro-bind".into(), "/dev/null".into(), sys_sock.into()]);
             }
         }
     }
@@ -886,6 +999,13 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             }
         }
     }
+    if !iso_dev && Path::new(crate::sandbox::UINPUT_DEV).exists() {
+        bwrap_args.extend([
+            "--ro-bind".into(),
+            "/dev/null".into(),
+            crate::sandbox::UINPUT_DEV.into(),
+        ]);
+    }
 
     let mut inner_cmd = cmd_in.to_vec();
     if native {
@@ -951,14 +1071,9 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
                 }
             }
         }
+        let real_rt_bind = runtime_root();
         let is_valid_host_bind = |raw: &str| -> bool {
-            let p = Path::new(raw);
-            !raw.is_empty()
-                && !raw.contains('\0')
-                && !raw.contains('\n')
-                && p.is_absolute()
-                && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
-                && p.exists()
+            is_safe_host_bind_path(raw, &real_rt_bind) && Path::new(raw).exists()
         };
         for bp in inst_str_list(inst, "host_ro_binds") {
             if is_valid_host_bind(&bp) {
@@ -1232,7 +1347,7 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         let env_bin = which("env")
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "/usr/bin/env".into());
-        let mut wrapped = vec![env_bin, format!("LD_PRELOAD={ld_preload_val}")];
+        let mut wrapped = vec![env_bin, format!("LD_PRELOAD={ld_preload_val}"), "--".into()];
         wrapped.extend(inner_cmd);
         inner_cmd = wrapped;
     }
@@ -1252,18 +1367,23 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
     final_cmd.extend(inner_cmd);
 
     let nb = inst_str(inst, "net_backend").to_ascii_lowercase();
-    if nb == "pasta" && which("pasta").is_some() {
+    if nb == "pasta"
+        && let Some(pasta_bin) = which("pasta")
+    {
         eprintln!("[split-wrap] WARN: 'pasta' isolates each player netns; split-lan-relay LAN discovery will NOT see guest broadcasts.");
-        let phelp = run_with_timeout(Command::new("pasta").arg("--help"), Duration::from_secs(2))
-            .map(|o| {
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )
-            })
-            .unwrap_or_default();
-        let mut pcmd = vec!["pasta".to_string(), "--config-net".into()];
+        let phelp = run_with_timeout(
+            Command::new(&pasta_bin).arg("--help"),
+            Duration::from_secs(2),
+        )
+        .map(|o| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+        .unwrap_or_default();
+        let mut pcmd = vec![pasta_bin.to_string_lossy().into_owned(), "--config-net".into()];
         for pf in ["--no-map-gw", "--no-pidns"] {
             if phelp.contains(pf) {
                 pcmd.push(pf.into());
@@ -1301,7 +1421,15 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             );
             return 1;
         }
-        let mut c = Command::new("sudo");
+        let sudo_bin = if Path::new("/usr/bin/sudo").is_file() {
+            PathBuf::from("/usr/bin/sudo")
+        } else if let Some(p) = which("sudo") {
+            p
+        } else {
+            eprintln!("[split-wrap] ERROR: sudo binary not found");
+            return 127;
+        };
+        let mut c = Command::new(&sudo_bin);
         c.args([
             "-n",
             "/usr/local/sbin/split-netexec",
@@ -1310,7 +1438,12 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         ])
         .args(&final_cmd)
         .env_clear()
-        .envs(&env);
+        .env("PATH", "/usr/bin:/bin");
+        for k in ["LANG", "LC_ALL", "TERM"] {
+            if let Ok(v) = std::env::var(k) {
+                c.env(k, v);
+            }
+        }
         let err = c.exec();
         eprintln!("[split-wrap] ERROR: exec sudo split-netexec failed: {err}");
         return 127;
@@ -1572,6 +1705,63 @@ pub fn cli_main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_num_and_tmp_subpath_validation() {
+        assert!(is_valid_display_num("0"));
+        assert!(is_valid_display_num("12"));
+        assert!(!is_valid_display_num(""));
+        assert!(!is_valid_display_num("0/../../etc"));
+        assert!(!is_valid_display_num("0a"));
+
+        assert!(is_safe_tmp_subpath("/tmp/xauth_1234"));
+        assert!(!is_safe_tmp_subpath("/tmp"));
+        assert!(!is_safe_tmp_subpath("/tmp/../run/dbus/system_bus_socket"));
+        assert!(!is_safe_tmp_subpath("/tmp/a\nb"));
+        assert!(!is_safe_tmp_subpath("/etc/passwd"));
+    }
+
+    #[test]
+    fn runtime_bind_rejects_bus_systemd_and_traversal() {
+        let rt = Path::new("/run/user/1000");
+        assert!(is_safe_runtime_bind(rt, Path::new("/run/user/1000/wayland-0")));
+        assert!(is_safe_runtime_bind(rt, Path::new("/run/user/1000/xauth_abc")));
+        assert!(!is_safe_runtime_bind(rt, rt));
+        assert!(!is_safe_runtime_bind(rt, Path::new("/run/user/1000/bus")));
+        assert!(!is_safe_runtime_bind(rt, Path::new("/run/user/1000/./bus")));
+        assert!(!is_safe_runtime_bind(
+            rt,
+            Path::new("/run/user/1000/foo/../bus")
+        ));
+        assert!(!is_safe_runtime_bind(
+            rt,
+            Path::new("/run/user/1000/systemd/private")
+        ));
+        assert!(!is_safe_runtime_bind(rt, Path::new("/run/dbus/system_bus_socket")));
+    }
+
+    #[test]
+    fn host_bind_rejects_sensitive_system_and_runtime_paths() {
+        let rt = Path::new("/run/user/1000");
+        assert!(is_safe_host_bind_path("/opt/games/demo", rt));
+        assert!(is_safe_host_bind_path("/run/user/1000/split-run/mh.conf", rt));
+        for bad in [
+            "/",
+            "/dev",
+            "/dev/uinput",
+            "/proc",
+            "/sys",
+            "/run/dbus/system_bus_socket",
+            "/run/systemd/private",
+            "/run/user/1000",
+            "/run/user/1000/bus",
+            "/run/user/1000/systemd/private",
+            "/opt/games/../etc",
+            "/opt/games/a\nb",
+        ] {
+            assert!(!is_safe_host_bind_path(bad, rt), "should reject {bad}");
+        }
+    }
 
     #[test]
     fn btn_south_bit_check() {

@@ -11,7 +11,9 @@ use nix::unistd::{Pid, getpid, getppid, getuid};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -264,11 +266,31 @@ fn safe_prune_tmp_dir(dir: &Path, active_mounts: &HashSet<String>) {
     }
 }
 
+fn read_bounded_no_symlink(fp: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(fp).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(fp)
+        .ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 fn belongs_to_slug(fp: &Path, target_slug: &str) -> bool {
-    let Ok(raw) = fs::read_to_string(fp) else {
+    let Some(raw) = read_bounded_no_symlink(fp, 1024 * 1024) else {
         return false;
     };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&raw) else {
         return false;
     };
     if map.get("SPLIT_GAME").and_then(Value::as_str) == Some(target_slug) {
@@ -337,7 +359,8 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
                 if is_rpid {
                     let rpf = entry.path();
                     let r_slug = fnm.strip_suffix(".reaper.pid").or(slug);
-                    if let Ok(txt) = fs::read_to_string(&rpf)
+                    if let Some(raw_rpf) = read_bounded_no_symlink(&rpf, 4096)
+                        && let Ok(txt) = std::str::from_utf8(&raw_rpf)
                         && let Ok(rp) = txt.trim().parse::<i32>()
                         && rp != mypid
                         && rp != ppid
@@ -420,6 +443,9 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
     fuse_mps.reverse();
     let mut used_lazy = false;
     for mp in fuse_mps {
+        if !mp.starts_with('/') {
+            continue;
+        }
         let mut unmounted = false;
         for _ in 0..5 {
             let ok = Command::new("fusermount3")
@@ -505,7 +531,7 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
                 continue;
             };
             let hslug = &caps[1];
-            if slug.is_some_and(|s| s != hslug) {
+            if !valid_slug(hslug) || slug.is_some_and(|s| s != hslug) {
                 continue;
             }
             let hp = base.join("handlers").join(format!("{hslug}.json"));
@@ -521,7 +547,7 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
                     .get("allow_handler_hooks")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if let Ok(ctx_raw) = fs::read(&hctx_p)
+                if let Some(ctx_raw) = read_bounded_no_symlink(&hctx_p, 1024 * 1024)
                     && let Ok(Value::Object(ctx_map)) = serde_json::from_slice::<Value>(&ctx_raw)
                 {
                     let _ = crate::handler::apply_handler(
@@ -650,6 +676,7 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
                 if let Ok(m) = fs::symlink_metadata(&p)
                     && m.is_dir()
                     && !m.file_type().is_symlink()
+                    && m.uid() == uid
                 {
                     remove_dir_force(&p);
                 }
@@ -685,4 +712,28 @@ pub fn cli_main(args: &[String]) -> i32 {
         return 1;
     }
     stop_game(args.first().map(String::as_str), false)
+}
+
+#[cfg(test)]
+mod stop_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_no_symlink_rejects_symlinks_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!("split-stop-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let small = dir.join("small.json");
+        let big = dir.join("big.json");
+        let link = dir.join("link.json");
+        fs::write(&small, b"{}").expect("write small");
+        fs::write(&big, vec![b'a'; 64]).expect("write big");
+        std::os::unix::fs::symlink(&small, &link).expect("symlink");
+
+        assert_eq!(read_bounded_no_symlink(&small, 16).as_deref(), Some(&b"{}"[..]));
+        assert!(read_bounded_no_symlink(&big, 16).is_none());
+        assert!(read_bounded_no_symlink(&link, 16).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

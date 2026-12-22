@@ -20,6 +20,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -277,7 +278,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                 .collect()
         });
     for ps in &prof_names {
-        if ps.is_empty() || ps == "." || ps == ".." || ps.contains('/') || ps.contains('\\') {
+        if ps.is_empty() || ps == "." || ps == ".." || ps.contains('/') || ps.contains('\\') || ps.contains('\0') || ps.starts_with('-') {
             println!("ERROR: Invalid profile name: {ps}");
             return 1;
         }
@@ -289,6 +290,8 @@ pub fn cli_main(args: &[String]) -> i32 {
         .read(true)
         .write(true)
         .truncate(false)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .mode(0o600)
         .open(&lock_fp)
     else {
         println!("ERROR: Cannot open lock file {}", lock_fp.display());
@@ -307,7 +310,7 @@ pub fn cli_main(args: &[String]) -> i32 {
         .map(|d| d.as_nanos().to_string())
         .unwrap_or_else(|_| "0".into());
     let sess_file = sdir.join(format!("{slug}.session"));
-    let _ = fs::write(&sess_file, &sid);
+    let _ = write_atomic(&sess_file, sid.as_bytes(), 0o600);
 
     let rpid_file = sdir.join(format!("{slug}.reaper.pid"));
     if let Ok(txt) = fs::read_to_string(&rpid_file)
@@ -326,7 +329,7 @@ pub fn cli_main(args: &[String]) -> i32 {
     }
 
     let _ = stop::stop_game(Some(slug), true);
-    let _ = fs::write(&sess_file, &sid);
+    let _ = write_atomic(&sess_file, sid.as_bytes(), 0o600);
     for old_s in (players + 1)..=4 {
         let old_log = sdir.join(format!("{slug}.p{old_s}.log"));
         if old_log.is_file() {
@@ -606,7 +609,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                         if !seed_pfx.is_empty() && Path::new(&seed_pfx).is_dir() {
                             println!("  P{slot} cloning prefix ({seed_pfx})...");
                             let st = Command::new("cp")
-                                .args(["-a", "--reflink=auto", &seed_pfx])
+                                .args(["-a", "--reflink=auto", "--", &seed_pfx])
                                 .arg(&pfx)
                                 .status()
                                 .map_err(|e| e.to_string())?;
@@ -649,7 +652,12 @@ pub fn cli_main(args: &[String]) -> i32 {
                         Ok(())
                     })();
                     if let Err(e) = create_res {
-                        let _ = fs::remove_dir_all(&pfx);
+                        if fs::symlink_metadata(&pfx)
+                            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        {
+                            let _ = fs::remove_dir_all(&pfx);
+                        }
                         return Err(e);
                     }
                 }
@@ -735,6 +743,14 @@ pub fn cli_main(args: &[String]) -> i32 {
                 if is_mount(&mnt) {
                     return Err(format!("{} is already mounted! Run split-stop first.", mnt.display()));
                 }
+                for ovl_dir in [&mnt, &wrk] {
+                    if fs::symlink_metadata(ovl_dir)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        return Err(format!("Refusing symlink overlay path: {}", ovl_dir.display()));
+                    }
+                }
                 fs::create_dir_all(&mnt).map_err(|e| e.to_string())?;
                 fs::create_dir_all(&wrk).map_err(|e| e.to_string())?;
                 let lowers: Vec<PathBuf> = [p_ovl.clone(), shared_overlay.clone(), gameroot.clone()]
@@ -748,6 +764,9 @@ pub fn cli_main(args: &[String]) -> i32 {
                 }
                 let up_arg = safe_ovl_arg(&upperdir, &ovl_ldir, "U")?;
                 let wk_arg = safe_ovl_arg(&wrk, &ovl_ldir, "W")?;
+                if !mnt.is_absolute() {
+                    return Err(format!("Overlay mount path must be absolute: {}", mnt.display()));
+                }
                 let ovl_out = Command::new("fuse-overlayfs")
                     .args([
                         "-o",
@@ -756,6 +775,8 @@ pub fn cli_main(args: &[String]) -> i32 {
                         &format!("upperdir={up_arg}"),
                         "-o",
                         &format!("workdir={wk_arg}"),
+                        "-o",
+                        "nosuid,nodev",
                     ])
                     .arg(&mnt)
                     .output()
@@ -1562,7 +1583,13 @@ pub fn cli_main(args: &[String]) -> i32 {
     } else {
         let run_prefix = self_subcmd("split-run", "run");
         let rlog_fp = sdir.join(format!("{slug}.reaper.log"));
-        if let Ok(rf) = File::create(&rlog_fp)
+        if let Ok(rf) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .mode(0o600)
+            .open(&rlog_fp)
             && let Ok(rf_err) = rf.try_clone()
         {
             let mut rcmd = Command::new(&run_prefix[0]);
