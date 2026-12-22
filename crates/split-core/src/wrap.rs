@@ -615,6 +615,22 @@ fn is_safe_host_bind_path(raw: &str, real_rt: &Path) -> bool {
     true
 }
 
+fn wrap_cmd_with_ld_preload(
+    env_bin: &str,
+    ld_preload_val: &str,
+    inner_cmd: Vec<String>,
+) -> Vec<String> {
+    // `--` must precede `NAME=VALUE` operands for POSIX/GNU `env`; putting `--` after
+    // `LD_PRELOAD=...` causes `env` to treat `--` as the executable name.
+    let mut wrapped = vec![
+        env_bin.to_string(),
+        "--".into(),
+        format!("LD_PRELOAD={ld_preload_val}"),
+    ];
+    wrapped.extend(inner_cmd);
+    wrapped
+}
+
 fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
     let sdir = split_run_dir();
     let env_user_map: Map<String, Value> = inst
@@ -1357,9 +1373,7 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         let env_bin = which("env")
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "/usr/bin/env".into());
-        let mut wrapped = vec![env_bin, format!("LD_PRELOAD={ld_preload_val}"), "--".into()];
-        wrapped.extend(inner_cmd);
-        inner_cmd = wrapped;
+        inner_cmd = wrap_cmd_with_ld_preload(&env_bin, &ld_preload_val, inner_cmd);
     }
 
     if inst_bool(inst, "isolate_dbus", false)
@@ -1815,5 +1829,31 @@ mod tests {
             good,
             vec![sdir.join("inst-demo-2.json"), sdir.join("inst-2.json")]
         );
+    }
+
+    #[test]
+    fn ld_preload_env_wrapper_places_double_dash_before_operand() {
+        let cmd = wrap_cmd_with_ld_preload(
+            "/usr/bin/env",
+            "/tmp/libtest.so",
+            vec!["AppRun".into(), "--arg".into()],
+        );
+        assert_eq!(
+            cmd,
+            vec![
+                "/usr/bin/env",
+                "--",
+                "LD_PRELOAD=/tmp/libtest.so",
+                "AppRun",
+                "--arg"
+            ]
+        );
+        if Path::new("/usr/bin/env").is_file() && Path::new("/bin/true").is_file() {
+            let st = Command::new(&cmd[0])
+                .args(["--", "LD_PRELOAD=", "/bin/true"])
+                .status()
+                .expect("run env");
+            assert!(st.success(), "env rejected operand ordering");
+        }
     }
 }
