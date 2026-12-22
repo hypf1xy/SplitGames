@@ -53,7 +53,7 @@ jobs:
       - name: ShellCheck scripts
         run: |
           command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck)
-          shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag install.sh scripts/build-appimage.sh
+          shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag install.sh scripts/build-appimage.sh scripts/split-update
 
   gui:
     if: github.event_name != 'schedule'
@@ -78,6 +78,8 @@ jobs:
         run: cargo clippy --locked -p split-gui --all-targets -- -D warnings
       - name: Build split-gui
         run: cargo build --locked -p split-gui
+      - name: Test split-gui
+        run: cargo test --locked -p split-gui
       - name: Run qmllint
         run: |
           QMLLINT="$(command -v qmllint || command -v qmllint6 || true)"

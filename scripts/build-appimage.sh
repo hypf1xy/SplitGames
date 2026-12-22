@@ -5,7 +5,7 @@ umask 022
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)}"
 OUT_DIR="${2:-$ROOT_DIR/dist}"
-TOOLS_DIR="${TOOLS_DIR:-${RUNNER_TEMP:-/tmp}/splitgames-appimage-tools}"
+TOOLS_DIR="${TOOLS_DIR:-${RUNNER_TEMP:-${XDG_CACHE_HOME:-$HOME/.cache}}/splitgames-appimage-tools}"
 WORK_DIR="$(mktemp -d)"
 APPDIR="$WORK_DIR/SplitGames.AppDir"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -27,14 +27,16 @@ fi
 QT_QML_DIR="$("$QMAKE_BIN" -query QT_INSTALL_QML)"
 QT_PLUGINS_DIR="$("$QMAKE_BIN" -query QT_INSTALL_PLUGINS)"
 
-mkdir -p "$OUT_DIR" "$TOOLS_DIR" "$APPDIR/usr/bin" "$APPDIR/usr/lib/splitgames"
+mkdir -p "$OUT_DIR" "$APPDIR/usr/bin" "$APPDIR/usr/lib/splitgames"
+mkdir -p "$TOOLS_DIR"
+chmod 0700 "$TOOLS_DIR"
 
 # 1) Release ikilileri zaten hazir degilse derle
 if [ ! -x "$ROOT_DIR/target/release/split-gui" ] || [ ! -x "$ROOT_DIR/target/release/splitgames" ]; then
   (
     cd "$ROOT_DIR"
-    cargo build --release -p split-cli -p split-backdrop -p split-tui -p split-net
-    cargo build --release -p split-gui
+    cargo build --locked --release -p split-cli -p split-backdrop -p split-tui -p split-net
+    cargo build --locked --release -p split-gui
   )
 fi
 
@@ -122,7 +124,7 @@ export NO_STRIP=1
   --icon-filename "splitgames" \
   --plugin qt
 
-# 5) Kirigami + org.kde.desktop + Wayland eklentilerini eksiksiz kopyala
+# 5) Gerekli QML modulleri ve Wayland eklentilerini eksiksiz kopyala
 copy_qml_mod() {
   local rel="$1"
   if [ -d "$QT_QML_DIR/$rel" ] && [ ! -d "$APPDIR/usr/qml/$rel" ]; then
@@ -255,6 +257,8 @@ case "${1:-}" in
     echo "Install root helpers manually with:"
     echo "  sudo install -o root -g root -m 0755 $DEST/split-netexec /usr/local/sbin/split-netexec"
     echo "  sudo install -o root -g root -m 0755 $DEST/split-lan-relay /usr/local/sbin/split-lan-relay"
+    echo "  sudo install -o root -g root -m 0755 $DEST/split-net-setup /usr/local/sbin/split-net-setup"
+    echo "  sudo install -o root -g root -m 0755 $DEST/split-net-diag /usr/local/sbin/split-net-diag"
     exit 0
     ;;
 esac

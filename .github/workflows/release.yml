@@ -51,11 +51,17 @@ jobs:
           cargo build --release --locked -p split-cli -p split-backdrop -p split-tui -p split-net -p split-gui
       - name: Package tarball and AppImage
         run: |
+          CARGO_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
+            if [ "${TAG}" != "v${CARGO_VER}" ]; then
+              echo "ERROR: Tag ${TAG} does not match Cargo.toml version v${CARGO_VER}" >&2
+              exit 1
+            fi
           else
-            TAG="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-dev"
+            TAG="v${CARGO_VER}-dev"
           fi
+          printf 'TAG=%s\n' "${TAG}" >> "${GITHUB_ENV}"
           PKG="splitgames-${TAG}-linux-x86_64"
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}/bin" "${STAGE}/assets/icons" "${STAGE}/desktop"
@@ -79,7 +85,8 @@ jobs:
           ls -lh dist/
       - name: Smoke test and inspect AppImage
         run: |
-          IMG="$(echo dist/SplitGames-*-x86_64.AppImage)"
+          IMG="dist/SplitGames-${TAG}-x86_64.AppImage"
+          test -f "$IMG"
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           CHK_DIR="$(mktemp -d)"
           chmod 700 "$XDG_RUNTIME_DIR"
@@ -92,6 +99,7 @@ jobs:
             test -f squashfs-root/usr/plugins/platforms/libqxcb.so
             ls -la squashfs-root/usr/plugins/platforms/
             test -x squashfs-root/usr/lib/splitgames/split-netexec
+            test -x squashfs-root/usr/lib/splitgames/split-lan-relay
             for bin in squashfs-root/usr/bin/split-gui-rs squashfs-root/usr/bin/splitgames squashfs-root/usr/plugins/platforms/libqxcb.so squashfs-root/usr/plugins/platforms/libqwayland.so; do
               [ -e "$bin" ] || continue
               LDD_OUT="$(LD_LIBRARY_PATH="$CHK_DIR/squashfs-root/usr/lib" ldd "$bin")"

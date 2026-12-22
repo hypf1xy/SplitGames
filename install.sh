@@ -72,8 +72,8 @@ if [ "$FORCE_BUILD" -eq 1 ] || [ ! -d "$ROOT_DIR/bin" ]; then
   echo "[install.sh] Building release binaries..."
   (
     cd "$ROOT_DIR"
-    cargo build --release -p split-cli -p split-backdrop -p split-tui -p split-net
-    cargo build --release -p split-gui
+    cargo build --locked --release -p split-cli -p split-backdrop -p split-tui -p split-net
+    cargo build --locked --release -p split-gui
   )
   SRC_BIN="$ROOT_DIR/target/release"
   GUI_SRC="$SRC_BIN/split-gui"
@@ -110,10 +110,15 @@ if [ "$WITH_NET" -eq 1 ]; then
   echo "[install.sh] Installing split-net root helpers to /usr/local/sbin (via sudo)..."
   sudo install -o root -g root -m 0755 "$SRC_BIN/split-netexec" /usr/local/sbin/split-netexec
   sudo install -o root -g root -m 0755 "$SRC_BIN/split-lan-relay" /usr/local/sbin/split-lan-relay
+  for script in split-net-setup split-net-diag; do
+    if [ -f "$ROOT_DIR/system/sbin/$script" ]; then
+      sudo install -o root -g root -m 0755 "$ROOT_DIR/system/sbin/$script" "/usr/local/sbin/$script"
+    fi
+  done
   echo "[install.sh] Done. Restart split-lan-relay.service if it is currently active:"
   echo "  sudo systemctl restart split-lan-relay.service"
 else
-  echo "[install.sh] Skipped root helpers. To install/update /usr/local/sbin/split-{netexec,lan-relay}, re-run with --with-net."
+  echo "[install.sh] Skipped root helpers. To install/update /usr/local/sbin/split-{netexec,lan-relay,net-setup,net-diag}, re-run with --with-net."
   for helper in split-netexec split-lan-relay; do
     inst="/usr/local/sbin/$helper"
     built="$SRC_BIN/$helper"
@@ -122,6 +127,17 @@ else
       h_built="$(sha256sum "$built" | awk '{print $1}')"
       if [ "$h_inst" != "$h_built" ]; then
         echo "[install.sh] WARN: $inst is OUTDATED vs $built! Run: ./install.sh --with-net && sudo systemctl restart split-lan-relay.service" >&2
+      fi
+    fi
+  done
+  for script in split-net-setup split-net-diag; do
+    inst="/usr/local/sbin/$script"
+    built="$ROOT_DIR/system/sbin/$script"
+    if [ -f "$inst" ] && [ -f "$built" ]; then
+      h_inst="$(sha256sum "$inst" | awk '{print $1}')"
+      h_built="$(sha256sum "$built" | awk '{print $1}')"
+      if [ "$h_inst" != "$h_built" ]; then
+        echo "[install.sh] WARN: $inst is OUTDATED vs $built! Run: ./install.sh --with-net" >&2
       fi
     fi
   done

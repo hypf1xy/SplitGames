@@ -9,7 +9,7 @@ log() { [ "$QUIET" -eq 0 ] && echo "$@" || true; }
 
 cd "$WS"
 log "[split-update] cargo clippy..."
-CLIPPY_ARGS=(-p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-gui --all-targets -- -D warnings)
+CLIPPY_ARGS=(--locked -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-gui --all-targets -- -D warnings)
 if [ "$QUIET" -eq 1 ]; then
   cargo clippy "${CLIPPY_ARGS[@]}" >/dev/null
 else
@@ -18,11 +18,11 @@ fi
 
 log "[split-update] cargo test (core, net, scan, shim, padfwd, rtc, gui)..."
 if [ "$QUIET" -eq 1 ]; then
-  cargo test -p split-core --lib >/dev/null
-  cargo test -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-gui >/dev/null
+  cargo test --locked -p split-core --lib >/dev/null
+  cargo test --locked -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-gui >/dev/null
 else
-  cargo test -p split-core --lib
-  cargo test -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-gui
+  cargo test --locked -p split-core --lib
+  cargo test --locked -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-gui
 fi
 
 QMLLINT="$(command -v qmllint || command -v qmllint6 || true)"
@@ -70,6 +70,17 @@ for helper in split-netexec split-lan-relay; do
     h_built="$(sha256sum "$built" | awk '{print $1}')"
     if [ "$h_inst" != "$h_built" ]; then
       echo "[split-update] WARN: $inst is OUTDATED vs $built. Run: ./install.sh --with-net && sudo systemctl restart split-lan-relay.service" >&2
+    fi
+  fi
+done
+for script in split-net-setup split-net-diag; do
+  inst="/usr/local/sbin/$script"
+  built="$WS/system/sbin/$script"
+  if [ -f "$inst" ] && [ -f "$built" ]; then
+    h_inst="$(sha256sum "$inst" | awk '{print $1}')"
+    h_built="$(sha256sum "$built" | awk '{print $1}')"
+    if [ "$h_inst" != "$h_built" ]; then
+      echo "[split-update] WARN: $inst is OUTDATED vs $built. Run: ./install.sh --with-net" >&2
     fi
   fi
 done
