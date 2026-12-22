@@ -11,16 +11,56 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
+fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { nix::libc::geteuid() }
+}
+
+fn peer_uid_matches(stream: &UnixStream, expected_uid: u32) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut cred = nix::libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<nix::libc::ucred>() as nix::libc::socklen_t;
+    // SAFETY: cred points to a valid writable ucred struct matching len.
+    let rc = unsafe {
+        nix::libc::getsockopt(
+            stream.as_raw_fd(),
+            nix::libc::SOL_SOCKET,
+            nix::libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut cred).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && len as usize == std::mem::size_of::<nix::libc::ucred>() && cred.uid == expected_uid
+}
+
 pub fn socket_path(paths: &SplitPaths) -> PathBuf {
     if paths.runtime_dir != Path::new("/tmp") && paths.runtime_dir.is_dir() {
-        paths.gui_ipc_socket()
-    } else {
-        let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000);
-        PathBuf::from(format!("/tmp/split-gui-{uid}.sock"))
+        return paths.gui_ipc_socket();
     }
+    let uid = current_uid();
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    if let Ok(meta) = fs::symlink_metadata(&run_user)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.uid() == uid
+    {
+        return run_user.join("split-gui.sock");
+    }
+    PathBuf::from(format!("/tmp/split-gui-{uid}.sock"))
 }
 
 pub fn try_notify_existing(sock: &Path) -> bool {
+    let my_uid = current_uid();
+    let Ok(meta) = fs::symlink_metadata(sock) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() || meta.uid() != my_uid {
+        return false;
+    }
     let Ok(mut stream) = UnixStream::connect(sock) else {
         return false;
     };
@@ -47,6 +87,7 @@ impl Drop for IpcGuard {
 }
 
 pub fn spawn_server(sock: PathBuf, qt_thread: CxxQtThread<qobject::SplitApp>) -> Option<IpcGuard> {
+    let my_uid = current_uid();
     if let Some(parent) = sock.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -55,15 +96,16 @@ pub fn spawn_server(sock: PathBuf, qt_thread: CxxQtThread<qobject::SplitApp>) ->
         if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
             return None;
         }
-        use std::os::unix::fs::MetadataExt;
-        let my_uid = unsafe { nix::libc::geteuid() };
         let is_sticky = (pmeta.mode() & 0o1000) != 0;
         if pmeta.uid() == my_uid && !is_sticky {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
     if let Ok(meta) = fs::symlink_metadata(&sock) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_socket()
+            || meta.uid() != my_uid
+        {
             return None;
         }
         let _ = fs::remove_file(&sock);
@@ -80,6 +122,9 @@ pub fn spawn_server(sock: PathBuf, qt_thread: CxxQtThread<qobject::SplitApp>) ->
                 break;
             }
             if let Ok(mut s) = conn {
+                if !peer_uid_matches(&s, my_uid) {
+                    continue;
+                }
                 let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
                 let mut buf = [0u8; 32];
                 let _ = s.read(&mut buf);

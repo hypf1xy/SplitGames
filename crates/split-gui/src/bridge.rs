@@ -2003,7 +2003,7 @@ impl qobject::SplitApp {
             return QString::from("{}");
         };
         let ec = paths.bin_dir().join("split-emu-cfg");
-        if sg.is_empty() || !ec.is_file() {
+        if sg.is_empty() || !split_core::validate::valid_slug(&sg) || !ec.is_file() {
             return QString::from("{}");
         }
         let Ok(r) = Command::new(ec)
@@ -2232,11 +2232,11 @@ impl qobject::SplitApp {
             return QString::from(e.to_string().as_str());
         }
         let op = dir.join(format!("{sg}.json"));
-        if !op.exists() {
+        if fs::symlink_metadata(&op).is_err() {
             let tpl = json!({"copy_files": [], "patches": [{"type": "ini", "file": "config.ini", "section": "Display", "key": "Width", "value": "{iw}"}], "delete_on_close": []});
             let mut body = serde_json::to_string_pretty(&tpl).unwrap_or_default();
             body.push('\n');
-            if let Err(e) = fs::write(&op, body) {
+            if let Err(e) = split_core::atomic::atomic_write_bytes(&op, body.as_bytes(), 0o600) {
                 return QString::from(e.to_string().as_str());
             }
         }
@@ -2588,6 +2588,7 @@ impl qobject::SplitApp {
             const BLOCKED_KEYS: &[&str] = &[
                 "PATH", "ENV", "IFS", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                 "XDG_RUNTIME_DIR", "SHELL", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+                "GCONV_PATH", "ZDOTDIR", "SPLIT_BIN_DIR", "SPLIT_GOLDBERG_DIR",
             ];
             !k.is_empty()
                 && !k.starts_with(|c: char| c.is_ascii_digit())
@@ -2648,7 +2649,7 @@ impl qobject::SplitApp {
                 let bak = paths.handlers_dir().join(format!("{sg}.json.bak.{ts}"));
                 let _ = std::fs::copy(&handler_path, &bak);
             }
-            if let Err(e) = split_core::atomic::atomic_write_bytes(&handler_path, &hbytes, 0o644) {
+            if let Err(e) = split_core::atomic::atomic_write_bytes(&handler_path, &hbytes, 0o600) {
                 return QString::from(json!({"err": e.to_string()}).to_string().as_str());
             }
         }
@@ -2730,7 +2731,7 @@ impl qobject::SplitApp {
         };
         out.push(b'\n');
         let dst = paths.split_root().join("recipes").join(format!("{}.json", rec.id));
-        if let Err(e) = split_core::atomic::atomic_write_bytes(&dst, &out, 0o644) {
+        if let Err(e) = split_core::atomic::atomic_write_bytes(&dst, &out, 0o600) {
             return QString::from(e.to_string().as_str());
         }
         let msg = format!("Imported fix recipe: {}", rec.id);

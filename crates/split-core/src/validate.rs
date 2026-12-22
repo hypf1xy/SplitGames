@@ -32,6 +32,7 @@ pub fn validate_profiles(profiles: &[String]) -> Result<Vec<String>, ValidationE
         }
         if raw == "."
             || raw == ".."
+            || raw.starts_with('-')
             || raw.contains(['/', '\\', '\0'])
             || raw.chars().any(char::is_whitespace)
         {
@@ -113,5 +114,16 @@ mod tests {
         assert!(valid_steamid64("76561198000000001"));
         assert!(!valid_steamid64("7656119800000001"));
         assert!(!valid_steamid64("76561188000000001"));
+    }
+}
+
+#[cfg(test)]
+mod validate_profile_flag_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_leading_dash_profile_name() {
+        assert!(validate_profiles(&["-evil".into()]).is_err());
+        assert!(validate_profiles(&["Player1".into()]).is_ok());
     }
 }

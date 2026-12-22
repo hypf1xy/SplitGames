@@ -15,10 +15,16 @@ pub fn spawn_picker(
     filter: String,
 ) {
     thread::spawn(move || {
-        let base_dir = if !start_dir.is_empty() && Path::new(&start_dir).is_dir() {
+        let base_dir = if !start_dir.is_empty()
+            && Path::new(&start_dir).is_absolute()
+            && Path::new(&start_dir).is_dir()
+        {
             start_dir
         } else {
-            std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+            std::env::var("HOME")
+                .ok()
+                .filter(|h| Path::new(h).is_absolute() && Path::new(h).is_dir())
+                .unwrap_or_else(|| "/".to_string())
         };
 
         // 1) Native KDE Plasma dialog (kdialog)
@@ -67,14 +73,16 @@ fn run_kdialog(mode: &str, title: &str, base_dir: &str, filter: &str) -> Option<
         }
         "save" => {
             cmd.arg("--getsavefilename").arg(base_dir);
-            if !filter.trim().is_empty() {
-                cmd.arg(filter.trim());
+            let f = filter.trim();
+            if !f.is_empty() && !f.starts_with('-') {
+                cmd.arg(f);
             }
         }
         _ => {
             cmd.arg("--getopenfilename").arg(base_dir);
-            if !filter.trim().is_empty() {
-                cmd.arg(filter.trim());
+            let f = filter.trim();
+            if !f.is_empty() && !f.starts_with('-') {
+                cmd.arg(f);
             }
         }
     }

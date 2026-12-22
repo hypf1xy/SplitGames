@@ -23,7 +23,20 @@ impl SplitPaths {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+            .unwrap_or_else(|| {
+                use std::os::unix::fs::MetadataExt;
+                let uid = nix::unistd::getuid().as_raw();
+                let run_user = PathBuf::from(format!("/run/user/{uid}"));
+                if let Ok(meta) = std::fs::symlink_metadata(&run_user)
+                    && meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && meta.uid() == uid
+                {
+                    run_user
+                } else {
+                    PathBuf::from(format!("/tmp/split-user-{uid}"))
+                }
+            });
 
         Ok(Self {
             home,

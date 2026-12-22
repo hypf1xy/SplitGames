@@ -177,6 +177,8 @@ impl UserspaceRelayBroker {
                 socket_path.display().to_string(),
             ));
         }
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX);
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -185,14 +187,18 @@ impl UserspaceRelayBroker {
             if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
                 return Err(BrokerError::InvalidSocketPath(parent.display().to_string()));
             }
-            use std::os::unix::fs::MetadataExt;
             let is_shared = (pmeta.mode() & 0o1002) != 0;
-            if !is_shared {
+            if !is_shared && pmeta.uid() == my_uid {
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
             }
         }
         match fs::symlink_metadata(socket_path) {
             Ok(meta) if meta.file_type().is_socket() => {
+                if meta.uid() != my_uid {
+                    return Err(BrokerError::InvalidSocketPath(
+                        socket_path.display().to_string(),
+                    ));
+                }
                 fs::remove_file(socket_path)?;
             }
             Ok(_) => return Err(BrokerError::NotASocket(socket_path.to_path_buf())),

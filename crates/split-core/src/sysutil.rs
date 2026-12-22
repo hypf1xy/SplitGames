@@ -49,10 +49,23 @@ pub(crate) fn runtime_root() -> PathBuf {
 }
 
 pub(crate) fn runtime_root_or_tmp() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .filter(|p| p.is_absolute())
+    {
+        return rt;
+    }
+    let uid = getuid().as_raw();
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    if let Ok(meta) = fs::symlink_metadata(&run_user)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.uid() == uid
+    {
+        return run_user;
+    }
+    PathBuf::from(format!("/tmp/split-user-{uid}"))
 }
 
 pub(crate) fn split_run_dir() -> PathBuf {
@@ -60,12 +73,29 @@ pub(crate) fn split_run_dir() -> PathBuf {
 }
 
 pub(crate) fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
     if let Ok(meta) = fs::symlink_metadata(dir)
-        && meta.uid() == getuid().as_raw()
+        && (meta.file_type().is_symlink() || !meta.is_dir())
     {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing non-directory or symlink path: {}", dir.display()),
+        ));
     }
+    fs::create_dir_all(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing non-directory or symlink path: {}", dir.display()),
+        ));
+    }
+    if meta.uid() != getuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Directory not owned by current user: {}", dir.display()),
+        ));
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
@@ -109,7 +139,7 @@ pub(crate) fn is_executable_file(p: &Path) -> bool {
 pub(crate) fn resolve_tool(name: &str) -> PathBuf {
     if let Some(bd) = std::env::var_os("SPLIT_BIN_DIR").filter(|s| !s.is_empty()) {
         let cand = PathBuf::from(bd).join(name);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return cand;
         }
     }
@@ -117,12 +147,12 @@ pub(crate) fn resolve_tool(name: &str) -> PathBuf {
         && let Some(dir) = exe.parent()
     {
         let cand = dir.join(name);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return cand;
         }
     }
     let local = home_dir().join(".local/bin").join(name);
-    if local.is_file() {
+    if is_executable_file(&local) {
         return local;
     }
     which(name).unwrap_or_else(|| PathBuf::from(name))
@@ -134,9 +164,31 @@ pub(crate) fn realpath_lenient(path: &Path) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
+    const MAX_SYMLINK_HOPS: usize = 16;
     let mut existing = abs.clone();
     let mut tail: Vec<OsString> = Vec::new();
+    let mut hops = 0usize;
     while !existing.exists() {
+        if hops < MAX_SYMLINK_HOPS
+            && let Ok(meta) = fs::symlink_metadata(&existing)
+            && meta.file_type().is_symlink()
+            && let Ok(target) = fs::read_link(&existing)
+        {
+            let mut next = if target.is_absolute() {
+                target
+            } else {
+                existing
+                    .parent()
+                    .unwrap_or_else(|| Path::new("/"))
+                    .join(target)
+            };
+            for comp in tail.drain(..).rev() {
+                next.push(comp);
+            }
+            existing = normalize_lexical(&next);
+            hops += 1;
+            continue;
+        }
         if let Some(name) = existing.file_name() {
             tail.push(name.to_os_string());
         }
@@ -493,6 +545,14 @@ fn make_writable_recursive(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn copy_dir_recursive_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Ok(dmeta) = fs::symlink_metadata(dst)
+        && dmeta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing symlink destination dir: {}", dst.display()),
+        ));
+    }
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -506,6 +566,12 @@ pub(crate) fn copy_dir_recursive_symlinks(src: &Path, dst: &Path) -> io::Result<
         } else if meta.is_dir() {
             copy_dir_recursive_symlinks(&sp, &dp)?;
         } else {
+            if fs::symlink_metadata(&dp)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file(&dp);
+            }
             fs::copy(&sp, &dp)?;
             let _ = fs::set_permissions(&dp, meta.permissions());
         }
@@ -556,5 +622,60 @@ mod tests {
             win_cmdline_quote(&["--name".into(), "Player 1".into(), "a\\b\"".into()]),
             "--name \"Player 1\" a\\b\\\""
         );
+    }
+}
+
+#[cfg(test)]
+mod sysutil_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn ensure_dir_0700_refuses_symlinks_and_realpath_resolves_broken_links() {
+        let root = std::env::temp_dir().join(format!("split-sysutil-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir");
+        let real_d = root.join("real");
+        ensure_dir_0700(&real_d).expect("ensure real");
+        let sym_d = root.join("sym");
+        std::os::unix::fs::symlink(&real_d, &sym_d).expect("sym");
+        assert!(ensure_dir_0700(&sym_d).is_err());
+
+        let broken = root.join("broken");
+        let missing = root.join("target-missing");
+        std::os::unix::fs::symlink(&missing, &broken).expect("broken link");
+        assert_eq!(realpath_lenient(&broken), realpath_lenient(&missing));
+
+        let loop_a = root.join("loop_a");
+        let loop_b = root.join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).expect("loop a");
+        std::os::unix::fs::symlink(&loop_a, &loop_b).expect("loop b");
+        let _ = realpath_lenient(&loop_a); // Must terminate without hanging
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_dir_recursive_preserves_src_symlinks_and_unlinks_dst_symlink() {
+        let root = std::env::temp_dir().join(format!("split-copy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let outside = root.join("outside.txt");
+        fs::create_dir_all(src.join("dosdevices")).expect("mkdir src");
+        fs::create_dir_all(&dst).expect("mkdir dst");
+        fs::write(&outside, b"ORIGINAL").expect("write outside");
+        fs::write(src.join("file.txt"), b"NEW").expect("write file");
+        std::os::unix::fs::symlink("../drive_c", src.join("dosdevices/c:")).expect("c:");
+        std::os::unix::fs::symlink(&outside, dst.join("file.txt")).expect("planted");
+
+        copy_dir_recursive_symlinks(&src, &dst).expect("copy");
+        assert_eq!(fs::read(&outside).expect("outside"), b"ORIGINAL");
+        assert_eq!(fs::read(dst.join("file.txt")).expect("copied"), b"NEW");
+        assert_eq!(
+            fs::read_link(dst.join("dosdevices/c:")).expect("link"),
+            PathBuf::from("../drive_c")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
