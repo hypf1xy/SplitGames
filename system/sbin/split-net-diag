@@ -1,6 +1,7 @@
 #!/usr/bin/bash
 set -u
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
 if [[ $# -ne 0 ]]; then
   echo "HATA: Arguman kabul edilmez." >&2
   exit 2
@@ -14,6 +15,10 @@ iptables -t nat -S 2>/dev/null || true
 echo "--- BRIDGE ---"
 echo "multicast_snooping=$(cat /sys/class/net/br-split/bridge/multicast_snooping 2>/dev/null || echo yok)"
 echo "br_netfilter=$(lsmod | grep -q '^br_netfilter ' && echo yuklu || echo yok)"
+echo "bridge_nf_call_iptables=$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || echo yok)"
+echo "br_split_nf_call_iptables=$(cat /sys/class/net/br-split/bridge/nf_call_iptables 2>/dev/null || echo yok)"
+iptables -S SPLIT_ISO_IN 2>/dev/null || echo "(SPLIT_ISO_IN yok)"
+iptables -S SPLIT_ISO_FWD 2>/dev/null || echo "(SPLIT_ISO_FWD yok)"
 bridge link show dev br-split 2>/dev/null || true
 bridge mdb show dev br-split 2>/dev/null || true
 for i in 1 2 3 4; do

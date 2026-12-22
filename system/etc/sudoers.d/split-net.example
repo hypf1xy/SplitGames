@@ -1,2 +1,2 @@
 <YOUR_USER> ALL=(root) NOPASSWD: /usr/local/sbin/split-netexec
-<YOUR_USER> ALL=(root) NOPASSWD: /usr/local/sbin/split-net-diag
+<YOUR_USER> ALL=(root) NOPASSWD: /usr/local/sbin/split-net-diag ""

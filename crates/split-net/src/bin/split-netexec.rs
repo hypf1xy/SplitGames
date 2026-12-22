@@ -489,6 +489,42 @@ fn pgrp_alive(pgid: i32) -> bool {
     rc == 0 || Errno::last() == Errno::EPERM
 }
 
+fn parse_proc_stat_state_pgrp(stat: &str) -> Option<(char, i32)> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    let mut fields = after_comm.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    Some((state, pgrp))
+}
+
+fn pgrp_has_live_member(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pgrp_alive(pgid);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(entry.path().join("stat")) else {
+            continue;
+        };
+        let stat = String::from_utf8_lossy(&raw);
+        if let Some((state, pgrp)) = parse_proc_stat_state_pgrp(&stat)
+            && pgrp == pgid
+            && !matches!(state, 'Z' | 'X' | 'x')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn terminate_pgrp_and_reap(child_pid: i32, child_pidfd: &OwnedFd) -> Result<(), String> {
     if child_pid <= 1 {
         return Err(format!("gecersiz child pid: {child_pid}"));
@@ -523,10 +559,11 @@ fn terminate_pgrp_and_reap(child_pid: i32, child_pidfd: &OwnedFd) -> Result<(), 
 
     // Zombi henuz reap edilmedigi icin PGID bu noktada geri donusturulemez.
     if child_exited {
-        while pgrp_alive(child_pid) && Instant::now() < deadline {
+        // kill(-pgid, 0) zombi lideri canli sayar; yalnizca zombi olmayan uyeleri bekle.
+        while pgrp_has_live_member(child_pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        if pgrp_alive(child_pid) {
+        if pgrp_has_live_member(child_pid) {
             let _ = killpg(pgrp, Signal::SIGKILL);
         }
     } else {
@@ -697,5 +734,42 @@ mod tests {
         assert!(parse_env_object(br#"{"NONSTR":123}"#).is_err());
         assert!(parse_env_object(br#"{"SPLIT_WATCH_PID":"1"}"#).is_err());
         assert!(parse_env_object(br#"{"SPLIT_WATCH_PID":"0123"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_proc_stat_with_spaces_and_parens_in_comm() {
+        let zombie = "4242 (my (weird) game) Z 100 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
+        assert_eq!(parse_proc_stat_state_pgrp(zombie), Some(('Z', 4242)));
+        let live = "4243 (child proc) S 4242 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
+        assert_eq!(parse_proc_stat_state_pgrp(live), Some(('S', 4242)));
+        assert_eq!(parse_proc_stat_state_pgrp("broken"), None);
+    }
+
+    // terminate_pgrp_and_reap cocugu waitpid_retry ile reap eder; child.wait() ECHILD doner.
+    #[allow(clippy::zombie_processes)]
+    #[test]
+    fn terminate_pgrp_does_not_stall_on_zombie_leader() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        // SAFETY: closure icinde yalnizca async-signal-safe setsid cagrilir.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn sleep");
+        let child_pid = i32::try_from(child.id()).expect("pid i32");
+        let child_pidfd = pidfd_open(child_pid).expect("pidfd_open");
+
+        let start = Instant::now();
+        terminate_pgrp_and_reap(child_pid, &child_pidfd).expect("terminate_pgrp_and_reap");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "temiz kapanis zombi lider yuzunden takildi: {:?}",
+            start.elapsed()
+        );
     }
 }

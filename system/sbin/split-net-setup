@@ -6,8 +6,17 @@ export LC_ALL=C
 STATE_DIR="/run/split-net"
 FORCE=0
 CMD="${1:-start}"
-if [[ "${2:-}" == "--force" ]]; then
-  FORCE=1
+if [[ $# -gt 2 ]]; then
+  echo "Kullanim: $0 {start|restart|stop} [--force]" >&2
+  exit 2
+fi
+if [[ $# -eq 2 ]]; then
+  if [[ "$2" == "--force" ]]; then
+    FORCE=1
+  else
+    echo "Kullanim: $0 {start|restart|stop} [--force]" >&2
+    exit 2
+  fi
 fi
 
 has_active_pids() {
@@ -26,8 +35,14 @@ restore_host_state() {
   if [[ -f "$STATE_DIR/prev_bridge_nf_iptables" ]]; then
     local prev
     prev="$(cat "$STATE_DIR/prev_bridge_nf_iptables" 2>/dev/null || true)"
-    if [[ "$prev" == "0" || "$prev" == "1" ]] && [[ -w /proc/sys/net/bridge/bridge-nf-call-iptables ]]; then
-      sysctl -q -w "net.bridge.bridge-nf-call-iptables=$prev" 2>/dev/null || true
+    if [[ "$prev" == "0" || "$prev" == "1" ]]; then
+      if [[ -w /proc/sys/net/bridge/bridge-nf-call-iptables ]]; then
+        if ! sysctl -q -w "net.bridge.bridge-nf-call-iptables=$prev" 2>/dev/null; then
+          echo "UYARI: bridge-nf-call-iptables=$prev geri yuklenemedi." >&2
+        fi
+      else
+        echo "UYARI: bridge-nf-call-iptables=$prev geri yuklenemedi (yazilabilir degil)." >&2
+      fi
     fi
     rm -f "$STATE_DIR/prev_bridge_nf_iptables"
   fi
@@ -46,15 +61,23 @@ cleanup() {
     ip link del "veth-sp$i" 2>/dev/null || true
   done
   if command -v iptables >/dev/null 2>&1; then
-    iptables -D INPUT -i br-split -j SPLIT_ISO_IN 2>/dev/null || true
+    while iptables -D INPUT -i br-split -j SPLIT_ISO_IN 2>/dev/null; do :; done
     iptables -F SPLIT_ISO_IN 2>/dev/null || true
     iptables -X SPLIT_ISO_IN 2>/dev/null || true
-    iptables -D FORWARD -i br-split -j SPLIT_ISO_FWD 2>/dev/null || true
+    while iptables -D FORWARD -i br-split -j SPLIT_ISO_FWD 2>/dev/null; do :; done
     iptables -F SPLIT_ISO_FWD 2>/dev/null || true
     iptables -X SPLIT_ISO_FWD 2>/dev/null || true
   fi
   ip link del br-split 2>/dev/null || true
   restore_host_state
+}
+
+on_setup_err() {
+  local rc=$?
+  trap - ERR
+  set +e
+  cleanup
+  exit "$rc"
 }
 
 case "$CMD" in
@@ -63,17 +86,19 @@ case "$CMD" in
       exit 1
     fi
     cleanup
+    trap on_setup_err ERR
     mkdir -p "$STATE_DIR"
     ip link add name br-split type bridge stp_state 0 forward_delay 0 mcast_snooping 0
     ip addr add 10.200.1.254/24 brd 10.200.1.255 dev br-split
-    ip link set br-split up
     if [[ -w /proc/sys/net/ipv6/conf/br-split/disable_ipv6 ]]; then
       echo 1 > /proc/sys/net/ipv6/conf/br-split/disable_ipv6 2>/dev/null || echo "UYARI: br-split IPv6 kapatilamadi." >&2
     fi
+    ip link set br-split up
 
     ms="$(cat /sys/class/net/br-split/bridge/multicast_snooping 2>/dev/null || true)"
     if [[ "$ms" != "0" ]]; then
       echo "HATA: br-split multicast_snooping=0 ayarlanamadi (deger=$ms)" >&2
+      trap - ERR
       cleanup
       exit 1
     fi
@@ -92,9 +117,15 @@ case "$CMD" in
 
     for i in 1 2 3 4; do
       ip netns add "split-p$i"
+      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
+      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
+      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.lo.disable_ipv6=1 2>/dev/null || true
       ip -n "split-p$i" link set lo up
       ip link add "veth-sp$i" type veth peer name "sp$i" netns "split-p$i"
       ip link set "veth-sp$i" master br-split
+      if [[ -w "/proc/sys/net/ipv6/conf/veth-sp$i/disable_ipv6" ]]; then
+        echo 1 > "/proc/sys/net/ipv6/conf/veth-sp$i/disable_ipv6" 2>/dev/null || echo "UYARI: veth-sp$i IPv6 kapatilamadi." >&2
+      fi
       ip link set "veth-sp$i" up
       ip -n "split-p$i" addr add "10.200.1.$i/24" brd 10.200.1.255 dev "sp$i"
       ip -n "split-p$i" link set "sp$i" up
@@ -102,11 +133,6 @@ case "$CMD" in
       ip -n "split-p$i" route replace 224.0.0.0/4 dev "sp$i" 2>/dev/null || true
       ip netns exec "split-p$i" sysctl -q -w net.ipv4.conf.lo.route_localnet=1
       ip netns exec "split-p$i" sysctl -q -w net.ipv4.conf.all.route_localnet=1
-      if [[ -w "/proc/sys/net/ipv6/conf/veth-sp$i/disable_ipv6" ]]; then
-        echo 1 > "/proc/sys/net/ipv6/conf/veth-sp$i/disable_ipv6" 2>/dev/null || echo "UYARI: veth-sp$i IPv6 kapatilamadi." >&2
-      fi
-      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
-      ip netns exec "split-p$i" sysctl -q -w net.ipv6.conf.lo.disable_ipv6=1 2>/dev/null || true
       if command -v iptables >/dev/null 2>&1; then
         for k in 1 2 3 4; do
           if ! ip netns exec "split-p$i" iptables -A INPUT -i lo -d "127.0.0.1$k" -j DROP 2>/dev/null; then
@@ -120,13 +146,13 @@ case "$CMD" in
       iptables -N SPLIT_ISO_IN 2>/dev/null || iptables -F SPLIT_ISO_IN
       iptables -A SPLIT_ISO_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
       iptables -A SPLIT_ISO_IN -j DROP
-      iptables -D INPUT -i br-split -j SPLIT_ISO_IN 2>/dev/null || true
+      while iptables -D INPUT -i br-split -j SPLIT_ISO_IN 2>/dev/null; do :; done
       iptables -I INPUT 1 -i br-split -j SPLIT_ISO_IN
 
       iptables -N SPLIT_ISO_FWD 2>/dev/null || iptables -F SPLIT_ISO_FWD
       iptables -A SPLIT_ISO_FWD -o br-split -j ACCEPT
       iptables -A SPLIT_ISO_FWD -j DROP
-      iptables -D FORWARD -i br-split -j SPLIT_ISO_FWD 2>/dev/null || true
+      while iptables -D FORWARD -i br-split -j SPLIT_ISO_FWD 2>/dev/null; do :; done
       iptables -I FORWARD 1 -i br-split -j SPLIT_ISO_FWD
     else
       echo "UYARI: iptables bulunamadi; br-split host/dis-ag izolasyonu atlandi." >&2
@@ -139,6 +165,7 @@ case "$CMD" in
         fi
       fi
     fi
+    trap - ERR
     ;;
   stop)
     if [[ "$FORCE" -ne 1 ]] && has_active_pids; then
