@@ -6,6 +6,8 @@
 #include <QDesktopServices>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QKeyCombination>
+#include <QKeySequence>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
@@ -61,4 +63,42 @@ void sg_set_app_icon() {
 
 void sg_set_app_version(const QString& version) {
     QCoreApplication::setApplicationVersion(version);
+}
+
+QString sg_format_key_sequence(int key, int modifiers) {
+    if (key == 0 || key == Qt::Key_unknown) {
+        return QString();
+    }
+    switch (key) {
+    case Qt::Key_Shift:
+    case Qt::Key_Control:
+    case Qt::Key_Meta:
+    case Qt::Key_Alt:
+    case Qt::Key_AltGr:
+    case Qt::Key_CapsLock:
+    case Qt::Key_NumLock:
+    case Qt::Key_ScrollLock:
+    case Qt::Key_Super_L:
+    case Qt::Key_Super_R:
+    case Qt::Key_Hyper_L:
+    case Qt::Key_Hyper_R:
+        return QString();
+    case Qt::Key_Backtab:
+        key = Qt::Key_Tab;
+        break;
+    default:
+        break;
+    }
+
+    const Qt::KeyboardModifiers mods =
+        Qt::KeyboardModifiers(modifiers) & (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier | Qt::MetaModifier);
+    const bool has_cmd_mod =
+        mods.testFlag(Qt::ControlModifier) || mods.testFlag(Qt::AltModifier) || mods.testFlag(Qt::MetaModifier);
+    const bool is_fn = (key >= Qt::Key_F1 && key <= Qt::Key_F35);
+    if (!has_cmd_mod && !is_fn) {
+        return QString();
+    }
+
+    const QKeySequence seq(QKeyCombination(mods, static_cast<Qt::Key>(key)));
+    return seq.toString(QKeySequence::PortableText);
 }

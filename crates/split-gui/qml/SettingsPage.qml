@@ -16,6 +16,30 @@ Item {
     property string msgTitle: ""
     property string msgBody: ""
     property bool dirty: false
+    property string capturingAction: ""
+    readonly property bool capturingShortcut: capturingAction.length > 0
+    readonly property var padBtnChoices: ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "Start", "Select", "None"]
+
+    function cancelCapture() { capturingAction = "" }
+    function beginCapture(act, item) {
+        capturingAction = (capturingAction === act) ? "" : act
+        if (capturingAction.length > 0 && item) item.forceActiveFocus()
+    }
+    function handleCapturedKey(act, ev) {
+        if (capturingAction !== act) return false
+        ev.accepted = true
+        if (ev.key === Qt.Key_Escape && ev.modifiers === Qt.NoModifier) {
+            cancelCapture()
+            return true
+        }
+        const seq = st.backend.formatKeySequence(ev.key, ev.modifiers)
+        if (!seq || seq.length === 0) return true
+        const err = st.backend.setKeyBinding(act, seq)
+        cancelCapture()
+        if (err && err.length > 0) st.showMsg(I18n.t("common.error"), err)
+        return true
+    }
+    onTabIdxChanged: cancelCapture()
 
     readonly property bool wideNav: st.width >= 820
     readonly property var runnersList: {
@@ -450,14 +474,143 @@ Item {
                                     SgButton { text: I18n.t("common.apply"); onClicked: { const e = st.backend.applyEmergencyShortcut(edEmerg.text); if (e) st.showMsg(I18n.t("common.error"), e); else st.showMsg(I18n.t("common.ok"), I18n.tr("split-stop.desktop updated atomically.", "split-stop.desktop atomik olarak güncellendi.")) } }
                                 }
                                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
-                                Text {
+                                GridLayout {
                                     Layout.fillWidth: true
-                                    color: Theme.textMuted; font.pixelSize: Theme.fontSm; font.family: Theme.monoFamily
-                                    wrapMode: Text.WordWrap
-                                    text: I18n.tr(
-                                        "In-app: Ctrl+L Launch · Ctrl+K Stop · Ctrl+T Swap · Ctrl+R Refresh · F11 Big Picture\nIn-game: Emergency Stop Key above (split-stop.desktop) or Hold Start+Select (2s)",
-                                        "Uygulama içi: Ctrl+L Başlat · Ctrl+K Durdur · Ctrl+T Değiştir · Ctrl+R Yenile · F11 Big Picture\nOyun içi: Yukarıdaki Acil Durdurma Tuşu (split-stop.desktop) veya Start+Select (2 sn basılı)"
-                                    )
+                                    columns: st.width >= 740 ? 2 : 1
+                                    columnSpacing: 16
+                                    rowSpacing: 8
+
+                                    Repeater {
+                                        model: [
+                                            { act: "launch",     label: I18n.t("lib.launch"),    seq: st.backend.scLaunch },
+                                            { act: "stop",       label: I18n.t("lib.stop"),      seq: st.backend.scStop },
+                                            { act: "swap",       label: I18n.t("lib.swap"),      seq: st.backend.scSwap },
+                                            { act: "refresh",    label: I18n.t("common.refresh"),seq: st.backend.scRefresh },
+                                            { act: "fullscreen", label: "Big Picture",           seq: st.backend.scFullscreen }
+                                        ]
+                                        delegate: RowLayout {
+                                            id: kbRow
+                                            required property var modelData
+                                            readonly property bool isCap: st.capturingAction === modelData.act
+                                            Layout.fillWidth: true
+                                            spacing: 10
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: kbRow.modelData.label
+                                                color: Theme.textMuted
+                                                font.pixelSize: Theme.fontSm
+                                                elide: Text.ElideRight
+                                            }
+                                            SgButton {
+                                                id: capBtn
+                                                implicitWidth: 136
+                                                implicitHeight: 30
+                                                checked: kbRow.isCap
+                                                variant: kbRow.isCap ? "secondary" : "ghost"
+                                                text: kbRow.isCap ? I18n.tr("Press keys…", "Tuşa basın…") : kbRow.modelData.seq
+                                                tipText: kbRow.isCap
+                                                         ? I18n.tr("Press a Ctrl/Alt/Meta + key or F1–F12 shortcut (Esc to cancel).", "Ctrl/Alt/Meta + tuş veya F1–F12 kombinasyonuna basın (İptal: Esc).")
+                                                         : I18n.tr("Click and press a new key combination.", "Değiştirmek için tıklayıp yeni tuş kombinasyonuna basın.")
+                                                onClicked: st.beginCapture(kbRow.modelData.act, capBtn)
+                                                onActiveFocusChanged: if (!activeFocus && kbRow.isCap) st.cancelCapture()
+                                                Keys.onPressed: (ev) => { st.handleCapturedKey(kbRow.modelData.act, ev) }
+                                            }
+                                        }
+                                    }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    Text {
+                                        Layout.fillWidth: true
+                                        color: Theme.textSubtle; font.pixelSize: Theme.fontXs; font.family: Theme.monoFamily
+                                        wrapMode: Text.WordWrap
+                                        text: I18n.tr("In-app: ", "Uygulama içi: ")
+                                              + st.backend.scLaunch + " " + I18n.t("lib.launch")
+                                              + " · " + st.backend.scStop + " " + I18n.t("lib.stop")
+                                              + " · " + st.backend.scSwap + " " + I18n.t("lib.swap")
+                                              + " · " + st.backend.scRefresh + " " + I18n.t("common.refresh")
+                                              + " · " + st.backend.scFullscreen + " Big Picture\n"
+                                              + I18n.tr(
+                                                  "In-game: Emergency Stop Key above or Hold Start+Select (2s)",
+                                                  "Oyun içi: Yukarıdaki Acil Durdurma Tuşu veya Start+Select (2 sn basılı)"
+                                              )
+                                    }
+                                    SgButton {
+                                        implicitHeight: 28
+                                        variant: "ghost"
+                                        text: I18n.t("common.reset")
+                                        onClicked: { st.cancelCapture(); st.backend.resetKeyBindings() }
+                                    }
+                                }
+                            }
+
+                            SgSection {
+                                title: I18n.tr("Gamepad Mappings", "Gamepad Tuşları")
+                                subtitle: I18n.tr("Applies immediately when Gamepad navigation is enabled. Picking an assigned button swaps them.", "Gamepad gezinmesi açıkken anında uygulanır. Atanmış bir tuş seçilirse yer değiştirir.")
+                                GridLayout {
+                                    Layout.fillWidth: true
+                                    columns: st.width >= 740 ? 2 : 1
+                                    columnSpacing: 16
+                                    rowSpacing: 8
+
+                                    Repeater {
+                                        model: [
+                                            { act: "confirm",     label: I18n.t("lib.launch"),                       val: st.backend.gpConfirm },
+                                            { act: "back",        label: I18n.tr("Back / Close", "Geri / Kapat"),    val: st.backend.gpBack },
+                                            { act: "layout",      label: I18n.tr("Split Layout", "2P Düzen"),        val: st.backend.gpLayout },
+                                            { act: "swap",        label: I18n.tr("Swap Slots", "Yuva Değiştir"),     val: st.backend.gpSwap },
+                                            { act: "players_dec", label: I18n.tr("Players −", "Oyuncu −"),           val: st.backend.gpPlayersDec },
+                                            { act: "players_inc", label: I18n.tr("Players +", "Oyuncu +"),           val: st.backend.gpPlayersInc },
+                                            { act: "prev_page",   label: I18n.tr("Prev Tab", "Önceki Sekme"),        val: st.backend.gpPrevPage },
+                                            { act: "next_page",   label: I18n.tr("Next Tab", "Sonraki Sekme"),       val: st.backend.gpNextPage },
+                                            { act: "options",     label: I18n.tr("Game Settings", "Oyun Ayarları"),  val: st.backend.gpOptions },
+                                            { act: "fullscreen",  label: "Big Picture",                              val: st.backend.gpFullscreen }
+                                        ]
+                                        delegate: RowLayout {
+                                            id: gpRow
+                                            required property var modelData
+                                            readonly property string curBtn: String(modelData.val || "None")
+                                            Layout.fillWidth: true
+                                            spacing: 10
+                                            onCurBtnChanged: gpCb.currentIndex = Math.max(0, st.padBtnChoices.indexOf(curBtn))
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: gpRow.modelData.label
+                                                color: Theme.textMuted
+                                                font.pixelSize: Theme.fontSm
+                                                elide: Text.ElideRight
+                                            }
+                                            SgComboBox {
+                                                id: gpCb
+                                                implicitWidth: 112
+                                                implicitHeight: 30
+                                                model: st.padBtnChoices
+                                                Component.onCompleted: currentIndex = Math.max(0, st.padBtnChoices.indexOf(gpRow.curBtn))
+                                                onActivated: {
+                                                    const err = st.backend.setPadBinding(gpRow.modelData.act, gpCb.currentText)
+                                                    if (err && err.length > 0) st.showMsg(I18n.t("common.error"), err)
+                                                    gpCb.currentIndex = Math.max(0, st.padBtnChoices.indexOf(gpRow.curBtn))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    Text {
+                                        Layout.fillWidth: true
+                                        color: Theme.textSubtle; font.pixelSize: Theme.fontXs; font.family: Theme.monoFamily
+                                        elide: Text.ElideRight
+                                        text: I18n.formatPadHint(st.backend)
+                                    }
+                                    SgButton {
+                                        implicitHeight: 28
+                                        variant: "ghost"
+                                        text: I18n.t("common.reset")
+                                        onClicked: st.backend.resetPadBindings()
+                                    }
                                 }
                             }
 

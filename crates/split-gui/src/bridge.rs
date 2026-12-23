@@ -12,6 +12,7 @@ pub mod qobject {
         fn sg_open_local_path(path: &QString) -> bool;
         fn sg_set_app_icon();
         fn sg_set_app_version(version: &QString);
+        fn sg_format_key_sequence(key: i32, modifiers: i32) -> QString;
     }
 
     extern "RustQt" {
@@ -26,6 +27,21 @@ pub mod qobject {
         #[qproperty(i32, normal_height, cxx_name = "normalHeight")]
         #[qproperty(QString, wallpaper_url, cxx_name = "wallpaperUrl")]
         #[qproperty(QString, wallpaper_mode, cxx_name = "wallpaperMode")]
+        #[qproperty(QString, sc_launch, cxx_name = "scLaunch")]
+        #[qproperty(QString, sc_stop, cxx_name = "scStop")]
+        #[qproperty(QString, sc_swap, cxx_name = "scSwap")]
+        #[qproperty(QString, sc_refresh, cxx_name = "scRefresh")]
+        #[qproperty(QString, sc_fullscreen, cxx_name = "scFullscreen")]
+        #[qproperty(QString, gp_confirm, cxx_name = "gpConfirm")]
+        #[qproperty(QString, gp_back, cxx_name = "gpBack")]
+        #[qproperty(QString, gp_layout, cxx_name = "gpLayout")]
+        #[qproperty(QString, gp_swap, cxx_name = "gpSwap")]
+        #[qproperty(QString, gp_prev_page, cxx_name = "gpPrevPage")]
+        #[qproperty(QString, gp_next_page, cxx_name = "gpNextPage")]
+        #[qproperty(QString, gp_players_dec, cxx_name = "gpPlayersDec")]
+        #[qproperty(QString, gp_players_inc, cxx_name = "gpPlayersInc")]
+        #[qproperty(QString, gp_options, cxx_name = "gpOptions")]
+        #[qproperty(QString, gp_fullscreen, cxx_name = "gpFullscreen")]
         #[qproperty(QString, ui_cfg_json, cxx_name = "uiCfgJson")]
         #[qproperty(bool, hide_on_launch, cxx_name = "hideOnLaunch")]
         #[qproperty(bool, minimize_on_close, cxx_name = "minimizeOnClose")]
@@ -233,6 +249,21 @@ pub mod qobject {
         #[cxx_name = "changeUiLang"]
         fn change_ui_lang(self: Pin<&mut SplitApp>, lang: &QString);
         #[qinvokable]
+        #[cxx_name = "formatKeySequence"]
+        fn format_key_sequence(self: &SplitApp, key: i32, modifiers: i32) -> QString;
+        #[qinvokable]
+        #[cxx_name = "setKeyBinding"]
+        fn set_key_binding(self: Pin<&mut SplitApp>, action: &QString, seq: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "resetKeyBindings"]
+        fn reset_key_bindings(self: Pin<&mut SplitApp>);
+        #[qinvokable]
+        #[cxx_name = "setPadBinding"]
+        fn set_pad_binding(self: Pin<&mut SplitApp>, action: &QString, button: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "resetPadBindings"]
+        fn reset_pad_bindings(self: Pin<&mut SplitApp>);
+        #[qinvokable]
         #[cxx_name = "setWallpaper"]
         fn set_wallpaper(self: Pin<&mut SplitApp>, src_path: &QString) -> QString;
         #[qinvokable]
@@ -344,7 +375,7 @@ pub mod qobject {
 use crate::gamepad::{GamepadHandle, spawn_monitor};
 use crate::ipc::{IpcGuard, socket_path, spawn_server};
 use crate::runner::spawn_cli;
-use crate::prefs::{GuiPrefs, normalize_lang, normalize_window_mode};
+use crate::prefs::{GuiPrefs, KeyBindings, PadBindings, normalize_lang, normalize_window_mode};
 use crate::tray::{SplitTray, spawn_tray};
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
@@ -383,6 +414,21 @@ pub struct SplitAppRust {
     normal_height: i32,
     wallpaper_url: QString,
     wallpaper_mode: QString,
+    sc_launch: QString,
+    sc_stop: QString,
+    sc_swap: QString,
+    sc_refresh: QString,
+    sc_fullscreen: QString,
+    gp_confirm: QString,
+    gp_back: QString,
+    gp_layout: QString,
+    gp_swap: QString,
+    gp_prev_page: QString,
+    gp_next_page: QString,
+    gp_players_dec: QString,
+    gp_players_inc: QString,
+    gp_options: QString,
+    gp_fullscreen: QString,
     gui_prefs: GuiPrefs,
     tray_is_tr: Arc<AtomicBool>,
     mgr_busy: bool,
@@ -448,7 +494,7 @@ pub struct SplitAppRust {
     relay_busy: bool,
     launch_guard_until: Option<Instant>,
     last_gp_ui: (bool, bool, i32, bool, bool),
-    last_gp_sent: Option<(bool, bool, bool, Vec<String>)>,
+    last_gp_sent: Option<(bool, bool, bool, Vec<String>, PadBindings)>,
     assign_picked: Vec<usize>,
     active_counter: Arc<AtomicI32>,
     quitting: Arc<AtomicBool>,
@@ -459,6 +505,8 @@ pub struct SplitAppRust {
 
 impl Default for SplitAppRust {
     fn default() -> Self {
+        let def_kb = KeyBindings::default();
+        let def_pb = PadBindings::default();
         Self {
             win_width: 1280,
             win_height: 820,
@@ -469,6 +517,21 @@ impl Default for SplitAppRust {
             normal_height: 780,
             wallpaper_url: QString::default(),
             wallpaper_mode: QString::from("builtin"),
+            sc_launch: QString::from(def_kb.launch.as_str()),
+            sc_stop: QString::from(def_kb.stop.as_str()),
+            sc_swap: QString::from(def_kb.swap.as_str()),
+            sc_refresh: QString::from(def_kb.refresh.as_str()),
+            sc_fullscreen: QString::from(def_kb.fullscreen.as_str()),
+            gp_confirm: QString::from(def_pb.confirm.as_str()),
+            gp_back: QString::from(def_pb.back.as_str()),
+            gp_layout: QString::from(def_pb.layout.as_str()),
+            gp_swap: QString::from(def_pb.swap.as_str()),
+            gp_prev_page: QString::from(def_pb.prev_page.as_str()),
+            gp_next_page: QString::from(def_pb.next_page.as_str()),
+            gp_players_dec: QString::from(def_pb.players_dec.as_str()),
+            gp_players_inc: QString::from(def_pb.players_inc.as_str()),
+            gp_options: QString::from(def_pb.options.as_str()),
+            gp_fullscreen: QString::from(def_pb.fullscreen.as_str()),
             gui_prefs: GuiPrefs::default(),
             tray_is_tr: Arc::new(AtomicBool::new(false)),
             mgr_busy: false,
@@ -584,6 +647,7 @@ impl cxx_qt::Initialize for qobject::SplitApp {
         self.as_mut().set_normal_height(gui_prefs.normal_height);
         self.as_mut().set_wallpaper_url(QString::from(existing_wp.as_str()));
         self.as_mut().set_wallpaper_mode(QString::from(gui_prefs.wallpaper_mode.as_str()));
+        self.as_mut().apply_binding_props(&gui_prefs.key_bindings, &gui_prefs.pad_bindings);
         self.rust().tray_is_tr.store(is_tr, Ordering::Relaxed);
         let dir_url = |p: &Path| {
             let t = if p.is_dir() { p } else { paths.home.as_path() };
@@ -1384,10 +1448,11 @@ impl qobject::SplitApp {
             .iter()
             .filter_map(|p| p.get("event").and_then(Value::as_str).map(str::to_string))
             .collect();
-        let next_sent = (eff_test, eff_nav, paused, paths.clone());
+        let bindings = self.rust().gui_prefs.pad_bindings.clone();
+        let next_sent = (eff_test, eff_nav, paused, paths.clone(), bindings.clone());
         if self.rust().last_gp_sent.as_ref() != Some(&next_sent) {
             if let Some(gp) = &self.rust().gp_handle {
-                gp.configure(eff_test, eff_nav, paused, paths);
+                gp.configure(eff_test, eff_nav, paused, paths, bindings);
             }
             self.as_mut().rust_mut().last_gp_sent = Some(next_sent);
         }
@@ -1739,6 +1804,102 @@ impl qobject::SplitApp {
         if let Some((dir, prefs)) = target {
             let _ = prefs.save(&dir);
         }
+    }
+
+    fn apply_binding_props(mut self: Pin<&mut Self>, kb: &KeyBindings, pb: &PadBindings) {
+        self.as_mut().set_sc_launch(QString::from(kb.launch.as_str()));
+        self.as_mut().set_sc_stop(QString::from(kb.stop.as_str()));
+        self.as_mut().set_sc_swap(QString::from(kb.swap.as_str()));
+        self.as_mut().set_sc_refresh(QString::from(kb.refresh.as_str()));
+        self.as_mut().set_sc_fullscreen(QString::from(kb.fullscreen.as_str()));
+        self.as_mut().set_gp_confirm(QString::from(pb.confirm.as_str()));
+        self.as_mut().set_gp_back(QString::from(pb.back.as_str()));
+        self.as_mut().set_gp_layout(QString::from(pb.layout.as_str()));
+        self.as_mut().set_gp_swap(QString::from(pb.swap.as_str()));
+        self.as_mut().set_gp_prev_page(QString::from(pb.prev_page.as_str()));
+        self.as_mut().set_gp_next_page(QString::from(pb.next_page.as_str()));
+        self.as_mut().set_gp_players_dec(QString::from(pb.players_dec.as_str()));
+        self.as_mut().set_gp_players_inc(QString::from(pb.players_inc.as_str()));
+        self.as_mut().set_gp_options(QString::from(pb.options.as_str()));
+        self.as_mut().set_gp_fullscreen(QString::from(pb.fullscreen.as_str()));
+    }
+
+    pub fn format_key_sequence(&self, key: i32, modifiers: i32) -> QString {
+        qobject::sg_format_key_sequence(key, modifiers)
+    }
+
+    pub fn set_key_binding(mut self: Pin<&mut Self>, action: &QString, seq: &QString) -> QString {
+        let act = action.to_string();
+        let raw_seq = seq.to_string();
+        let mut kb = self.rust().gui_prefs.key_bindings.clone();
+        if let Err(e) = kb.set_action(&act, &raw_seq) {
+            return QString::from(e.as_str());
+        }
+        let pb = self.rust().gui_prefs.pad_bindings.clone();
+        let target = {
+            let mut r = self.as_mut().rust_mut();
+            r.gui_prefs.key_bindings = kb.clone();
+            r.paths.as_ref().map(|p| (p.gui_config_dir(), r.gui_prefs.clone()))
+        };
+        if let Some((dir, prefs)) = target
+            && let Err(e) = prefs.save(&dir)
+        {
+            return QString::from(e.to_string().as_str());
+        }
+        self.as_mut().apply_binding_props(&kb, &pb);
+        QString::default()
+    }
+
+    pub fn reset_key_bindings(mut self: Pin<&mut Self>) {
+        let kb = KeyBindings::default();
+        let pb = self.rust().gui_prefs.pad_bindings.clone();
+        let target = {
+            let mut r = self.as_mut().rust_mut();
+            r.gui_prefs.key_bindings = kb.clone();
+            r.paths.as_ref().map(|p| (p.gui_config_dir(), r.gui_prefs.clone()))
+        };
+        if let Some((dir, prefs)) = target {
+            let _ = prefs.save(&dir);
+        }
+        self.as_mut().apply_binding_props(&kb, &pb);
+    }
+
+    pub fn set_pad_binding(mut self: Pin<&mut Self>, action: &QString, button: &QString) -> QString {
+        let act = action.to_string();
+        let raw_btn = button.to_string();
+        let mut pb = self.rust().gui_prefs.pad_bindings.clone();
+        if let Err(e) = pb.set_action(&act, &raw_btn) {
+            return QString::from(e.as_str());
+        }
+        let kb = self.rust().gui_prefs.key_bindings.clone();
+        let target = {
+            let mut r = self.as_mut().rust_mut();
+            r.gui_prefs.pad_bindings = pb.clone();
+            r.paths.as_ref().map(|p| (p.gui_config_dir(), r.gui_prefs.clone()))
+        };
+        if let Some((dir, prefs)) = target
+            && let Err(e) = prefs.save(&dir)
+        {
+            return QString::from(e.to_string().as_str());
+        }
+        self.as_mut().apply_binding_props(&kb, &pb);
+        self.as_mut().apply_gamepad_config();
+        QString::default()
+    }
+
+    pub fn reset_pad_bindings(mut self: Pin<&mut Self>) {
+        let kb = self.rust().gui_prefs.key_bindings.clone();
+        let pb = PadBindings::default();
+        let target = {
+            let mut r = self.as_mut().rust_mut();
+            r.gui_prefs.pad_bindings = pb.clone();
+            r.paths.as_ref().map(|p| (p.gui_config_dir(), r.gui_prefs.clone()))
+        };
+        if let Some((dir, prefs)) = target {
+            let _ = prefs.save(&dir);
+        }
+        self.as_mut().apply_binding_props(&kb, &pb);
+        self.as_mut().apply_gamepad_config();
     }
 
     pub fn save_window_state(

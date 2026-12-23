@@ -13,6 +13,7 @@ Window {
     readonly property bool fullscreenFlag: Qt.application.arguments.indexOf("--gamepad") >= 0 || Qt.application.arguments.indexOf("--fullscreen") >= 0
     readonly property bool navEnabled: root.fullscreenFlag || appBackend.padNav
     readonly property bool bigPictureActive: root.visibility === Window.FullScreen
+    readonly property bool capturingShortcut: root.pageIndex === 5 && settingsPage.capturingShortcut
 
     width: 1240
     height: 780
@@ -88,6 +89,7 @@ Window {
     function openEditorForSelected() { if (String(appBackend.selectedSlug).length > 0) switchPage(1) }
 
     function applyPageSwitch(idx) {
+        if (idx !== 5) settingsPage.cancelCapture()
         root.pageIndex = idx
         if (idx === 1) {
             if (String(appBackend.selectedSlug).length > 0 && editorPage.slug !== appBackend.selectedSlug) editorPage.loadGame(appBackend.selectedSlug)
@@ -264,20 +266,46 @@ Window {
     Timer { interval: 2500; running: !appBackend.smokeMode; repeat: true; onTriggered: appBackend.pollStatus() }
     Timer { interval: 800; running: !appBackend.smokeMode && logDrawer.opened; repeat: true; onTriggered: logDrawer.pollIfOpen() }
 
-    Shortcut { sequence: "Ctrl+L"; enabled: root.pageIndex === 0; onActivated: libPage.doLaunch() }
-    Shortcut {
-        sequence: "Ctrl+K"
-        onActivated: {
-            if (appBackend.selectedRunning) appBackend.stopSelected(libPage.selDebug)
-            else if (appBackend.anySessionRunning) appBackend.stopAll(libPage.selDebug)
-            else appBackend.stopSelected(libPage.selDebug)
+    // Root focus scope so Qt Quick Shortcuts bind cleanly inside frameless Wayland Window.
+    Item {
+        id: appFocusScope
+        anchors.fill: parent
+        focus: true
+
+        Shortcut {
+            sequence: appBackend.scLaunch
+            context: Qt.ApplicationShortcut
+            enabled: !root.capturingShortcut && root.pageIndex === 0 && String(sequence).length > 0
+            onActivated: libPage.doLaunch()
         }
-    }
-    Shortcut { sequence: "Ctrl+T"; onActivated: appBackend.swapLiveScreens() }
-    Shortcut { sequence: "Ctrl+R"; onActivated: appBackend.refreshAll() }
-    Shortcut {
-        sequence: "F11"
-        onActivated: root.toggleBigPicture()
+        Shortcut {
+            sequence: appBackend.scStop
+            context: Qt.ApplicationShortcut
+            enabled: !root.capturingShortcut && String(sequence).length > 0
+            onActivated: {
+                if (appBackend.selectedRunning) appBackend.stopSelected(libPage.selDebug)
+                else if (appBackend.anySessionRunning) appBackend.stopAll(libPage.selDebug)
+                else appBackend.stopSelected(libPage.selDebug)
+            }
+        }
+        Shortcut {
+            sequence: appBackend.scSwap
+            context: Qt.ApplicationShortcut
+            enabled: !root.capturingShortcut && String(sequence).length > 0
+            onActivated: appBackend.swapLiveScreens()
+        }
+        Shortcut {
+            sequence: appBackend.scRefresh
+            context: Qt.ApplicationShortcut
+            enabled: !root.capturingShortcut && String(sequence).length > 0
+            onActivated: appBackend.refreshAll()
+        }
+        Shortcut {
+            sequence: appBackend.scFullscreen
+            context: Qt.ApplicationShortcut
+            enabled: !root.capturingShortcut && String(sequence).length > 0
+            onActivated: root.toggleBigPicture()
+        }
     }
 
     // Built-in default Obsidian Peach geometric wallpaper (zero external files)
@@ -379,7 +407,10 @@ Window {
                     }
                     SgToolTip {
                         visible: modeMa.containsMouse
-                        text: I18n.t("win.mode_tip")
+                        text: I18n.tr("Toggle Big Picture (fullscreen) / Normal window mode", "Big Picture (Tam Ekran) / Normal pencere modunu değiştir")
+                              + " (" + appBackend.scFullscreen
+                              + (appBackend.gpFullscreen && appBackend.gpFullscreen !== "None" ? (" / " + appBackend.gpFullscreen) : "")
+                              + ")"
                     }
                 }
 
@@ -623,9 +654,9 @@ Window {
                 Row {
                     visible: root.width >= 860
                     spacing: 16
-                    Text { text: I18n.t("lib.sc_launch"); color: Theme.textSubtle; font.pixelSize: Theme.fontSm }
-                    Text { text: I18n.t("lib.sc_stop");   color: Theme.textSubtle; font.pixelSize: Theme.fontSm }
-                    Text { text: I18n.t("lib.sc_swap");   color: Theme.textSubtle; font.pixelSize: Theme.fontSm }
+                    Text { text: appBackend.scLaunch + " " + I18n.t("lib.launch"); color: Theme.textSubtle; font.pixelSize: Theme.fontSm }
+                    Text { text: appBackend.scStop   + " " + I18n.t("lib.stop");   color: Theme.textSubtle; font.pixelSize: Theme.fontSm }
+                    Text { text: appBackend.scSwap   + " " + I18n.t("lib.swap");   color: Theme.textSubtle; font.pixelSize: Theme.fontSm }
                 }
 
                 SgButton {

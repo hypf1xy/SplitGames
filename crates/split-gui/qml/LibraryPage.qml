@@ -374,7 +374,7 @@ Item {
                         font.pixelSize: Theme.fontXs
                         text: (lib.backend.anySessionRunning || !lib.rootWin.active)
                               ? I18n.t("lib.pad_nav_paused")
-                              : I18n.t("lib.pad_nav_hint")
+                              : I18n.formatPadHint(lib.backend)
                     }
                 }
             }
@@ -760,6 +760,7 @@ Item {
                             iconName: "stop"
                             text: I18n.t("lib.stop")
                             enabled: lib.backend.selectedRunning
+                            tipText: lib.backend.scStop + " " + I18n.t("lib.stop")
                             onClicked: lib.backend.stopSelected(lib.selDebug)
                         }
                         SgButton {
@@ -768,6 +769,7 @@ Item {
                             iconName: "swap"
                             text: I18n.t("lib.swap")
                             enabled: lib.backend.anySessionRunning
+                            tipText: lib.backend.scSwap + " " + I18n.t("lib.swap")
                             onClicked: lib.backend.swapLiveScreens()
                         }
                     }
@@ -781,7 +783,7 @@ Item {
                             variant: "primary"
                             text: I18n.t("lib.launch")
                             enabled: lib.selectedRow >= 0
-                            tipText: I18n.t("lib.sc_launch")
+                            tipText: lib.backend.scLaunch + " " + I18n.t("lib.launch")
                             onClicked: lib.doLaunch()
                         }
                         SgButton {

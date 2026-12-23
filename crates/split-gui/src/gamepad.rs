@@ -1,4 +1,5 @@
 use crate::bridge::qobject;
+use crate::prefs::PadBindings;
 use cxx_qt::CxxQtThread;
 use cxx_qt_lib::QString;
 use evdev::{AbsoluteAxisCode, Device, EventSummary, KeyCode};
@@ -21,6 +22,7 @@ pub struct GpConfig {
     pub nav_paused: bool,
     pub paths: Vec<String>,
     pub force_reopen: bool,
+    pub bindings: PadBindings,
 }
 
 struct DevEntry {
@@ -44,12 +46,20 @@ pub struct GamepadHandle {
 }
 
 impl GamepadHandle {
-    pub fn configure(&self, test_on: bool, nav_on: bool, nav_paused: bool, paths: Vec<String>) {
+    pub fn configure(
+        &self,
+        test_on: bool,
+        nav_on: bool,
+        nav_paused: bool,
+        paths: Vec<String>,
+        bindings: PadBindings,
+    ) {
         if let Ok(mut g) = self.cfg.lock() {
             g.test_on = test_on;
             g.nav_on = nav_on;
             g.nav_paused = nav_paused;
             g.paths = paths;
+            g.bindings = bindings;
         }
         self.wake();
     }
@@ -251,25 +261,12 @@ fn run_loop(
                                     }
                                     if cur.nav_on && !cur.nav_paused {
                                         let mapped = match code {
-                                            KeyCode::BTN_SOUTH => Some(("confirm", "ok", 450)),
-                                            KeyCode::BTN_EAST => Some(("back", "back", 300)),
-                                            KeyCode::BTN_NORTH => Some(("layout", "lay", 300)),
-                                            KeyCode::BTN_WEST => Some(("swap", "swap", 300)),
-                                            KeyCode::BTN_TL => Some(("prev_page", "page", 240)),
-                                            KeyCode::BTN_TR => Some(("next_page", "page", 240)),
-                                            KeyCode::BTN_TL2 => {
-                                                Some(("players_dec", "players", 220))
-                                            }
-                                            KeyCode::BTN_TR2 => {
-                                                Some(("players_inc", "players", 220))
-                                            }
-                                            KeyCode::BTN_START => Some(("options", "opt", 320)),
-                                            KeyCode::BTN_SELECT => Some(("fullscreen", "fs", 320)),
                                             KeyCode::BTN_DPAD_LEFT => Some(("left", "lr", 220)),
                                             KeyCode::BTN_DPAD_RIGHT => Some(("right", "lr", 220)),
                                             KeyCode::BTN_DPAD_UP => Some(("up", "ud", 220)),
                                             KeyCode::BTN_DPAD_DOWN => Some(("down", "ud", 220)),
-                                            _ => None,
+                                            _ => key_to_pad_button(code)
+                                                .and_then(|btn| resolve_pad_action(&cur.bindings, btn)),
                                         };
                                         if let Some((act, key, ms)) = mapped {
                                             emit_nav_cooldown(
@@ -351,18 +348,22 @@ fn run_loop(
                                             emit_pad_event(&qt_thread, &path, "axis", suffix);
                                         }
                                         if cur.nav_on && !cur.nav_paused {
-                                            let act = if axis == AbsoluteAxisCode::ABS_Z {
-                                                "players_dec"
+                                            let btn = if axis == AbsoluteAxisCode::ABS_Z {
+                                                "LT"
                                             } else {
-                                                "players_inc"
+                                                "RT"
                                             };
-                                            emit_nav_cooldown(
-                                                &qt_thread,
-                                                &mut last_nav,
-                                                act,
-                                                "players",
-                                                220,
-                                            );
+                                            if let Some((act, key, ms)) =
+                                                resolve_pad_action(&cur.bindings, btn)
+                                            {
+                                                emit_nav_cooldown(
+                                                    &qt_thread,
+                                                    &mut last_nav,
+                                                    act,
+                                                    key,
+                                                    ms,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -469,6 +470,51 @@ fn open_readonly(path: &str) -> std::io::Result<DevEntry> {
     })
 }
 
+fn key_to_pad_button(code: KeyCode) -> Option<&'static str> {
+    match code {
+        KeyCode::BTN_SOUTH => Some("A"),
+        KeyCode::BTN_EAST => Some("B"),
+        KeyCode::BTN_NORTH => Some("X"),
+        KeyCode::BTN_WEST => Some("Y"),
+        KeyCode::BTN_TL => Some("LB"),
+        KeyCode::BTN_TR => Some("RB"),
+        KeyCode::BTN_TL2 => Some("LT"),
+        KeyCode::BTN_TR2 => Some("RT"),
+        KeyCode::BTN_START => Some("Start"),
+        KeyCode::BTN_SELECT => Some("Select"),
+        _ => None,
+    }
+}
+
+fn resolve_pad_action(bindings: &PadBindings, btn: &str) -> Option<(&'static str, &'static str, u64)> {
+    if btn == "None" || btn.is_empty() {
+        return None;
+    }
+    if bindings.confirm == btn {
+        Some(("confirm", "ok", 450))
+    } else if bindings.back == btn {
+        Some(("back", "back", 300))
+    } else if bindings.layout == btn {
+        Some(("layout", "lay", 300))
+    } else if bindings.swap == btn {
+        Some(("swap", "swap", 300))
+    } else if bindings.prev_page == btn {
+        Some(("prev_page", "page", 240))
+    } else if bindings.next_page == btn {
+        Some(("next_page", "page", 240))
+    } else if bindings.players_dec == btn {
+        Some(("players_dec", "players", 220))
+    } else if bindings.players_inc == btn {
+        Some(("players_inc", "players", 220))
+    } else if bindings.options == btn {
+        Some(("options", "opt", 320))
+    } else if bindings.fullscreen == btn {
+        Some(("fullscreen", "fs", 320))
+    } else {
+        None
+    }
+}
+
 fn btn_label(code: KeyCode) -> String {
     match code {
         KeyCode::BTN_SOUTH => "A (BTN_SOUTH)".to_string(),
@@ -542,5 +588,33 @@ mod tests {
         assert!(trigger_pressed(200, 0, 255));
         assert!(!trigger_pressed(0, -32768, 32767));
         assert!(trigger_pressed(20000, -32768, 32767));
+    }
+
+    #[test]
+    fn dynamic_pad_bindings_resolve_actions_and_none() {
+        let def = PadBindings::default();
+        assert_eq!(
+            key_to_pad_button(KeyCode::BTN_SOUTH).and_then(|b| resolve_pad_action(&def, b)),
+            Some(("confirm", "ok", 450))
+        );
+        assert_eq!(
+            key_to_pad_button(KeyCode::BTN_NORTH).and_then(|b| resolve_pad_action(&def, b)),
+            Some(("layout", "lay", 300))
+        );
+        assert_eq!(resolve_pad_action(&def, "LT"), Some(("players_dec", "players", 220)));
+
+        let mut custom = PadBindings::default();
+        custom.set_action("confirm", "X").unwrap();
+        custom.set_action("fullscreen", "LT").unwrap();
+        custom.set_action("swap", "None").unwrap();
+        assert_eq!(
+            key_to_pad_button(KeyCode::BTN_NORTH).and_then(|b| resolve_pad_action(&custom, b)),
+            Some(("confirm", "ok", 450))
+        );
+        assert_eq!(resolve_pad_action(&custom, "LT"), Some(("fullscreen", "fs", 320)));
+        assert_eq!(
+            key_to_pad_button(KeyCode::BTN_WEST).and_then(|b| resolve_pad_action(&custom, b)),
+            None
+        );
     }
 }

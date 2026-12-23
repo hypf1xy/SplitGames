@@ -28,6 +28,37 @@ QtObject {
         if (enHelp[key] !== undefined) return enHelp[key]
         return ""
     }
+    function formatPadHint(b) {
+        if (!b) return t("lib.pad_nav_hint")
+        const parts = [tr("D-Pad/Stick Move", "D-Pad/Çubuk Gezin")]
+        const pDec = String(b.gpPlayersDec || "")
+        const pInc = String(b.gpPlayersInc || "")
+        if (pDec && pDec !== "None" && pInc && pInc !== "None") {
+            parts.push(pDec + "/" + pInc + " " + tr("Players", "Oyuncu"))
+        } else {
+            if (pDec && pDec !== "None") parts.push(pDec + " " + tr("Players -", "Oyuncu -"))
+            if (pInc && pInc !== "None") parts.push(pInc + " " + tr("Players +", "Oyuncu +"))
+        }
+        const prevP = String(b.gpPrevPage || "")
+        const nextP = String(b.gpNextPage || "")
+        if (prevP && prevP !== "None" && nextP && nextP !== "None") {
+            parts.push(prevP + "/" + nextP + " " + tr("Tabs", "Sekme"))
+        } else {
+            if (prevP && prevP !== "None") parts.push(prevP + " " + tr("Prev Tab", "Önceki"))
+            if (nextP && nextP !== "None") parts.push(nextP + " " + tr("Next Tab", "Sonraki"))
+        }
+        const lay = String(b.gpLayout || "")
+        if (lay && lay !== "None") parts.push(lay + " " + tr("Layout", "Düzen"))
+        const sw = String(b.gpSwap || "")
+        if (sw && sw !== "None") parts.push(sw + " " + tr("Swap", "Değiştir"))
+        const ok = String(b.gpConfirm || "")
+        if (ok && ok !== "None") parts.push(ok + " " + tr("Launch", "Başlat"))
+        const opt = String(b.gpOptions || "")
+        if (opt && opt !== "None") parts.push(opt + " " + tr("Edit", "Düzenle"))
+        const fs = String(b.gpFullscreen || "")
+        if (fs && fs !== "None") parts.push(fs + " Big Picture")
+        return "Gamepad: " + parts.join(" · ")
+    }
 
     readonly property var enStrings: ({
         "nav.library": "Library", "nav.players": "Controllers & Profiles", "nav.manage": "Add & Manage",
