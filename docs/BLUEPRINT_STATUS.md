@@ -22,7 +22,7 @@ implementations in the workspace (zero new external crate dependencies added).
 | 5 | `split-core::remote` | `BGRx` default PipeWire capture format filter against caps injection (`gamescope#2489`) | `8074d90` |
 | 5 | `crates/split-rtc` | GStreamer 1.28 `webrtcsink` pipeline (`keepalive-time=1000`, `BGRx`, VA-API/x264), one-time CSPRNG `SessionToken`, `PairingState` (TTL + 3-strike lockout), `RemoteInputMsg` schema | `0c7c4a3` |
 
-## Post-Blueprint Releases (`v3.3.2` – `v3.4.6`)
+## Post-Blueprint Releases (`v3.3.2` – `v3.4.7`)
 
 | Version | Highlights | Commit(s) |
 | --- | --- | --- |
@@ -34,6 +34,7 @@ implementations in the workspace (zero new external crate dependencies added).
 | `v3.4.4` | Phases 1–5 security & CI hardening: `split-net` shutdown/rollback fix, `split-core` untrusted-input/archive/save/atomic-write/cmd-cap/bwrap/overlayfs/teardown hardening (`serde-saphyr 3.1.0`), `split-gui` IPC `SO_PEERCRED`/runtime dir/symlink/env hardening, `split-net-shim` `broker.rs`, CI `--locked` builds + `split-gui` tests + `scripts/split-update` ShellCheck + release tag check + `TOOLS_DIR` `0700`, `README.md`/`SECURITY.md` `bridge-nf-call-iptables` warning | `d68c3ca`, `3a46dc6`, `3c2b1fa`, `67be923`, `85e2e28`, `d3864e2` |
 | `v3.4.5` | Full-workspace audit fixes: `split-core` (`stop` flock & mount cleanup, `run`/`prefix`/`wrap`/`tile`/`chord`/`add`/`register`/`remote`/`status`/`archive`/`deps`/`emu_cfg`/`handler`/`modpack`/`recipe`/`remove`/`steam_shortcut`/`upgrade` hardening & bugfixes), `split-gui`/`split-tui` state/pad/fix-backup sync & hardening, `split-net` (`split-netexec`/`split-lan-relay`/`split-net-setup` hardening), `split-net-shim`, `split-rtc`, `split-scan`, `split-backdrop`, and `scripts/build-appimage.sh` | `456353a`, `73d7c79` |
 | `v3.4.6` | GUI UX & VRAM polish: Normal window mode by default (`--gamepad` / Big Picture toggle & window close button in top bar), strict `padNav` setting enforcement + Steam Deck left-stick/trigger/shoulder/2D-grid navigation, in-app `Ctrl+K` fallback + `kbuildsycoca6` sync for emergency shortcut, bounded texture `sourceSize` + SVG watermark replacing per-card `Canvas` FBOs | `a79c8a6` |
+| `v3.4.7` | Fix native `LD_PRELOAD` wrapper (`env -- LD_PRELOAD=...` for AppImage/Minecraft Horizon), fix Qt Quick `Shortcut` dispatch in frameless Wayland `Window` via `appFocusScope` + `Qt.ApplicationShortcut`, and add customizable in-app keyboard & gamepad bindings in Settings (`gui-prefs.json`) with live footer/hint strip updates | `7734304`, `ee1a668` |
 
 ## Remaining Optional Follow-Ups
 - Optional: embed `str0m 0.25+` signaling server inside `split-rtc` if a GStreamer-free WebRTC path is desired.
