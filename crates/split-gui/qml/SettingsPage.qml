@@ -382,7 +382,7 @@ Item {
 
                             SgSection {
                                 title: I18n.tr("Window & Tray", "Pencere ve Sistem Tepsisi")
-                                SgSettingRow { label: I18n.tr("Hide on launch", "Başlatınca gizle"); helpKey: "hide_on_launch"; SgSwitch { id: cbHideLaunch; text: I18n.tr("Send to tray when a game starts", "Oyun başlayınca tepsiye gizle") } }
+                                SgSettingRow { label: I18n.tr("Hide on launch", "Başlatınca gizle"); helpKey: "hide_on_launch"; SgSwitch { id: cbHideLaunch; text: I18n.tr("Tray in Normal mode, sleep UI in Big Picture", "Normal modda tepsiye gizle, Big Picture'da uyku moduna al") } }
                                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
                                 SgSettingRow { label: I18n.tr("Minimize on close", "Kapatınca küçült"); helpKey: "minimize_on_close"; SgSwitch { id: cbTrayClose; text: I18n.tr("Keep running in system tray", "Çıkmak yerine tepside çalıştır") } }
                                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }

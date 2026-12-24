@@ -1439,9 +1439,16 @@ impl qobject::SplitApp {
             .rust()
             .launch_guard_until
             .is_some_and(|t| Instant::now() < t);
-        let eff_test = (test_on || *self.assign_mode()) && window_visible && page_index == 3;
-        let eff_nav = nav_wanted && window_visible && window_active;
-        let paused = *self.any_session_running() || guard || eff_test;
+        let (eff_test, eff_nav, paused) = compute_gamepad_effective_state(
+            test_on,
+            *self.assign_mode(),
+            nav_wanted,
+            page_index,
+            window_active,
+            window_visible,
+            *self.any_session_running(),
+            guard,
+        );
         let paths: Vec<String> = self
             .rust()
             .pads
@@ -2374,6 +2381,7 @@ impl qobject::SplitApp {
             r.ui_cfg = cfg;
             r.ui_had_load_err = false;
         }
+        self.as_mut().apply_gamepad_config();
         self.as_mut().set_status_message(QString::from(
             "Global settings saved (~/.config/split-gui/ui.json).",
         ));
@@ -3064,6 +3072,22 @@ fn build_game_probe(paths: &SplitPaths, slug: &str, cfg: &GameConfig) -> split_s
     )
 }
 
+fn compute_gamepad_effective_state(
+    test_on: bool,
+    assign_mode: bool,
+    nav_wanted: bool,
+    page_index: i32,
+    window_active: bool,
+    window_visible: bool,
+    any_session_running: bool,
+    in_launch_guard: bool,
+) -> (bool, bool, bool) {
+    let eff_test = (test_on || assign_mode) && window_visible && page_index == 3;
+    let eff_nav = nav_wanted && window_visible && window_active;
+    let paused = any_session_running || in_launch_guard || eff_test;
+    (eff_test, eff_nav, paused)
+}
+
 fn resolve_pad_order(cfg: Option<&GameConfig>, pad_count: usize) -> Vec<i32> {
     let def: Vec<i32> = (0..pad_count.max(4) as i32).collect();
     cfg.and_then(|c| c.pads.as_ref())
@@ -3386,5 +3410,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(first.is_file());
+    }
+
+    #[test]
+    fn compute_gamepad_state_pauses_during_sleep_session_and_guard() {
+        // Normal active Library navigation
+        assert_eq!(
+            compute_gamepad_effective_state(false, false, true, 0, true, true, false, false),
+            (false, true, false)
+        );
+        // Sleep mode passes window_active=false -> nav disabled
+        assert_eq!(
+            compute_gamepad_effective_state(false, false, true, 0, false, true, false, false),
+            (false, false, false)
+        );
+        // Running session pauses navigation even if focused
+        assert_eq!(
+            compute_gamepad_effective_state(false, false, true, 0, true, true, true, false),
+            (false, true, true)
+        );
+        // Launch guard pauses navigation temporarily
+        assert_eq!(
+            compute_gamepad_effective_state(false, false, true, 0, true, true, false, true),
+            (false, true, true)
+        );
+        // Pads page test mode pauses navigation
+        assert_eq!(
+            compute_gamepad_effective_state(true, false, true, 3, true, true, false, false),
+            (true, true, true)
+        );
+        // Hidden window disables both test and navigation
+        assert_eq!(
+            compute_gamepad_effective_state(true, true, true, 3, true, false, false, false),
+            (false, false, false)
+        );
     }
 }

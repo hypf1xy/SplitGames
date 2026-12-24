@@ -143,26 +143,26 @@ Item {
     function handlePadNav(act) {
         if (scanInfoDlg.opened) {
             if (act === "confirm" || act === "back") scanInfoDlg.close()
-            return
+            return true
         }
         if (searchEdit.activeFocus) {
             if (act === "back") searchEdit.focus = false
-            return
+            return true
         }
-        if (act === "players_inc") { selPlayers = Math.min(4, selPlayers + 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return }
-        if (act === "players_dec") { selPlayers = Math.max(1, selPlayers - 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return }
-        if (act === "layout" && selPlayers === 2) { selVert = !selVert; lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return }
-        if (act === "swap" && selPlayers >= 2) { lib.backend.swapPreviewPads(0, 1, selPlayers, selVert, selForceSplit); return }
-        if (act === "options") { lib.rootWin.openEditorForSelected(); return }
+        if (act === "players_inc") { selPlayers = Math.min(4, selPlayers + 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return true }
+        if (act === "players_dec") { selPlayers = Math.max(1, selPlayers - 1); lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return true }
+        if (act === "layout" && selPlayers === 2) { selVert = !selVert; lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return true }
+        if (act === "swap" && selPlayers >= 2) { lib.backend.swapPreviewPads(0, 1, selPlayers, selVert, selForceSplit); return true }
+        if (act === "options") { lib.rootWin.openEditorForSelected(); return true }
         if (act === "back") {
-            if (lib.drawerOpen) lib.drawerOpen = false
-            else if (lib.moreOpen) lib.moreOpen = false
-            else if (searchEdit.text.length > 0) searchEdit.text = ""
-            return
+            if (lib.drawerOpen) { lib.drawerOpen = false; return true }
+            if (lib.moreOpen) { lib.moreOpen = false; return true }
+            if (searchEdit.text.length > 0) { searchEdit.text = ""; return true }
+            return false
         }
 
         const n = filteredGamesModel.count
-        if (n === 0) return
+        if (n === 0) return false
         const cols = Math.max(1, gridArea.cols)
         const cur = filteredGamesModel.indexOfSlug(lib.backend.selectedSlug)
         const curIdx = cur >= 0 ? cur : 0
@@ -179,6 +179,7 @@ Item {
         }
         else if (act === "confirm") doLaunch()
         grid.positionViewAtIndex(nextIdx, GridView.Contain)
+        return true
     }
 
     onSelectedRowChanged: syncControlsFromSelected(false)

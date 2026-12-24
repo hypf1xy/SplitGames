@@ -37,6 +37,10 @@ Window {
     property bool quitting: false
     property bool trayNotified: false
     property bool restoreDone: false
+    property bool sleeping: false
+    property bool sleepPendingSession: false
+    property bool bpExitOpen: false
+    property int bpExitChoice: 0
     readonly property string wpMode: String(appBackend.wallpaperMode || "builtin")
     readonly property bool hasWallpaper: (wpMode === "builtin") || (wpMode === "custom" && bgWallpaper.status === Image.Ready)
     property int lastNormalW: 1240
@@ -82,7 +86,55 @@ Window {
     }
 
     function syncGamepad() {
-        appBackend.syncGamepad(padsPage.padTestChecked, root.navEnabled, root.pageIndex, root.active, root.visible)
+        appBackend.syncGamepad(
+            padsPage.padTestChecked,
+            root.navEnabled,
+            root.pageIndex,
+            root.active && !root.sleeping,
+            root.visible && root.visibility !== Window.Minimized
+        )
+    }
+    function enterBigPictureSleep(pendingSession) {
+        if (!root.bigPictureActive) return
+        if (root.bpExitOpen) root.closeBpExitDialog()
+        if (unsavedDlg.opened) unsavedDlg.reject()
+        if (quitDialog.opened) quitDialog.reject()
+        root.sleepPendingSession = !!pendingSession && !appBackend.anySessionRunning
+        root.sleeping = true
+        if (root.sleepPendingSession) sleepGraceTimer.restart()
+        else sleepGraceTimer.stop()
+        root.syncGamepad()
+    }
+    function exitBigPictureSleep() {
+        sleepGraceTimer.stop()
+        root.sleepPendingSession = false
+        if (!root.sleeping) return
+        root.sleeping = false
+        appFocusScope.forceActiveFocus()
+        root.syncGamepad()
+    }
+    function openBpExitDialog() {
+        if (root.sleeping) return
+        root.bpExitChoice = 0
+        root.bpExitOpen = true
+        bpExitOverlay.forceActiveFocus()
+    }
+    function closeBpExitDialog() {
+        if (!root.bpExitOpen) return
+        root.bpExitOpen = false
+        appFocusScope.forceActiveFocus()
+    }
+    function confirmBpQuit() {
+        root.bpExitOpen = false
+        root.quitting = true
+        root.persistWindowState()
+        appBackend.prepareQuit()
+        Qt.quit()
+    }
+    function hideToTrayOrMinimize() {
+        if (appBackend.trayAvailable) root.hide()
+        else root.showMinimized()
+        root.syncGamepad()
     }
     function openGuiLog() { logDrawer.opened = true; logDrawer.selectIndex(0) }
     function openGameLogs() { logDrawer.opened = true; if (logDrawer.sources.length > 1) logDrawer.selectIndex(1) }
@@ -146,6 +198,13 @@ Window {
         if (root.visibility === Window.FullScreen) root.lastWindowMode = "fullscreen"
         else if (root.visibility === Window.Maximized) root.lastWindowMode = "maximized"
         else if (root.visibility === Window.Windowed) root.lastWindowMode = "normal"
+        syncGamepad()
+    }
+    onBigPictureActiveChanged: {
+        if (!root.bigPictureActive) {
+            if (root.sleeping) root.exitBigPictureSleep()
+            if (root.bpExitOpen) root.closeBpExitDialog()
+        }
     }
     onActiveChanged: syncGamepad()
     onVisibleChanged: syncGamepad()
@@ -191,6 +250,7 @@ Window {
     }
 
     onClosing: (close) => {
+        if (root.bpExitOpen) root.closeBpExitDialog()
         root.persistWindowState()
         if (!root.quitting && !appBackend.smokeMode && appBackend.trayAvailable && appBackend.minimizeOnClose) {
             close.accepted = false; root.hide(); root.syncGamepad()
@@ -198,6 +258,7 @@ Window {
             return
         }
         if (appBackend.activeTasks > 0 && !appBackend.smokeMode && !root.quitting) {
+            if (root.sleeping) root.exitBigPictureSleep()
             close.accepted = false; quitDialog.open(); return
         }
         root.quitting = true; appBackend.prepareQuit(); close.accepted = true
@@ -208,6 +269,11 @@ Window {
         function onUiThemeChanged() { Theme.themeId = appBackend.uiTheme }
         function onUiLangChanged() { I18n.setLang(appBackend.uiLang) }
         function onTrayToggleRequested() {
+            if (root.sleeping) {
+                root.exitBigPictureSleep()
+                root.raise(); root.requestActivate()
+                return
+            }
             if (root.visible) { root.hide(); root.syncGamepad() }
             else {
                 if (root.lastWindowMode === "fullscreen") root.showFullScreen()
@@ -217,6 +283,7 @@ Window {
             }
         }
         function onIpcShowRequested() {
+            if (root.sleeping) root.exitBigPictureSleep()
             if (root.lastWindowMode === "fullscreen") root.showFullScreen()
             else if (root.lastWindowMode === "maximized") root.showMaximized()
             else root.showNormal()
@@ -225,12 +292,27 @@ Window {
         function onForceQuitRequested() { root.quitting = true; root.persistWindowState(); appBackend.prepareQuit(); Qt.quit() }
         function onCliTaskFinished(kind, code) {
             if (kind === "launch") {
-                if (code === 0 && appBackend.hideOnLaunch && appBackend.trayAvailable) { root.hide(); root.syncGamepad() }
-                else if (code !== 0) root.openGuiLog()
+                if (code === 0 && appBackend.hideOnLaunch) {
+                    if (root.bigPictureActive) root.enterBigPictureSleep(!appBackend.anySessionRunning)
+                    else root.hideToTrayOrMinimize()
+                } else if (code !== 0) {
+                    if (root.sleeping) root.exitBigPictureSleep()
+                    root.openGuiLog()
+                }
             } else if (kind === "tool" && code === 0) mgrPage.refreshPlugins()
         }
         function onPadNavAction(action) {
-            if (appBackend.anySessionRunning || !root.active || !root.navEnabled) return
+            if (root.sleeping || appBackend.anySessionRunning || !root.active || !root.navEnabled) return
+            if (root.bpExitOpen) {
+                if (action === "back") root.closeBpExitDialog()
+                else if (action === "left" || action === "right" || action === "up" || action === "down") {
+                    root.bpExitChoice = root.bpExitChoice === 0 ? 1 : 0
+                } else if (action === "confirm") {
+                    if (root.bpExitChoice === 0) root.confirmBpQuit()
+                    else root.closeBpExitDialog()
+                }
+                return
+            }
             if (unsavedDlg.opened) {
                 if (action === "confirm") unsavedDlg.accept()
                 else if (action === "back") unsavedDlg.reject()
@@ -244,12 +326,31 @@ Window {
             if (action === "fullscreen") { root.toggleBigPicture(); return }
             if (action === "prev_page") { root.cycleSidebarPage(-1); return }
             if (action === "next_page") { root.cycleSidebarPage(1); return }
-            if (root.pageIndex === 0) libPage.handlePadNav(action)
+            if (root.pageIndex === 0) {
+                if (!libPage.handlePadNav(action) && action === "back" && root.bigPictureActive) {
+                    root.openBpExitDialog()
+                }
+            }
             else if (action === "back") root.switchPage(0)
             else if (root.pageIndex === 1 && action === "options") root.switchPage(0)
         }
         function onPadNavChanged() { root.syncGamepad() }
-        function onAnySessionRunningChanged() { root.syncGamepad() }
+        function onAnySessionRunningChanged() {
+            if (appBackend.anySessionRunning) {
+                sleepGraceTimer.stop()
+                root.sleepPendingSession = false
+                if (appBackend.hideOnLaunch) {
+                    if (root.bigPictureActive) {
+                        if (!root.sleeping) root.enterBigPictureSleep(false)
+                    } else if (root.visible && root.visibility !== Window.Minimized) {
+                        root.hideToTrayOrMinimize()
+                    }
+                }
+            } else if (root.sleeping && !root.sleepPendingSession) {
+                root.exitBigPictureSleep()
+            }
+            root.syncGamepad()
+        }
         function onUiCfgJsonChanged() { if (!settingsPage.hasUnsavedChanges()) settingsPage.loadFromJson(appBackend.uiCfgJson) }
         function onGamesModelUpdated() {
             sharedGameModel.syncFromStore()
@@ -263,8 +364,20 @@ Window {
         function onProfilesModelUpdated() { sharedProfileModel.syncFromStore() }
     }
 
-    Timer { interval: 2500; running: !appBackend.smokeMode; repeat: true; onTriggered: appBackend.pollStatus() }
-    Timer { interval: 800; running: !appBackend.smokeMode && logDrawer.opened; repeat: true; onTriggered: logDrawer.pollIfOpen() }
+    // If a detached launch returns 0 but no session ever appears, wake Big Picture back up.
+    Timer {
+        id: sleepGraceTimer
+        interval: 10000
+        repeat: false
+        onTriggered: {
+            root.sleepPendingSession = false
+            if (root.sleeping && !appBackend.anySessionRunning) {
+                root.exitBigPictureSleep()
+            }
+        }
+    }
+    Timer { interval: root.sleeping ? 3000 : 2500; running: !appBackend.smokeMode; repeat: true; onTriggered: appBackend.pollStatus() }
+    Timer { interval: 800; running: !appBackend.smokeMode && logDrawer.opened && !root.sleeping; repeat: true; onTriggered: logDrawer.pollIfOpen() }
 
     // Root focus scope so Qt Quick Shortcuts bind cleanly inside frameless Wayland Window.
     Item {
@@ -275,7 +388,7 @@ Window {
         Shortcut {
             sequence: appBackend.scLaunch
             context: Qt.ApplicationShortcut
-            enabled: !root.capturingShortcut && root.pageIndex === 0 && String(sequence).length > 0
+            enabled: !root.capturingShortcut && !root.sleeping && !root.bpExitOpen && root.pageIndex === 0 && String(sequence).length > 0
             onActivated: libPage.doLaunch()
         }
         Shortcut {
@@ -313,8 +426,8 @@ Window {
         id: builtinWallpaper
         anchors.fill: parent
         z: -2
-        visible: root.wpMode === "builtin"
-        active: root.wpMode === "builtin"
+        visible: root.wpMode === "builtin" && !root.sleeping
+        active: root.wpMode === "builtin" && !root.sleeping
         darkMode: Theme.isDark
     }
     // Optional user-selected custom wallpaper override
@@ -322,7 +435,7 @@ Window {
         id: bgWallpaper
         anchors.fill: parent
         z: -2
-        visible: root.wpMode === "custom" && status === Image.Ready
+        visible: root.wpMode === "custom" && status === Image.Ready && !root.sleeping
         source: (root.wpMode === "custom" && String(appBackend.wallpaperUrl).length > 0) ? Qt.url(String(appBackend.wallpaperUrl)) : Qt.url("")
         sourceSize: Qt.size(Math.min(1920, Screen.width), Math.min(1080, Screen.height))
         fillMode: Image.PreserveAspectCrop
@@ -334,12 +447,13 @@ Window {
     Rectangle {
         anchors.fill: parent
         z: -1
-        visible: root.hasWallpaper
+        visible: root.hasWallpaper && !root.sleeping
         color: Theme.isDark ? Qt.rgba(0.05, 0.05, 0.06, 0.30) : Qt.rgba(0.96, 0.95, 0.93, 0.72)
     }
 
     ColumnLayout {
         anchors.fill: parent
+        visible: !root.sleeping
         spacing: 0
 
         // Integrated dark title bar matching reference mockup (stays visible in Big Picture with mode toggle & close)
@@ -705,6 +819,217 @@ Window {
         onAccepted: { root.quitting = true; appBackend.prepareQuit(); Qt.quit() }
         contentItem: Text { text: I18n.tf("dlg.quit_body", { count: appBackend.activeTasks }); color: Theme.text; font.pixelSize: Theme.fontMd; wrapMode: Text.WordWrap }
         background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
+    }
+
+    // Low-power Big Picture Sleep Mode overlay while a game session runs.
+    // Keeps backend polling, tray, IPC, and emergency stop shortcut active.
+    Rectangle {
+        id: sleepOverlay
+        anchors.fill: parent
+        z: 850
+        visible: root.sleeping
+        color: "#060608"
+
+        MouseArea { anchors.fill: parent; hoverEnabled: false }
+
+        ColumnLayout {
+            anchors.centerIn: parent
+            spacing: 14
+            width: Math.min(480, root.width - 48)
+
+            Rectangle {
+                Layout.alignment: Qt.AlignHCenter
+                Layout.preferredWidth: 56
+                Layout.preferredHeight: 56
+                radius: 28
+                color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10)
+                border.width: 1
+                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.28)
+                SgIcon {
+                    anchors.centerIn: parent
+                    name: "gamepad"
+                    size: 26
+                    strokeColor: Theme.accent
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                text: I18n.t("bp.sleep_title")
+                color: Theme.text
+                font.pixelSize: 22
+                font.weight: Font.DemiBold
+            }
+
+            Text {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                text: appBackend.anySessionRunning
+                      ? I18n.t("bp.sleep_running")
+                      : I18n.t("bp.sleep_starting")
+                color: Theme.textMuted
+                font.pixelSize: Theme.fontMd
+            }
+
+            Row {
+                Layout.alignment: Qt.AlignHCenter
+                Layout.topMargin: 10
+                spacing: 12
+
+                SgButton {
+                    text: I18n.t("bp.wake_btn")
+                    variant: "secondary"
+                    onClicked: root.exitBigPictureSleep()
+                }
+                SgButton {
+                    text: I18n.t("lib.stop")
+                    variant: "danger"
+                    visible: appBackend.anySessionRunning
+                    onClicked: appBackend.stopAll(libPage.selDebug)
+                }
+            }
+        }
+    }
+
+    // Big Picture Exit Confirmation Overlay (B / PlayStation O opens, A/Enter confirms, B/O/Esc cancels).
+    Rectangle {
+        id: bpExitOverlay
+        anchors.fill: parent
+        z: 900
+        visible: root.bpExitOpen
+        focus: root.bpExitOpen
+        color: Qt.rgba(0.02, 0.02, 0.03, 0.78)
+
+        Keys.onEscapePressed: (ev) => { root.closeBpExitDialog(); ev.accepted = true }
+        Keys.onLeftPressed: (ev) => { root.bpExitChoice = 0; ev.accepted = true }
+        Keys.onRightPressed: (ev) => { root.bpExitChoice = 1; ev.accepted = true }
+        Keys.onUpPressed: (ev) => { root.bpExitChoice = 0; ev.accepted = true }
+        Keys.onDownPressed: (ev) => { root.bpExitChoice = 1; ev.accepted = true }
+        Keys.onReturnPressed: (ev) => {
+            if (root.bpExitChoice === 0) root.confirmBpQuit()
+            else root.closeBpExitDialog()
+            ev.accepted = true
+        }
+        Keys.onEnterPressed: (ev) => {
+            if (root.bpExitChoice === 0) root.confirmBpQuit()
+            else root.closeBpExitDialog()
+            ev.accepted = true
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.closeBpExitDialog()
+        }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(460, root.width - 48)
+            implicitHeight: bpExitCol.implicitHeight + 48
+            radius: Theme.radiusLg
+            color: Theme.elevated
+            border.width: 1
+            border.color: Theme.borderStrong
+
+            MouseArea { anchors.fill: parent }
+
+            ColumnLayout {
+                id: bpExitCol
+                anchors.fill: parent
+                anchors.margins: 24
+                spacing: 14
+
+                Text {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    text: I18n.t("bp.exit_title")
+                    color: Theme.text
+                    font.pixelSize: 20
+                    font.weight: Font.DemiBold
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    text: appBackend.activeTasks > 0
+                          ? I18n.tf("bp.exit_body_tasks", { count: appBackend.activeTasks })
+                          : I18n.t("bp.exit_body")
+                    color: Theme.textMuted
+                    font.pixelSize: Theme.fontMd
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 8
+                    spacing: 12
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 42
+                        radius: Theme.radiusMd
+                        color: root.bpExitChoice === 0
+                               ? Theme.dangerSoft
+                               : (bpYesMa.containsMouse ? Theme.hover : Theme.surface)
+                        border.width: root.bpExitChoice === 0 ? 2 : 1
+                        border.color: root.bpExitChoice === 0 ? Theme.danger : Theme.border
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: I18n.t("common.yes")
+                            color: root.bpExitChoice === 0 ? Theme.danger : Theme.text
+                            font.pixelSize: Theme.fontMd
+                            font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            id: bpYesMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onEntered: root.bpExitChoice = 0
+                            onClicked: root.confirmBpQuit()
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 42
+                        radius: Theme.radiusMd
+                        color: root.bpExitChoice === 1
+                               ? Theme.accentSoft
+                               : (bpNoMa.containsMouse ? Theme.hover : Theme.surface)
+                        border.width: root.bpExitChoice === 1 ? 2 : 1
+                        border.color: root.bpExitChoice === 1 ? Theme.accent : Theme.border
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: I18n.t("common.no")
+                            color: root.bpExitChoice === 1 ? Theme.accent : Theme.text
+                            font.pixelSize: Theme.fontMd
+                            font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            id: bpNoMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onEntered: root.bpExitChoice = 1
+                            onClicked: root.closeBpExitDialog()
+                        }
+                    }
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 4
+                    horizontalAlignment: Text.AlignHCenter
+                    text: I18n.t("bp.exit_hint")
+                    color: Theme.textSubtle
+                    font.pixelSize: Theme.fontXs
+                }
+            }
+        }
     }
 
     // Crisp 1px window outline & Wayland edge/corner resize strips when Windowed

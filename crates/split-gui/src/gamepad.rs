@@ -255,7 +255,7 @@ fn run_loop(
                                     }
                                     _ => {}
                                 }
-                                if val == 1 {
+                                if should_emit_key_event(val) {
                                     if cur.test_on {
                                         emit_pad_event(&qt_thread, &path, "btn", &btn_label(code));
                                     }
@@ -515,12 +515,16 @@ fn resolve_pad_action(bindings: &PadBindings, btn: &str) -> Option<(&'static str
     }
 }
 
+fn should_emit_key_event(val: i32) -> bool {
+    val == 1
+}
+
 fn btn_label(code: KeyCode) -> String {
     match code {
-        KeyCode::BTN_SOUTH => "A (BTN_SOUTH)".to_string(),
-        KeyCode::BTN_EAST => "B (BTN_EAST)".to_string(),
-        KeyCode::BTN_NORTH => "X (BTN_X/NORTH)".to_string(),
-        KeyCode::BTN_WEST => "Y (BTN_Y/WEST)".to_string(),
+        KeyCode::BTN_SOUTH => "A / Cross (BTN_SOUTH)".to_string(),
+        KeyCode::BTN_EAST => "B / O (BTN_EAST)".to_string(),
+        KeyCode::BTN_NORTH => "X (BTN_NORTH)".to_string(),
+        KeyCode::BTN_WEST => "Y (BTN_WEST)".to_string(),
         other => format!("{other:?}"),
     }
 }
@@ -616,5 +620,20 @@ mod tests {
             key_to_pad_button(KeyCode::BTN_WEST).and_then(|b| resolve_pad_action(&custom, b)),
             None
         );
+    }
+
+    #[test]
+    fn playstation_circle_and_xbox_b_map_to_back_without_repeat() {
+        let def = PadBindings::default();
+        // Linux input-event-codes.h defines BTN_B == BTN_EAST == 0x131 (Xbox B / PS Circle).
+        assert_eq!(KeyCode::BTN_EAST.code(), 0x131);
+        assert_eq!(
+            key_to_pad_button(KeyCode::BTN_EAST).and_then(|b| resolve_pad_action(&def, b)),
+            Some(("back", "back", 300))
+        );
+        assert_eq!(btn_label(KeyCode::BTN_EAST), "B / O (BTN_EAST)");
+        assert!(!should_emit_key_event(0)); // release
+        assert!(should_emit_key_event(1)); // initial press
+        assert!(!should_emit_key_event(2)); // key repeat must not toggle dialogs
     }
 }
