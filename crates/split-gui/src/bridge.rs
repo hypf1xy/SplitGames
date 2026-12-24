@@ -536,7 +536,7 @@ impl Default for SplitAppRust {
             tray_is_tr: Arc::new(AtomicBool::new(false)),
             mgr_busy: false,
             ui_cfg_json: QString::from("{}"),
-            hide_on_launch: false,
+            hide_on_launch: true,
             minimize_on_close: true,
             log_open_default: false,
             pad_nav: false,

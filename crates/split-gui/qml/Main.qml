@@ -274,7 +274,7 @@ Window {
                 root.raise(); root.requestActivate()
                 return
             }
-            if (root.visible) { root.hide(); root.syncGamepad() }
+            if (root.visible && root.visibility !== Window.Minimized) { root.hide(); root.syncGamepad() }
             else {
                 if (root.lastWindowMode === "fullscreen") root.showFullScreen()
                 else if (root.lastWindowMode === "maximized") root.showMaximized()

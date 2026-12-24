@@ -121,7 +121,7 @@ Item {
         Theme.themeId = chosenTheme
         edRecipeUrl.text = String(d.recipe_index_url || "")
         edEmerg.text = String(d.emergency_shortcut || "Meta+Shift+Escape")
-        cbHideLaunch.checked = !!d.hide_on_launch
+        cbHideLaunch.checked = d.hide_on_launch !== undefined ? !!d.hide_on_launch : true
         cbTrayClose.checked = d.minimize_on_close !== undefined ? !!d.minimize_on_close : true
         cbLogOpen.checked = !!d.log_open
         cbPadNav.checked = !!d.pad_nav

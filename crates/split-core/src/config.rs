@@ -490,7 +490,7 @@ impl Default for UiConfig {
         Self {
             width: 1280,
             height: 820,
-            hide_on_launch: false,
+            hide_on_launch: true,
             minimize_on_close: true,
             log_open: false,
             pad_nav: false,
@@ -1034,5 +1034,15 @@ mod tests {
         fs::write(paths.ui_json(), huge).expect("huge");
         let (_cfg2, warn2) = UiConfig::load(&paths);
         assert!(warn2.is_some());
+    }
+
+    #[test]
+    fn ui_config_defaults_enable_hide_and_minimize_on_close() {
+        let def = UiConfig::default();
+        assert!(def.hide_on_launch);
+        assert!(def.minimize_on_close);
+        let from_empty = UiConfig::from_json_map(serde_json::Map::new());
+        assert!(from_empty.hide_on_launch);
+        assert!(from_empty.minimize_on_close);
     }
 }
