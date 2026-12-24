@@ -1,5 +1,6 @@
 //! Virtual Xbox 360 (`uinput`) bridge and `/dev/input` whitelist helper (`split-pad`).
 
+use crate::input_filter::{DeviceMetadata, is_real_gamepad};
 use crate::sysutil::write_atomic;
 use evdev::uinput::VirtualDevice;
 use evdev::{
@@ -7,27 +8,40 @@ use evdev::{
     FFEffectCode, FFEffectData, FFEffectKind, FFReplay, FFTrigger, InputEvent, InputId, KeyCode,
     UInputCode, UinputAbsSetup,
 };
-use split_padfwd::{RumbleScheduler, RumbleState};
 use nix::errno::Errno;
+use nix::fcntl::OFlag;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+use nix::unistd::pipe2;
+use rustix::fd::{BorrowedFd, OwnedFd};
+use rustix::fs::inotify::{self, CreateFlags as InotifyCreateFlags, WatchFlags};
+use split_padfwd::{RumbleScheduler, RumbleState};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::fd::AsFd;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const X360_VENDOR: u16 = 0x045e;
 pub const X360_PRODUCT: u16 = 0x028e;
 pub const X360_VERSION: u16 = 0x0114;
 pub const X360_NAME: &str = "Microsoft X-Box 360 pad";
+pub const HOTPLUG_DEBOUNCE: Duration = Duration::from_millis(150);
+const HOTPLUG_MAX_SETTLE: Duration = Duration::from_millis(450);
 
 static STOP_BRIDGE: AtomicBool = AtomicBool::new(false);
+static STOP_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_stop_sig(_: std::ffi::c_int) {
     STOP_BRIDGE.store(true, Ordering::SeqCst);
+    let fd = STOP_PIPE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is async-signal-safe per POSIX.1-2008.
+        let _ = unsafe { libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1) };
+    }
 }
 
 const X360_KEYS: &[KeyCode] = &[
@@ -268,9 +282,131 @@ fn neutral_events() -> Vec<InputEvent> {
     evs
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareFingerprint {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub phys: String,
+    pub uniq: String,
+    pub metadata: DeviceMetadata,
+}
+
+impl HardwareFingerprint {
+    #[must_use]
+    pub fn from_device(dev: &Device) -> Self {
+        let id = dev.input_id();
+        let keys = dev.supported_keys();
+        let has_ev_abs = dev.supported_events().contains(EventType::ABSOLUTE);
+        let has_btn_south = keys.is_some_and(|k| k.contains(KeyCode::BTN_SOUTH));
+        let has_btn_gamepad = has_btn_south || keys.is_some_and(|k| k.contains(KeyCode::BTN_EAST));
+        let has_btn_joystick = keys.is_some_and(|k| k.contains(KeyCode::BTN_TRIGGER));
+        let has_rel_xy = dev.supported_relative_axes().is_some_and(|rel| {
+            rel.contains(evdev::RelativeAxisCode::REL_X)
+                && rel.contains(evdev::RelativeAxisCode::REL_Y)
+        });
+        let has_alpha_keys =
+            keys.is_some_and(|k| k.contains(KeyCode::KEY_Q) && k.contains(KeyCode::KEY_A));
+
+        Self {
+            vendor_id: id.vendor(),
+            product_id: id.product(),
+            phys: dev.physical_path().unwrap_or("").trim().to_owned(),
+            uniq: dev.unique_name().unwrap_or("").trim().to_owned(),
+            metadata: DeviceMetadata {
+                name: dev.name().unwrap_or("").trim().to_owned(),
+                has_ev_abs,
+                has_btn_gamepad,
+                has_btn_south,
+                has_btn_joystick,
+                has_rel_xy,
+                has_alpha_keys,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn match_score(&self, candidate: &Self) -> Option<u8> {
+        if !is_real_gamepad(&candidate.metadata) {
+            return None;
+        }
+        if candidate.vendor_id != self.vendor_id || candidate.product_id != self.product_id {
+            return None;
+        }
+        if !self.uniq.is_empty() && candidate.uniq == self.uniq {
+            return Some(100);
+        }
+        if !self.phys.is_empty() && candidate.phys == self.phys {
+            return Some(80);
+        }
+        if !self.metadata.name.is_empty()
+            && candidate.metadata.name.eq_ignore_ascii_case(&self.metadata.name)
+        {
+            return Some(40);
+        }
+        Some(10)
+    }
+}
+
+fn is_fd_stale(raw_fd: i32, expected_path: &Path) -> bool {
+    let link = match fs::read_link(format!("/proc/self/fd/{raw_fd}")) {
+        Ok(p) => p,
+        Err(_) => return true,
+    };
+    if link.to_string_lossy().ends_with(" (deleted)") {
+        return true;
+    }
+    !expected_path.exists()
+}
+
+fn drain_inotify(ino_fd: BorrowedFd<'_>) -> bool {
+    let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut saw_event = false;
+    let mut reader = inotify::Reader::new(ino_fd, &mut buf);
+    loop {
+        match reader.next() {
+            Ok(_ev) => saw_event = true,
+            Err(rustix::io::Errno::WOULDBLOCK) => return saw_event,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return saw_event,
+        }
+    }
+}
+
+fn debounce_hotplug_events(ino_fd: BorrowedFd<'_>, stop_fd: BorrowedFd<'_>) {
+    let start = Instant::now();
+    loop {
+        if STOP_BRIDGE.load(Ordering::SeqCst) {
+            return;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= HOTPLUG_MAX_SETTLE {
+            return;
+        }
+        let wait = HOTPLUG_DEBOUNCE.min(HOTPLUG_MAX_SETTLE.saturating_sub(elapsed));
+        let wait_ms = u16::try_from(wait.as_millis()).unwrap_or(150);
+        let mut pfds = [
+            PollFd::new(ino_fd, PollFlags::POLLIN),
+            PollFd::new(stop_fd, PollFlags::POLLIN),
+        ];
+        match poll(&mut pfds, PollTimeout::from(wait_ms)) {
+            Ok(0) => return,
+            Ok(_) => {
+                if pfds[1]
+                    .revents()
+                    .is_some_and(|r| r.contains(PollFlags::POLLIN))
+                {
+                    return;
+                }
+                let _ = drain_inotify(ino_fd);
+            }
+            Err(Errno::EINTR) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
 fn is_gamepad(dev: &Device) -> bool {
-    dev.supported_keys()
-        .is_some_and(|keys| keys.contains(KeyCode::BTN_SOUTH))
+    is_real_gamepad(&HardwareFingerprint::from_device(dev).metadata)
 }
 
 fn collect_abs_info(dev: &Device) -> BTreeMap<u16, AbsInfo> {
@@ -286,11 +422,16 @@ fn collect_abs_info(dev: &Device) -> BTreeMap<u16, AbsInfo> {
 fn open_matching_physical(
     target_event: Option<&Path>,
     match_sub: Option<&str>,
+    preferred_fp: Option<&HardwareFingerprint>,
     own_nodes: &[PathBuf],
-) -> Option<(PathBuf, Device)> {
+) -> Option<(PathBuf, Device, HardwareFingerprint)> {
     if let Some(ev_path) = target_event {
-        let dev = Device::open(ev_path).ok()?;
-        return Some((ev_path.to_path_buf(), dev));
+        if let Ok(dev) = Device::open(ev_path) {
+            let fp = HardwareFingerprint::from_device(&dev);
+            return Some((ev_path.to_path_buf(), dev, fp));
+        }
+        // Only fall back to fingerprint matching after initial attach was lost.
+        preferred_fp?;
     }
 
     let needle = match_sub.map(|s| s.to_ascii_lowercase());
@@ -306,30 +447,38 @@ fn open_matching_physical(
         .collect();
     paths.sort();
 
+    let mut best: Option<(u8, PathBuf, Device, HardwareFingerprint)> = None;
     for p in paths {
         let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
         if own_nodes.contains(&canon) {
             continue;
         }
         let Ok(dev) = Device::open(&p) else { continue };
-        let dname = dev.name().unwrap_or("");
-        if !is_gamepad(&dev) {
+        let fp = HardwareFingerprint::from_device(&dev);
+        if !is_real_gamepad(&fp.metadata) {
             continue;
         }
-        let id = dev.input_id();
-        let hay = format!(
-            "{} {} {:04x}:{:04x}",
-            dname,
-            dev.physical_path().unwrap_or(""),
-            id.vendor(),
-            id.product()
-        )
-        .to_ascii_lowercase();
-        if needle.as_deref().is_none_or(|n| hay.contains(n)) {
-            return Some((p, dev));
+        if let Some(pref) = preferred_fp
+            && let Some(score) = pref.match_score(&fp)
+        {
+            let replace = best.as_ref().is_none_or(|(bscore, ..)| score > *bscore);
+            if replace {
+                best = Some((score, p, dev, fp));
+            }
+            continue;
+        }
+        if target_event.is_none() {
+            let hay = format!(
+                "{} {} {} {:04x}:{:04x}",
+                fp.metadata.name, fp.phys, fp.uniq, fp.vendor_id, fp.product_id
+            )
+            .to_ascii_lowercase();
+            if needle.as_deref().is_none_or(|n| hay.contains(n)) {
+                return Some((p, dev, fp));
+            }
         }
     }
-    None
+    best.map(|(_, p, d, fp)| (p, d, fp))
 }
 
 fn allocate_ff_slot_id(
@@ -393,16 +542,36 @@ pub fn run_virtual_x360_bridge(
     grab: bool,
 ) -> Result<(), String> {
     STOP_BRIDGE.store(false, Ordering::SeqCst);
+    let (stop_rd, stop_wr): (OwnedFd, OwnedFd) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
+        .map_err(|e| format!("Failed to create stop self-pipe: {e}"))?;
+    STOP_PIPE_WR.store(stop_wr.as_raw_fd(), Ordering::SeqCst);
+    struct StopPipeGuard;
+    impl Drop for StopPipeGuard {
+        fn drop(&mut self) {
+            STOP_PIPE_WR.store(-1, Ordering::SeqCst);
+        }
+    }
+    let _stop_guard = StopPipeGuard;
+
     let action = SigAction::new(
         SigHandler::Handler(handle_stop_sig),
         SaFlags::empty(),
         SigSet::empty(),
     );
-    // SAFETY: handle_stop_sig only sets an AtomicBool (async-signal-safe).
+    // SAFETY: handle_stop_sig only sets an AtomicBool and writes 1 byte to a nonblocking pipe.
     unsafe {
         let _ = sigaction(Signal::SIGTERM, &action);
         let _ = sigaction(Signal::SIGINT, &action);
     }
+
+    let ino_fd = inotify::init(InotifyCreateFlags::NONBLOCK | InotifyCreateFlags::CLOEXEC)
+        .map_err(|e| format!("Failed to init inotify: {e}"))?;
+    inotify::add_watch(
+        &ino_fd,
+        "/dev/input",
+        WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVED_TO | WatchFlags::MOVED_FROM | WatchFlags::ATTRIB,
+    )
+    .map_err(|e| format!("Failed to watch /dev/input via inotify: {e}"))?;
 
     let mut vdev = create_virtual_x360(name)?;
     let nodes = vdev
@@ -433,18 +602,43 @@ pub fn run_virtual_x360_bridge(
     let mut rumble_sched = RumbleScheduler::new();
     let mut last_rumble = RumbleState::ZERO;
     let mut ff_pending_until: Option<Instant> = None;
+    let mut remembered_fp: Option<HardwareFingerprint> = None;
 
     let own_nodes: Vec<PathBuf> = node_list
         .iter()
         .map(|s| fs::canonicalize(s).unwrap_or_else(|_| PathBuf::from(s)))
         .collect();
     while !STOP_BRIDGE.load(Ordering::SeqCst) {
-        let Some((src_path, mut src_dev)) =
-            open_matching_physical(target_event, match_sub, &own_nodes)
-        else {
-            thread::sleep(Duration::from_millis(250));
+        let Some((src_path, mut src_dev, fp)) = open_matching_physical(
+            target_event,
+            match_sub,
+            remembered_fp.as_ref(),
+            &own_nodes,
+        ) else {
+            let mut wait_pfds = [
+                PollFd::new(ino_fd.as_fd(), PollFlags::POLLIN),
+                PollFd::new(stop_rd.as_fd(), PollFlags::POLLIN),
+                PollFd::new(vdev.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut wait_pfds, PollTimeout::NONE) {
+                Ok(_) => {
+                    if wait_pfds[2]
+                        .revents()
+                        .is_some_and(|r| r.contains(PollFlags::POLLIN))
+                        && let Ok(it) = vdev.fetch_events()
+                    {
+                        for _ in it {}
+                    }
+                    if drain_inotify(ino_fd.as_fd()) {
+                        debounce_hotplug_events(ino_fd.as_fd(), stop_rd.as_fd());
+                    }
+                }
+                Err(Errno::EINTR) => continue,
+                Err(e) => return Err(format!("Hotplug inotify poll failed: {e}")),
+            }
             continue;
         };
+        remembered_fp = Some(fp);
         if grab && let Err(e) = src_dev.grab() {
             eprintln!(
                 "[split-pad] WARN: grab failed on {}: {e}",
@@ -473,30 +667,45 @@ pub fn run_virtual_x360_bridge(
             if ff_pending_until.is_some_and(|dl| poll_now >= dl) {
                 ff_pending_until = None;
             }
-            let timeout_ms = if ff_active { 50u16 } else { 250u16 };
-            let (src_ready, src_hup, vdev_ready) = {
+            let timeout = if ff_active {
+                PollTimeout::from(50u16)
+            } else {
+                PollTimeout::NONE
+            };
+            let (src_ready, src_hup, vdev_ready, ino_ready) = {
                 let mut pfds = [
                     PollFd::new(src_dev.as_fd(), PollFlags::POLLIN),
                     PollFd::new(vdev.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(ino_fd.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(stop_rd.as_fd(), PollFlags::POLLIN),
                 ];
-                match poll(&mut pfds, PollTimeout::from(timeout_ms)) {
+                match poll(&mut pfds, timeout) {
                     Err(Errno::EINTR) => continue,
                     Err(e) => {
                         eprintln!("[split-pad] poll error on {}: {e}", src_path.display());
                         break;
                     }
-                    Ok(0) => (false, false, false),
+                    Ok(0) => (false, false, false, false),
                     Ok(_) => {
                         let s_rev = pfds[0].revents().unwrap_or_else(PollFlags::empty);
                         let v_rev = pfds[1].revents().unwrap_or_else(PollFlags::empty);
+                        let i_rev = pfds[2].revents().unwrap_or_else(PollFlags::empty);
                         (
                             s_rev.contains(PollFlags::POLLIN),
                             s_rev.intersects(PollFlags::POLLERR | PollFlags::POLLHUP),
                             v_rev.contains(PollFlags::POLLIN),
+                            i_rev.contains(PollFlags::POLLIN),
                         )
                     }
                 }
             };
+            if ino_ready && drain_inotify(ino_fd.as_fd()) && is_fd_stale(src_dev.as_fd().as_raw_fd(), &src_path) {
+                eprintln!(
+                    "[split-pad] Physical pad handle became stale ({}); keeping virtual slot alive.",
+                    src_path.display()
+                );
+                break;
+            }
 
             let now = Instant::now();
             if vdev_ready {
@@ -558,13 +767,19 @@ pub fn run_virtual_x360_bridge(
                                 if let Some(&(strong, weak, delay_ms, length_ms)) =
                                     stored_ff.get(&id)
                                 {
-                                    rumble_sched.play(id, strong, weak, delay_ms, length_ms, now);
-                                    let end = now
-                                        + Duration::from_millis(
+                                    if let Err(err) =
+                                        rumble_sched.play(id, strong, weak, delay_ms, length_ms, now)
+                                    {
+                                        eprintln!("[split-pad] rumble play ignored: {err}");
+                                    } else {
+                                        let span = Duration::from_millis(
                                             u64::from(delay_ms) + u64::from(length_ms),
                                         );
-                                    ff_pending_until =
-                                        Some(ff_pending_until.map_or(end, |prev| prev.max(end)));
+                                        if let Some(end) = now.checked_add(span) {
+                                            ff_pending_until =
+                                                Some(ff_pending_until.map_or(end, |prev| prev.max(end)));
+                                        }
+                                    }
                                 }
                             } else {
                                 rumble_sched.erase(id);
@@ -825,5 +1040,41 @@ mod uinput_name_tests {
         assert!(validate_uinput_name(&"A".repeat(81)).is_err());
         assert!(validate_uinput_name("pad\nACTION=add").is_err());
         assert!(validate_uinput_name("pad\0x").is_err());
+    }
+
+    #[test]
+    fn hardware_fingerprint_ranks_uniq_then_phys_and_rejects_motion() {
+        let base = HardwareFingerprint {
+            vendor_id: 0x054c,
+            product_id: 0x0ce6,
+            phys: "usb-0000:00:14.0-1/input0".into(),
+            uniq: "aa:bb:cc:dd:ee:ff".into(),
+            metadata: DeviceMetadata {
+                name: "DualSense Wireless Controller".into(),
+                has_ev_abs: true,
+                has_btn_gamepad: true,
+                has_btn_south: true,
+                ..DeviceMetadata::default()
+            },
+        };
+        let same_uniq = HardwareFingerprint {
+            phys: "usb-0000:00:14.0-2/input0".into(),
+            ..base.clone()
+        };
+        let same_phys = HardwareFingerprint {
+            uniq: "00:00:00:00:00:00".into(),
+            ..base.clone()
+        };
+        let motion = HardwareFingerprint {
+            metadata: DeviceMetadata {
+                name: "DualSense Wireless Controller Motion Sensors".into(),
+                ..base.metadata.clone()
+            },
+            ..base.clone()
+        };
+        assert_eq!(base.match_score(&same_uniq), Some(100));
+        assert_eq!(base.match_score(&same_phys), Some(80));
+        assert_eq!(base.match_score(&motion), None);
+        assert_eq!(HOTPLUG_DEBOUNCE, Duration::from_millis(150));
     }
 }

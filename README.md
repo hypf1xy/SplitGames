@@ -47,28 +47,28 @@ Releases from `v3.2.1` onward include `SplitGames-<tag>-x86_64.AppImage`, `split
 
 ```bash
 sha256sum -c SHA256SUMS
-chmod +x SplitGames-v3.4.7-x86_64.AppImage
+chmod +x SplitGames-v3.4.8-x86_64.AppImage
 ```
 
 The AppImage is built on Ubuntu 26.04 (glibc 2.43) with Qt 6 (`QtQuick.Controls.Basic`, without Kirigami) and a static runtime, so it does not require `libfuse2`. It works on CachyOS, Arch, Fedora, Ubuntu 26.04+, Debian Testing, and current SteamOS. On older distributions with glibc below 2.43, build from source instead.
 
 ```bash
-./SplitGames-v3.4.7-x86_64.AppImage            # Normal window mode (default; F11 or header button toggles Big Picture)
-./SplitGames-v3.4.7-x86_64.AppImage --gamepad  # Big Picture fullscreen + gamepad navigation
-./SplitGames-v3.4.7-x86_64.AppImage --tui      # Terminal UI
-./SplitGames-v3.4.7-x86_64.AppImage --cli split-run <slug>
-./SplitGames-v3.4.7-x86_64.AppImage --extract-net ./splitgames-net
+./SplitGames-v3.4.8-x86_64.AppImage            # Normal window mode (default; F11 or header button toggles Big Picture)
+./SplitGames-v3.4.8-x86_64.AppImage --gamepad  # Big Picture fullscreen + gamepad navigation
+./SplitGames-v3.4.8-x86_64.AppImage --tui      # Terminal UI
+./SplitGames-v3.4.8-x86_64.AppImage --cli split-run <slug>
+./SplitGames-v3.4.8-x86_64.AppImage --extract-net ./splitgames-net
 ```
 
 Root helpers cannot run from a user-mounted AppImage. `--extract-net` copies `split-netexec`, `split-lan-relay`, and `system/` into a local directory so you can review and install them with `sudo`. See [Optional: virtual LAN (netns)](#optional-virtual-lan-netns).
 
 ### 2. Prebuilt tarball and `install.sh`
 
-Extract `splitgames-<tag>-linux-x86_64.tar.gz` and run `install.sh` from inside it (or from a cloned repo). It installs user binaries to `~/.local/bin`, creates the 22 multicall symlinks listed in `install.sh`, and installs icons and `.desktop` files. Pass `--with-net` to install `/usr/local/sbin/split-netexec` and `/usr/local/sbin/split-lan-relay` via `sudo`, or `--build` to force a local release build.
+Extract `splitgames-<tag>-linux-x86_64.tar.gz` and run `install.sh` from inside it (or from a cloned repo). It installs user binaries to `~/.local/bin`, creates the 22 multicall symlinks listed in `install.sh`, and installs icons and `.desktop` files. Pass `--with-net` to install `/usr/local/sbin/split-netexec`, `/usr/local/sbin/split-lan-relay`, `/usr/local/sbin/split-net-setup`, and `/usr/local/sbin/split-net-diag` via `sudo` (systemd units in `system/` are installed and enabled separately; `--with-net` prints a restart hint if `split-lan-relay.service` is active). Pass `--build` to force a local release build.
 
 ```bash
-tar -xzf splitgames-v3.4.7-linux-x86_64.tar.gz
-cd splitgames-v3.4.7-linux-x86_64
+tar -xzf splitgames-v3.4.8-linux-x86_64.tar.gz
+cd splitgames-v3.4.8-linux-x86_64
 ./install.sh
 ./install.sh --with-net
 ```
@@ -156,7 +156,7 @@ Terminal UI (useful over SSH):
 split-tui
 ```
 
-If you are using the AppImage, prefix CLI calls with `./SplitGames-v3.4.7-x86_64.AppImage --cli` (for example `--cli split-run <slug>`).
+If you are using the AppImage, prefix CLI calls with `./SplitGames-v3.4.8-x86_64.AppImage --cli` (for example `--cli split-run <slug>`).
 
 ## How it works
 
@@ -182,7 +182,7 @@ flowchart LR
 | Backdrop | `split-backdrop` | Wayland `zwlr_layer_shell_v1` black layer with optional divider bars |
 | Audio | `split-audio` | Optional per-player PipeWire/PulseAudio sinks (`null`, `left`, `right`, or a hardware sink) |
 | Virtual LAN | Linux `netns` + `split-lan-relay` | Optional `10.200.1.1..4/24` bridge and raw UDP relay for Goldberg and EOS |
-| Interface | `split-gui-rs` and `split-tui` | CXX-Qt 0.10 + QML launcher (`QtQuick.Controls.Basic`, English/Turkish, fullscreen by default) and a `ratatui` terminal launcher |
+| Interface | `split-gui-rs` and `split-tui` | CXX-Qt 0.10 + QML launcher (`QtQuick.Controls.Basic`, English/Turkish, normal window mode by default; `F11` or header button toggles Big Picture) and a `ratatui` terminal launcher |
 
 ## Workspace layout
 
@@ -213,7 +213,7 @@ Add and remove wraps `split-add`, multi-game `split-upgrade`, AppImage and Goldb
 
 Controllers and profiles handle persistent pad ordering (`Up`, `Down`, `Swap`, `Reset`), Press to Identify, Press to Assign P1–P4, and per-profile SteamID64 editing.
 
-The launcher opens in fullscreen gamepad mode by default; pass `--windowed`, pick Open in Windowed Mode from the desktop entry, or press `F11` to use a window. System and maintenance shows service state, RAM and component status, `split-lan-relay` counters, panel restore, KWin script unload, audio sink cleanup, and health checks. Global settings switch between English and Turkish without a restart and cover five themes (`obsidian`, `slate`, `moss`, `paper`, `system`, mapping legacy `midnight`, `graphite`, and `emerald` values automatically). They also include the built-in Obsidian Peach wallpaper or a custom PNG, JPG, or WebP image, hover and `?` tooltips, a Modern 2026 defaults preset (`gamescope`, `fit`, 60 FPS, `black_backdrop`, `hide_panels`, `cpu_affinity=auto`, `PROTON_USE_NTSYNC=1`, `WOW64=auto`, `grab_cursor=off`), the emergency stop shortcut (`split-stop.desktop`), and global environment variables.
+The launcher opens in normal window mode by default (`F11`, the header Big Picture button, or `--gamepad` / `--fullscreen` toggles fullscreen gamepad mode). System and maintenance shows service state, RAM and component status, `split-lan-relay` counters, panel restore, KWin script unload, audio sink cleanup, and health checks. Global settings switch between English and Turkish without a restart and cover five themes (`obsidian`, `slate`, `moss`, `paper`, `system`, mapping legacy `midnight`, `graphite`, and `emerald` values automatically). They also include the built-in Obsidian Peach wallpaper or a custom PNG, JPG, or WebP image, hover and `?` tooltips, a Modern 2026 defaults preset (`gamescope`, `fit`, 60 FPS, `black_backdrop`, `hide_panels`, `cpu_affinity=auto`, `PROTON_USE_NTSYNC=1`, `WOW64=auto`, `grab_cursor=off`), the emergency stop shortcut (`split-stop.desktop`), and global environment variables.
 
 | Input | Action |
 | :--- | :--- |

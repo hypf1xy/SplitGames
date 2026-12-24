@@ -51,6 +51,10 @@ pub enum ProtocolError {
     PayloadTooLarge(usize),
     #[error("Çerçeve payload uzunluğu eksik (beklenen {expected}, bulunan {actual})")]
     TruncatedPayload { expected: usize, actual: usize },
+    #[error("Geçersiz flags/reserved başlık alanı (flags={flags:#04x}, reserved={reserved:#06x})")]
+    InvalidHeaderReserved { flags: u8, reserved: u16 },
+    #[error("Çerçeve sonunda fazladan {0} bayt var")]
+    TrailingBytes(usize),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -89,6 +93,11 @@ impl RelayFrame {
         }
         let msg_type = MsgType::try_from(bytes[1])?;
         let slot_id = bytes[2];
+        let flags = bytes[3];
+        let reserved = u16::from_be_bytes([bytes[14], bytes[15]]);
+        if flags != 0 || reserved != 0 {
+            return Err(ProtocolError::InvalidHeaderReserved { flags, reserved });
+        }
         let dst_ipv4 = [bytes[4], bytes[5], bytes[6], bytes[7]];
         let dst_port = u16::from_be_bytes([bytes[8], bytes[9]]);
         let src_port = u16::from_be_bytes([bytes[10], bytes[11]]);
@@ -102,6 +111,9 @@ impl RelayFrame {
                 expected: payload_len,
                 actual: actual_payload,
             });
+        }
+        if actual_payload > payload_len {
+            return Err(ProtocolError::TrailingBytes(actual_payload - payload_len));
         }
         Ok(Self {
             msg_type,
@@ -145,6 +157,13 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<RelayFrame>, FrameIo
         )));
     }
     let msg_type = MsgType::try_from(header[1])?;
+    let flags = header[3];
+    let reserved = u16::from_be_bytes([header[14], header[15]]);
+    if flags != 0 || reserved != 0 {
+        return Err(FrameIoError::Protocol(
+            ProtocolError::InvalidHeaderReserved { flags, reserved },
+        ));
+    }
     let payload_len = u16::from_be_bytes([header[12], header[13]]) as usize;
     if payload_len > MAX_PAYLOAD_LEN {
         return Err(FrameIoError::Protocol(ProtocolError::PayloadTooLarge(
@@ -153,8 +172,19 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<RelayFrame>, FrameIo
     }
 
     let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut payload)?;
+    let mut read_payload = 0usize;
+    while read_payload < payload_len {
+        match reader.read(&mut payload[read_payload..]) {
+            Ok(0) => {
+                return Err(FrameIoError::Protocol(ProtocolError::TruncatedPayload {
+                    expected: payload_len,
+                    actual: read_payload,
+                }));
+            }
+            Ok(n) => read_payload += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FrameIoError::Io(e)),
+        }
     }
 
     Ok(Some(RelayFrame {
@@ -186,6 +216,11 @@ pub struct FrameReader {
 }
 
 impl FrameReader {
+    #[must_use]
+    pub fn has_partial_frame(&self) -> bool {
+        self.hdr_pos > 0 || self.pending_msg.is_some()
+    }
+
     fn reset(&mut self) {
         self.hdr_pos = 0;
         self.payload.clear();
@@ -233,6 +268,14 @@ impl FrameReader {
                         return Err(e.into());
                     }
                 };
+                let flags = self.header[3];
+                let reserved = u16::from_be_bytes([self.header[14], self.header[15]]);
+                if flags != 0 || reserved != 0 {
+                    self.reset();
+                    return Err(FrameIoError::Protocol(
+                        ProtocolError::InvalidHeaderReserved { flags, reserved },
+                    ));
+                }
                 let payload_len = u16::from_be_bytes([self.header[12], self.header[13]]) as usize;
                 if payload_len > MAX_PAYLOAD_LEN {
                     self.reset();
@@ -250,10 +293,12 @@ impl FrameReader {
         while self.payload_pos < payload_len {
             match reader.read(&mut self.payload[self.payload_pos..payload_len]) {
                 Ok(0) => {
+                    let actual = self.payload_pos;
                     self.reset();
-                    return Err(FrameIoError::Io(io::Error::from(
-                        io::ErrorKind::UnexpectedEof,
-                    )));
+                    return Err(FrameIoError::Protocol(ProtocolError::TruncatedPayload {
+                        expected: payload_len,
+                        actual,
+                    }));
                 }
                 Ok(n) => self.payload_pos += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -368,11 +413,67 @@ mod tests {
             RelayFrame::decode(&encoded[..4]),
             Err(ProtocolError::TruncatedHeader(4))
         ));
-        let mut bad_ver = encoded;
+        let mut bad_ver = encoded.clone();
         bad_ver[0] = 99;
         assert!(matches!(
             RelayFrame::decode(&bad_ver),
             Err(ProtocolError::UnsupportedVersion(99))
+        ));
+
+        let mut bad_flags = encoded.clone();
+        bad_flags[3] = 0x01;
+        assert!(matches!(
+            RelayFrame::decode(&bad_flags),
+            Err(ProtocolError::InvalidHeaderReserved {
+                flags: 1,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            read_frame(&mut &bad_flags[..]),
+            Err(FrameIoError::Protocol(
+                ProtocolError::InvalidHeaderReserved {
+                    flags: 1,
+                    reserved: 0
+                }
+            ))
+        ));
+        let mut fr_flags = FrameReader::default();
+        assert!(matches!(
+            fr_flags.poll_frame(&mut &bad_flags[..]),
+            Err(FrameIoError::Protocol(
+                ProtocolError::InvalidHeaderReserved {
+                    flags: 1,
+                    reserved: 0
+                }
+            ))
+        ));
+
+        let mut bad_reserved = encoded.clone();
+        bad_reserved[14] = 0x12;
+        assert!(matches!(
+            RelayFrame::decode(&bad_reserved),
+            Err(ProtocolError::InvalidHeaderReserved {
+                flags: 0,
+                reserved: 0x1200
+            })
+        ));
+
+        let mut with_trailing = encoded.clone();
+        with_trailing.extend_from_slice(&[0xaa, 0xbb]);
+        assert!(matches!(
+            RelayFrame::decode(&with_trailing),
+            Err(ProtocolError::TrailingBytes(2))
+        ));
+
+        let truncated_payload = &encoded[..HEADER_LEN + 3];
+        let mut fr_trunc = FrameReader::default();
+        assert!(matches!(
+            fr_trunc.poll_frame(&mut &truncated_payload[..]),
+            Err(FrameIoError::Protocol(ProtocolError::TruncatedPayload {
+                expected: 11,
+                actual: 3
+            }))
         ));
     }
 }

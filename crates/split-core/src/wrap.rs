@@ -615,6 +615,396 @@ fn is_safe_host_bind_path(raw: &str, real_rt: &Path) -> bool {
     true
 }
 
+fn apply_sony_proton_profile(
+    inst: &Map<String, Value>,
+    selected_pad: Option<&PadInfo>,
+    env: &mut HashMap<String, String>,
+) {
+    if inst_bool(inst, "sony_xinput", true) {
+        env.insert("PROTON_SONY_HIDRAW_XINPUT".into(), "1".into());
+    }
+    let is_sony = selected_pad.is_some_and(|p| p.vid.eq_ignore_ascii_case("054c"));
+    let want_win_names = inst
+        .get("sony_windows_device_names")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            is_sony
+                && selected_pad.is_some_and(|p| {
+                    p.direct_hidraw && !p.phys.starts_with("bth") && !p.phys.contains("bluetooth")
+                })
+        });
+    if want_win_names {
+        env.insert("PROTON_SONY_WINDOWS_DEVICE_NAMES".into(), "1".into());
+    }
+    if inst_bool(inst, "sony_bt_steady_reports", false)
+        || (is_sony && selected_pad.is_some_and(|p| p.phys.starts_with("bth")))
+    {
+        env.insert("PROTON_SONY_BT_STEADY_REPORTS".into(), "1".into());
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GamescopeCaps {
+    has_evdev: bool,
+    has_backend_wayland: bool,
+    has_borderless: bool,
+}
+
+fn probe_gamescope_caps(gs_bin: &str) -> GamescopeCaps {
+    run_with_timeout(Command::new(gs_bin).arg("--help"), Duration::from_secs(2))
+        .map(|o| {
+            let txt = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            GamescopeCaps {
+                has_evdev: txt.contains("--evdev"),
+                has_backend_wayland: txt.contains("--backend") && txt.contains("wayland"),
+                has_borderless: txt.contains("--borderless"),
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_gamescope_wsi(
+    inst: &Map<String, Value>,
+    env_user_map: &Map<String, Value>,
+) -> &'static str {
+    if let Some(v) = env_user_map.get("ENABLE_GAMESCOPE_WSI") {
+        let s = json_val_to_str(v);
+        return if s == "1" || s.eq_ignore_ascii_case("true") {
+            "1"
+        } else {
+            "0"
+        };
+    }
+    // Enable VK_EXT_present_timing / WSI pacing on explicit fixed-FPS profiles.
+    if inst_bool(inst, "gamescope_wsi", false) {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+fn resolve_gamescope_backend_arg(
+    inst: &Map<String, Value>,
+    env: &HashMap<String, String>,
+    caps: GamescopeCaps,
+) -> Option<String> {
+    let explicit = inst_str(inst, "gamescope_backend").trim().to_ascii_lowercase();
+    if matches!(explicit.as_str(), "wayland" | "sdl" | "drm" | "headless") {
+        return Some(explicit);
+    }
+    let has_wayland = env
+        .get("WAYLAND_DISPLAY")
+        .is_some_and(|w| !w.trim().is_empty());
+    if has_wayland && caps.has_backend_wayland {
+        Some("wayland".to_owned())
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BwrapCapabilities {
+    version: Option<(u32, u32, u32)>,
+    is_setuid: bool,
+    supports_sync_fd: bool,
+    supports_overlay_src: bool,
+}
+
+fn probe_bwrap_capabilities(bwrap_bin: &str) -> BwrapCapabilities {
+    let resolved = Path::new(bwrap_bin);
+    let bin_path = if resolved.is_absolute() {
+        Some(resolved.to_path_buf())
+    } else {
+        which(bwrap_bin)
+    };
+    let is_setuid = bin_path
+        .as_deref()
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|m| (m.mode() & 0o4000) != 0);
+    let version = run_with_timeout(Command::new(bwrap_bin).arg("--version"), Duration::from_secs(2))
+        .and_then(|o| {
+            let txt = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            crate::run::doctor::parse_semver_triplet(&txt)
+        });
+    BwrapCapabilities {
+        version,
+        is_setuid,
+        supports_sync_fd: version.is_some_and(|v| v >= (0, 13, 1)),
+        supports_overlay_src: !is_setuid && version.is_some_and(|v| v >= (0, 11, 0)),
+    }
+}
+
+fn mountinfo_has_nested_submount(target: &Path, mountinfo: &str) -> bool {
+    let canon = realpath_lenient(target);
+    let mut best_match_len = 0usize;
+    let mut mounts: Vec<PathBuf> = Vec::new();
+    for line in mountinfo.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(mp_raw) = fields.nth(4) else {
+            continue;
+        };
+        let mp = mp_raw.replace("\\040", " ").replace("\\011", "\t");
+        let mp_path = PathBuf::from(mp);
+        if canon.starts_with(&mp_path) {
+            best_match_len = best_match_len.max(mp_path.as_os_str().len());
+        }
+        mounts.push(mp_path);
+    }
+    mounts.into_iter().any(|mp| {
+        mp != canon
+            && mp.starts_with(&canon)
+            && mp.as_os_str().len() > best_match_len
+    })
+}
+
+fn can_use_bwrap_native_overlay(caps: BwrapCapabilities, lowers: &[PathBuf]) -> bool {
+    if !caps.supports_overlay_src || lowers.is_empty() {
+        return false;
+    }
+    if !crate::run::doctor::probe_tmpfs_userxattr() {
+        return false;
+    }
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    !lowers
+        .iter()
+        .any(|lower| mountinfo_has_nested_submount(lower, &mountinfo))
+}
+
+fn ensure_non_empty_bwrap_args(args: &[String]) -> Result<(), String> {
+    if let Some((idx, _)) = args.iter().enumerate().find(|(_, a)| a.is_empty()) {
+        return Err(format!(
+            "Refusing empty bubblewrap argument at index {idx} (rejected by bwrap >= 0.13.0)"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_bwrap_to_native_config(
+    slot: u32,
+    bwrap_args: &[String],
+    inner_cmd: &[String],
+    env: &HashMap<String, String>,
+    sdir: &Path,
+) -> Option<crate::ns::inner::InnerLaunchConfig> {
+    use crate::ns::proto::{MountOverlayType, MountSpec};
+    use std::collections::BTreeMap;
+
+    let mut rt_dir = runtime_root();
+    let mut isolate_tmp = false;
+    let mut isolate_dev = false;
+    let mut isolate_runtime_dir = false;
+    let mut runtime_dir_bind: Option<PathBuf> = None;
+    let mut x11_socket = None;
+    let mut allowed_runtime_sockets = Vec::new();
+    let mut allowed_runtime_ro_binds = Vec::new();
+    let mut masked_null_paths = Vec::new();
+    let mut allowed_input_nodes = Vec::new();
+    let mut allowed_hidraw_nodes = Vec::new();
+    let mut input_whitelist = false;
+    let mut extra_mounts = Vec::new();
+    let mut pending_ovl_lowers: Vec<PathBuf> = Vec::new();
+    let mut cwd = None;
+    let mut i = 1usize; // skip argv[0] ("bwrap")
+    while i < bwrap_args.len() {
+        let arg = bwrap_args[i].as_str();
+        match arg {
+            "--die-with-parent" | "--unshare-ipc" => {
+                i += 1;
+            }
+            "--dev-bind" => {
+                let src = bwrap_args.get(i + 1)?.as_str();
+                let dst = bwrap_args.get(i + 2)?.as_str();
+                i += 3;
+                if src == "/" && dst == "/" {
+                    continue;
+                }
+                if dst.starts_with("/dev/input/event") || dst.starts_with("/dev/input/js") {
+                    allowed_input_nodes.push(PathBuf::from(dst));
+                } else if dst.starts_with("/dev/hidraw") {
+                    allowed_hidraw_nodes.push(PathBuf::from(dst));
+                } else {
+                    extra_mounts.push(MountSpec::DevBind {
+                        src: PathBuf::from(src),
+                        dst: PathBuf::from(dst),
+                    });
+                }
+            }
+            "--bind" => {
+                let src = bwrap_args.get(i + 1)?.as_str();
+                let dst = bwrap_args.get(i + 2)?.as_str();
+                i += 3;
+                let rt_s = rt_dir.to_string_lossy();
+                let is_rt_root = src != dst
+                    && (Path::new(dst) == rt_dir
+                        || dst
+                            .strip_prefix("/run/user/")
+                            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/')));
+                if src == "/dev/null" {
+                    masked_null_paths.push(PathBuf::from(dst));
+                } else if is_rt_root {
+                    rt_dir = PathBuf::from(dst);
+                    isolate_runtime_dir = true;
+                    runtime_dir_bind = Some(PathBuf::from(src));
+                } else if src == dst && dst.starts_with(rt_s.as_ref()) {
+                    allowed_runtime_sockets.push(PathBuf::from(dst));
+                } else {
+                    extra_mounts.push(MountSpec::Bind {
+                        src: PathBuf::from(src),
+                        dst: PathBuf::from(dst),
+                        read_only: false,
+                    });
+                }
+            }
+            "--ro-bind" => {
+                let src = bwrap_args.get(i + 1)?.as_str();
+                let dst = bwrap_args.get(i + 2)?.as_str();
+                i += 3;
+                if src == "/dev/null" {
+                    masked_null_paths.push(PathBuf::from(dst));
+                } else if dst.starts_with("/tmp/.X11-unix/X") {
+                    x11_socket = Some(PathBuf::from(dst));
+                } else if src == dst && dst.starts_with(rt_dir.to_string_lossy().as_ref()) {
+                    allowed_runtime_ro_binds.push(PathBuf::from(dst));
+                } else {
+                    extra_mounts.push(MountSpec::Bind {
+                        src: PathBuf::from(src),
+                        dst: PathBuf::from(dst),
+                        read_only: true,
+                    });
+                }
+            }
+            "--tmpfs" => {
+                let dst = bwrap_args.get(i + 1)?.as_str();
+                i += 2;
+                if dst == "/tmp" {
+                    isolate_tmp = true;
+                } else if dst == "/dev/input" {
+                    input_whitelist = true;
+                } else if Path::new(dst) == rt_dir || dst.starts_with("/run/user/") {
+                    rt_dir = PathBuf::from(dst);
+                    isolate_runtime_dir = true;
+                } else {
+                    extra_mounts.push(MountSpec::Tmpfs {
+                        dst: PathBuf::from(dst),
+                        mode: 0o755,
+                    });
+                }
+            }
+            "--dir" => {
+                let dst = bwrap_args.get(i + 1)?.as_str();
+                i += 2;
+                extra_mounts.push(MountSpec::Dir {
+                    dst: PathBuf::from(dst),
+                    mode: 0o755,
+                });
+            }
+            "--dev" => {
+                let dst = bwrap_args.get(i + 1)?.as_str();
+                if dst == "/dev" {
+                    isolate_dev = true;
+                }
+                i += 2;
+            }
+            "--chdir" => {
+                let dir = bwrap_args.get(i + 1)?;
+                cwd = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            "--overlay-src" => {
+                let src = bwrap_args.get(i + 1)?;
+                pending_ovl_lowers.push(PathBuf::from(src));
+                i += 2;
+            }
+            "--overlay" => {
+                let rw = bwrap_args.get(i + 1)?;
+                let _wk = bwrap_args.get(i + 2)?;
+                let dst = bwrap_args.get(i + 3)?;
+                extra_mounts.push(MountSpec::Overlay {
+                    lowers: std::mem::take(&mut pending_ovl_lowers),
+                    overlay_type: MountOverlayType::Host(PathBuf::from(rw)),
+                    dst: PathBuf::from(dst),
+                });
+                i += 4;
+            }
+            "--tmp-overlay" => {
+                let dst = bwrap_args.get(i + 1)?;
+                extra_mounts.push(MountSpec::Overlay {
+                    lowers: std::mem::take(&mut pending_ovl_lowers),
+                    overlay_type: MountOverlayType::Temp,
+                    dst: PathBuf::from(dst),
+                });
+                i += 2;
+            }
+            "--sync-fd" | "--info-fd" => {
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+
+    // Only mask system/session D-Bus & systemd sockets when isolate_dbus / runtime_dir isolation is enabled.
+    let unset_env = if isolate_runtime_dir {
+        for required_mask in [
+            PathBuf::from(crate::sandbox::SYSTEM_DBUS_SOCKET),
+            PathBuf::from(crate::sandbox::SYSTEMD_PRIVATE_SOCKET),
+            rt_dir.join("bus"),
+            rt_dir.join("systemd/private"),
+        ] {
+            if !masked_null_paths.contains(&required_mask) {
+                masked_null_paths.push(required_mask);
+            }
+        }
+        vec![
+            "DBUS_SESSION_BUS_ADDRESS".into(),
+            "DBUS_SESSION_BUS_PID".into(),
+            "SYSTEMD_EXEC_PID".into(),
+            "INVOCATION_ID".into(),
+            "MANAGERPID".into(),
+        ]
+    } else {
+        Vec::new()
+    };
+
+    let slot_u8 = u8::try_from(slot).ok().filter(|&s| (1..=16).contains(&s))?;
+    let mut btree_env = BTreeMap::new();
+    for (k, v) in env {
+        btree_env.insert(k.clone(), v.clone());
+    }
+    Some(crate::ns::inner::InnerLaunchConfig {
+        slot_id: slot_u8,
+        runtime_dir: rt_dir,
+        stage_root: sdir.join("ns-stage"),
+        stage_dir: None,
+        unshare_ipc: bwrap_args.iter().any(|a| a == "--unshare-ipc"),
+        isolate_dev,
+        isolate_tmp,
+        isolate_runtime_dir,
+        runtime_dir_bind,
+        x11_socket,
+        allowed_runtime_sockets,
+        allowed_runtime_ro_binds,
+        masked_null_paths,
+        allowed_input_nodes,
+        allowed_hidraw_nodes,
+        input_whitelist,
+        extra_mounts,
+        argv: inner_cmd.to_vec(),
+        cwd,
+        env: btree_env,
+        unset_env,
+    })
+}
+
 fn wrap_cmd_with_ld_preload(
     env_bin: &str,
     ld_preload_val: &str,
@@ -712,9 +1102,12 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             }
         }
         env.insert("WINE_AUDIO_BACKGROUND".into(), "1".into());
-        if inst_bool(inst, "sony_xinput", true) {
-            env.insert("PROTON_SONY_HIDRAW_XINPUT".into(), "1".into());
-        }
+        let selected_pad = if pad_idx >= 0 {
+            pads.get(pad_idx as usize)
+        } else {
+            None
+        };
+        apply_sony_proton_profile(inst, selected_pad, &mut env);
     }
 
     for (k, v) in &env_user_map {
@@ -786,7 +1179,8 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
 
     let exp_wl = inst_bool(inst, "expose_wayland", false);
     if use_gs {
-        env.insert("ENABLE_GAMESCOPE_WSI".into(), "0".into());
+        let wsi_val = resolve_gamescope_wsi(inst, &env_user_map);
+        env.insert("ENABLE_GAMESCOPE_WSI".into(), wsi_val.into());
         if !exp_wl {
             if !env_user_map.contains_key("WAYLAND_DISPLAY") {
                 env.remove("WAYLAND_DISPLAY");
@@ -807,6 +1201,11 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         "/".into(),
         "/".into(),
     ];
+    if inst_bool(inst, "unshare_ipc", false)
+        || env.get("SPLIT_UNSHARE_IPC").map(String::as_str) == Some("1")
+    {
+        bwrap_args.push("--unshare-ipc".into());
+    }
 
     if inst_bool(inst, "isolate_tmp", false) {
         bwrap_args.extend(["--tmpfs".into(), "/tmp".into()]);
@@ -1386,11 +1785,104 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         inner_cmd = wrapped;
     }
 
+    let backend_cfg = inst_str(inst, "sandbox_backend");
+    let (req_backend, backend_warn) = crate::ns::BackendKind::from_env_and_cfg(
+        if backend_cfg.is_empty() {
+            None
+        } else {
+            Some(backend_cfg.as_str())
+        },
+    );
+    if let Some(w) = backend_warn {
+        eprintln!("[split-wrap] WARN: {w}");
+    }
+    let (resolved_backend, fallback_note) = crate::ns::resolve_backend(req_backend);
+    if let Some(note) = fallback_note {
+        eprintln!("[split-wrap] INFO: {note}");
+    }
+    let bwrap_caps = probe_bwrap_capabilities("bwrap");
+    let ovl_dest = inst_str(inst, "overlay_dest");
+    if !ovl_dest.is_empty() {
+        let lowers: Vec<PathBuf> = inst_str_list(inst, "overlay_lowers")
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if resolved_backend == crate::ns::ResolvedBackendKind::Bwrap
+            && can_use_bwrap_native_overlay(bwrap_caps, &lowers)
+        {
+            let ovl_up = inst_str(inst, "overlay_upper");
+            let ovl_wk = inst_str(inst, "overlay_work");
+            for l in &lowers {
+                bwrap_args.extend(["--overlay-src".into(), l.to_string_lossy().into_owned()]);
+            }
+            if !ovl_up.is_empty() && !ovl_wk.is_empty() {
+                bwrap_args.extend(["--overlay".into(), ovl_up, ovl_wk, ovl_dest]);
+            } else {
+                bwrap_args.extend(["--tmp-overlay".into(), ovl_dest]);
+            }
+        }
+    }
+
+    let nb = inst_str(inst, "net_backend").to_ascii_lowercase();
+    let use_pasta = nb == "pasta" && which("pasta").is_some();
+    let use_netns = inst_bool(inst, "netns", false);
+    if resolved_backend == crate::ns::ResolvedBackendKind::Native
+        && !use_pasta
+        && !use_netns
+        && let Some(native_cfg) = parse_bwrap_to_native_config(slot, &bwrap_args, &inner_cmd, &env, &sdir)
+    {
+        match crate::ns::outer::RemoteNamespace::spawn(&native_cfg) {
+            Ok(mut ns) => {
+                if !gslug.is_empty() {
+                    let _ = ensure_dir_0700(&sdir);
+                    let (dev, ino) = ns.userns_id();
+                    let ns_meta = serde_json::json!({
+                        "pid": ns.inner_pid(),
+                        "helper_pid": ns.helper_pid(),
+                        "userns_dev": dev,
+                        "userns_ino": ino,
+                    });
+                    let _ = write_atomic(
+                        &sdir.join(format!("userns-{gslug}-{slot}.json")),
+                        ns_meta.to_string().as_bytes(),
+                        0o600,
+                    );
+                }
+                match ns.wait() {
+                    Ok(code) => return code,
+                    Err(e) => {
+                        eprintln!("[split-wrap] ERROR: native namespace wait failed: {e}");
+                        return 1;
+                    }
+                }
+            }
+            Err(e) => {
+                if req_backend == crate::ns::BackendKind::Native {
+                    eprintln!("[split-wrap] ERROR: native sandbox backend failed: {e}");
+                    return 1;
+                }
+                eprintln!("[split-wrap] WARN: native backend spawn failed ({e}); falling back to bwrap.");
+            }
+        }
+    } else if resolved_backend == crate::ns::ResolvedBackendKind::Native
+        && (use_pasta || use_netns)
+        && bwrap_caps.supports_sync_fd
+        && bwrap_caps.supports_overlay_src
+    {
+        eprintln!("[split-wrap] INFO: netns/pasta active; using bwrap inner container ordering.");
+    }
+
     let mut final_cmd = bwrap_args;
+    if let Err(msg) = ensure_non_empty_bwrap_args(&final_cmd) {
+        eprintln!("[split-wrap] ERROR: {msg}");
+        return 1;
+    }
     final_cmd.push("--".into());
     final_cmd.extend(inner_cmd);
 
     let nb = inst_str(inst, "net_backend").to_ascii_lowercase();
+    let _ = use_pasta;
     if nb == "pasta"
         && let Some(pasta_bin) = which("pasta")
     {
@@ -1453,10 +1945,17 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             eprintln!("[split-wrap] ERROR: sudo binary not found");
             return 127;
         };
+        let netexec_bin = [
+            "/usr/local/sbin/split-netexec",
+            "/usr/lib/splitgames/split-netexec",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap_or("/usr/local/sbin/split-netexec");
         let mut c = Command::new(&sudo_bin);
         c.args([
             "-n",
-            "/usr/local/sbin/split-netexec",
+            netexec_bin,
             &slot.to_string(),
             &env_fp.to_string_lossy(),
         ])
@@ -1549,6 +2048,9 @@ pub fn cli_main(args: &[String]) -> i32 {
         return 0;
     }
 
+    if args.len() >= 3 && args[0] == "--ns-helper" {
+        return crate::ns::inner::cli_main(&args[1..]);
+    }
     if args.len() >= 3 && args[0] == "--inner" {
         let Ok(slot) = args[1].parse::<u32>() else {
             return 1;
@@ -1613,7 +2115,11 @@ pub fn cli_main(args: &[String]) -> i32 {
     let self_s = self_exe.to_string_lossy().into_owned();
 
     if use_gs {
-        env.insert("ENABLE_GAMESCOPE_WSI".into(), "0".into());
+        let user_env = inst.get("env").and_then(Value::as_object).cloned().unwrap_or_default();
+        env.insert(
+            "ENABLE_GAMESCOPE_WSI".into(),
+            resolve_gamescope_wsi(&inst, &user_env).into(),
+        );
         let iw = inst_i64(&inst, "iw", 960);
         let ih = inst_i64(&inst, "ih", 1080);
         let ow = inst_i64(&inst, "ow", 960);
@@ -1641,6 +2147,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             "gamescope".into()
         };
 
+        let caps = probe_gamescope_caps(&gs_bin);
         let mut gs = vec![
             gs_bin.clone(),
             "-w".into(),
@@ -1652,6 +2159,12 @@ pub fn cli_main(args: &[String]) -> i32 {
             "-H".into(),
             oh.to_string(),
         ];
+        if let Some(backend) = resolve_gamescope_backend_arg(&inst, &env, caps) {
+            gs.extend(["--backend".into(), backend]);
+        }
+        if caps.has_borderless {
+            gs.push("-b".into());
+        }
         let scaler = inst_str(&inst, "scaler");
         if !scaler.is_empty() {
             gs.extend(["-S".into(), scaler]);
@@ -1670,18 +2183,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             .filter(|p| valid_evdev_path(p))
             .collect();
         if !kbm_valid.is_empty() {
-            let has_evdev =
-                run_with_timeout(Command::new(&gs_bin).arg("--help"), Duration::from_secs(2))
-                    .map(|o| {
-                        let txt = format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&o.stdout),
-                            String::from_utf8_lossy(&o.stderr)
-                        );
-                        txt.contains("--evdev")
-                    })
-                    .unwrap_or(false);
-            if has_evdev {
+            if caps.has_evdev {
                 for ev in kbm_valid {
                     gs.extend(["--evdev".into(), ev]);
                 }
@@ -1855,5 +2357,139 @@ mod tests {
                 .expect("run env");
             assert!(st.success(), "env rejected operand ordering");
         }
+    }
+
+    #[test]
+    fn sony_proton_profile_enables_dualsense_usb_and_bt_flags() {
+        let usb_dualsense = PadInfo {
+            name: "dualsense wireless controller".into(),
+            event: "/dev/input/event10".into(),
+            js: vec![],
+            hidraws: vec!["/dev/hidraw4".into()],
+            direct_hidraw: true,
+            uniq: "aa:bb".into(),
+            phys: "usb-0000:00:14.0-1/input3".into(),
+            sig: "aa:bb|usb".into(),
+            vid: "054c".into(),
+            pid: "0ce6".into(),
+        };
+        let mut env = HashMap::new();
+        let inst = Map::new();
+        apply_sony_proton_profile(&inst, Some(&usb_dualsense), &mut env);
+        assert_eq!(env.get("PROTON_SONY_HIDRAW_XINPUT").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("PROTON_SONY_WINDOWS_DEVICE_NAMES").map(String::as_str),
+            Some("1")
+        );
+        assert!(!env.contains_key("PROTON_SONY_BT_STEADY_REPORTS"));
+
+        let bt_ds = PadInfo {
+            phys: "bthid-aa:bb".into(),
+            ..usb_dualsense
+        };
+        let mut bt_env = HashMap::new();
+        apply_sony_proton_profile(&inst, Some(&bt_ds), &mut bt_env);
+        assert_eq!(
+            bt_env.get("PROTON_SONY_BT_STEADY_REPORTS").map(String::as_str),
+            Some("1")
+        );
+        assert!(!bt_env.contains_key("PROTON_SONY_WINDOWS_DEVICE_NAMES"));
+    }
+
+    #[test]
+    fn gamescope_wsi_backend_and_submount_checks() {
+        let mut inst = Map::new();
+        let mut user_env = Map::new();
+        assert_eq!(resolve_gamescope_wsi(&inst, &user_env), "0");
+        inst.insert("gamescope_wsi".into(), Value::Bool(true));
+        assert_eq!(resolve_gamescope_wsi(&inst, &user_env), "1");
+        user_env.insert("ENABLE_GAMESCOPE_WSI".into(), Value::String("0".into()));
+        assert_eq!(resolve_gamescope_wsi(&inst, &user_env), "0");
+
+        let mut env = HashMap::new();
+        env.insert("WAYLAND_DISPLAY".into(), "wayland-0".into());
+        let caps = GamescopeCaps {
+            has_evdev: true,
+            has_backend_wayland: true,
+            has_borderless: true,
+        };
+        assert_eq!(
+            resolve_gamescope_backend_arg(&inst, &env, caps).as_deref(),
+            Some("wayland")
+        );
+        inst.insert("gamescope_backend".into(), Value::String("sdl".into()));
+        assert_eq!(
+            resolve_gamescope_backend_arg(&inst, &env, caps).as_deref(),
+            Some("sdl")
+        );
+
+        let mountinfo = "22 1 0:21 / / rw,relatime - ext4 /dev/sda1 rw\n\
+                         35 22 0:42 / /opt/game/dlc rw,relatime - ext4 /dev/sdb1 rw\n";
+        assert!(mountinfo_has_nested_submount(
+            Path::new("/opt/game"),
+            mountinfo
+        ));
+        assert!(!mountinfo_has_nested_submount(
+            Path::new("/opt/other"),
+            mountinfo
+        ));
+        assert!(ensure_non_empty_bwrap_args(&["bwrap".into(), "/".into()]).is_ok());
+        assert!(ensure_non_empty_bwrap_args(&["bwrap".into(), "".into()]).is_err());
+
+        // Touch can_use_bwrap_native_overlay without triggering unused warning.
+        assert!(!can_use_bwrap_native_overlay(BwrapCapabilities::default(), &[]));
+    }
+
+    #[test]
+    fn parse_bwrap_preserves_runtime_dir_when_isolate_dbus_false_and_binds_slot_rt_when_true() {
+        let mut env = HashMap::new();
+        env.insert("DISPLAY".into(), ":2".into());
+        env.insert("DBUS_SESSION_BUS_ADDRESS".into(), "unix:path=/run/user/1000/bus".into());
+        let sdir = PathBuf::from("/run/user/1000/split-run");
+
+        let no_iso_args: Vec<String> = ["bwrap", "--die-with-parent", "--dev-bind", "/", "/"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let c1 = parse_bwrap_to_native_config(1, &no_iso_args, &["/bin/true".into()], &env, &sdir)
+            .expect("config1");
+        assert!(!c1.isolate_runtime_dir);
+        assert!(c1.runtime_dir_bind.is_none());
+        assert!(c1.unset_env.is_empty());
+        assert!(c1.masked_null_paths.is_empty());
+
+        let rt = runtime_root();
+        let rt_s = rt.to_string_lossy().into_owned();
+        let pw_s = format!("{rt_s}/pipewire-0");
+        let xa_s = format!("{rt_s}/xauth_test");
+        let slot_rt_s = format!("{rt_s}/split-run/rt-demo-1");
+        let iso_args: Vec<String> = [
+            "bwrap",
+            "--die-with-parent",
+            "--dev-bind",
+            "/",
+            "/",
+            "--bind",
+            &slot_rt_s,
+            &rt_s,
+            "--bind",
+            &pw_s,
+            &pw_s,
+            "--ro-bind",
+            &xa_s,
+            &xa_s,
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let c2 = parse_bwrap_to_native_config(1, &iso_args, &["/bin/true".into()], &env, &sdir)
+            .expect("config2");
+        assert!(c2.isolate_runtime_dir);
+        assert_eq!(c2.runtime_dir_bind, Some(PathBuf::from(&slot_rt_s)));
+        assert_eq!(c2.allowed_runtime_sockets, vec![PathBuf::from(&pw_s)]);
+        assert_eq!(c2.allowed_runtime_ro_binds, vec![PathBuf::from(&xa_s)]);
+        assert!(c2.extra_mounts.is_empty(), "slot_rt must not land in extra_mounts and hide sockets");
+        assert!(c2.unset_env.contains(&"DBUS_SESSION_BUS_ADDRESS".to_string()));
+        assert!(c2.masked_null_paths.contains(&PathBuf::from(crate::sandbox::SYSTEM_DBUS_SOCKET)));
     }
 }

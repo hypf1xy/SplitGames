@@ -12,3 +12,6 @@ path = "src/main.rs"
 split-core.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
+
+[lints]
+workspace = true

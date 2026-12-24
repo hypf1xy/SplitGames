@@ -12,3 +12,6 @@ path = "src/main.rs"
 serde_json.workspace = true
 split-core.workspace = true
 split-scan = { path = "../split-scan" }
+
+[lints]
+workspace = true

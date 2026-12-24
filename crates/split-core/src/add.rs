@@ -1610,11 +1610,14 @@ fn valid_add_goldberg_mode(mode: &str) -> bool {
 }
 
 pub fn cli_main(args: &[String]) -> i32 {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+    let is_help = args
+        .first()
+        .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"));
+    if args.is_empty() || is_help {
         println!(
             "Usage: split-add <lutris-slug|file> [--slug name] [--players 2] [--appid ID] [--runner wine|linux] [--proton name|path] [--steam-runtime auto|none|scout|soldier|sniper|4] [--goldberg dll|steamclient|none] [--gb-variant regular|experimental] [--eos auto|dll|none] [--eos-appid ID] [--600p] [--horizontal] [--no-overlay|--overlay] [--netns|--no-netns] [--isolate-dbus] [--expose-wayland] [--reset-ids] [--register|--no-register]"
         );
-        return 1;
+        return if is_help { 0 } else { 1 };
     }
 
     let home = home_dir();
@@ -3443,6 +3446,9 @@ mod tests {
         assert!(valid_add_goldberg_mode("dll"));
         assert!(valid_add_goldberg_mode("steamclient"));
         assert!(!valid_add_goldberg_mode("bogus"));
+        assert_eq!(cli_main(&[]), 1);
+        assert_eq!(cli_main(&["-h".into()]), 0);
+        assert_eq!(cli_main(&["--help".into()]), 0);
         assert_eq!(cli_main(&["demo".into(), "--unknown-flag".into()]), 1);
         assert_eq!(cli_main(&["demo".into(), "--goldberg=bogus".into()]), 1);
     }

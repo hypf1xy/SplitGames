@@ -23,6 +23,8 @@ const MAX_FRAME_LEN: usize = 65568;
 const MAX_UDP_PAYLOAD_LEN: usize = 65507;
 const MAX_PACKETS_PER_EVENT: usize = 64;
 const RCVBUF_BYTES: libc::c_int = 4 * 1024 * 1024;
+const STATUS_SOCK_PATH: &str = "/run/split-lan-relay/status.sock";
+const STATUS_SOCK_TOKEN: u64 = u64::MAX - 1;
 const SIGNAL_TOKEN: u64 = u64::MAX;
 const TX_ERR_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -55,6 +57,21 @@ struct SlotEndpoint {
     slot: u8, // 1..=4
     rx_sock: OwnedFd,
     tx_sock: OwnedFd,
+}
+
+#[derive(Debug, Clone)]
+struct RelaySlotConfig {
+    slot: u8,
+    netns_path: String,
+}
+
+fn default_slot_table() -> Vec<RelaySlotConfig> {
+    (1u8..=(NUM_SLOTS as u8))
+        .map(|slot| RelaySlotConfig {
+            slot,
+            netns_path: format!("/run/netns/split-p{slot}"),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +255,21 @@ fn run() -> Result<(), String> {
         return Err("aktif split-p* ag alani bulunamadi.".to_owned());
     }
 
+    let status_sock_path = std::env::var_os("SPLIT_RELAY_STATUS_SOCK")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(STATUS_SOCK_PATH));
+    let status_listener = match open_status_listener(&status_sock_path) {
+        Ok(fd) => Some(fd),
+        Err(e) => {
+            eprintln!(
+                "[split-lan-relay] Uyari: durum soketi acilamadi ({}): {e}",
+                status_sock_path.display()
+            );
+            None
+        }
+    };
+
     let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)
         .map_err(|e| format!("epoll_create1 hatasi: {e}"))?;
     epoll
@@ -246,6 +278,15 @@ fn run() -> Result<(), String> {
             EpollEvent::new(EpollFlags::EPOLLIN, SIGNAL_TOKEN),
         )
         .map_err(|e| format!("epoll add(signalfd) hatasi: {e}"))?;
+
+    if let Some(ref listener) = status_listener {
+        epoll
+            .add(
+                listener.as_fd(),
+                EpollEvent::new(EpollFlags::EPOLLIN, STATUS_SOCK_TOKEN),
+            )
+            .map_err(|e| format!("epoll add(status_sock) hatasi: {e}"))?;
+    }
 
     for (idx, ep) in slots.iter().enumerate() {
         epoll
@@ -267,7 +308,12 @@ fn run() -> Result<(), String> {
         let n = match epoll.wait(&mut events, EpollTimeout::NONE) {
             Ok(n) => n,
             Err(Errno::EINTR) => continue,
-            Err(e) => return Err(format!("epoll_wait hatasi: {e}")),
+            Err(e) => {
+                if status_listener.is_some() {
+                    let _ = std::fs::remove_file(&status_sock_path);
+                }
+                return Err(format!("epoll_wait hatasi: {e}"));
+            }
         };
 
         for ev in &events[..n] {
@@ -285,6 +331,12 @@ fn run() -> Result<(), String> {
                         }
                         _ => {}
                     }
+                }
+                continue;
+            }
+            if token == STATUS_SOCK_TOKEN {
+                if let Some(ref listener) = status_listener {
+                    serve_status_clients(listener, &slots, &state.stats);
                 }
                 continue;
             }
@@ -317,7 +369,147 @@ fn run() -> Result<(), String> {
         }
     }
 
+    if status_listener.is_some() {
+        let _ = std::fs::remove_file(&status_sock_path);
+    }
     Ok(())
+}
+
+fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(path);
+
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+        return Err(format!("gecersiz soket yolu uzunlugu: {}", path.display()));
+    }
+    addr.sun_family = libc::AF_UNIX as u16;
+    for (i, &b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+    addr.sun_path[bytes.len()] = 0;
+    let addr_len = (offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!("AF_UNIX socket hatasi: {}", io::Error::last_os_error()));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    if unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    } != 0
+    {
+        return Err(format!("AF_UNIX bind({}) hatasi: {}", path.display(), io::Error::last_os_error()));
+    }
+
+    if unsafe { libc::listen(fd.as_raw_fd(), 16) } != 0 {
+        return Err(format!("AF_UNIX listen({}) hatasi: {}", path.display(), io::Error::last_os_error()));
+    }
+
+    // Service runs under UMask=0077; allow unprivileged readers (`split-gui`/`splitgames status`)
+    // to connect to this write-only stats endpoint without needing sudo or journal access.
+    if let Ok(c_path) = CString::new(bytes) {
+        let _ = unsafe { libc::chmod(c_path.as_ptr(), 0o666) };
+    }
+    Ok(fd)
+}
+
+fn format_counters_for_slots(active_slots: &[u8], stats: &[SlotStats; NUM_SLOTS]) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(active_slots.len());
+    for &slot in active_slots {
+        let st = stats[(slot - 1) as usize];
+        parts.push(format!(
+            "p{}:rx={},eos_bc={},eos_p={},gb={},err={}",
+            slot, st.rx, st.eos_bc, st.eos_p, st.gb, st.err
+        ));
+    }
+    format!("[split-lan-relay] Sayaclar: {}", parts.join(" | "))
+}
+
+fn build_status_json(active_slots: &[u8], stats: &[SlotStats; NUM_SLOTS]) -> Vec<u8> {
+    let mut slots_map = serde_json::Map::new();
+    for &slot in active_slots {
+        let st = stats[(slot - 1) as usize];
+        slots_map.insert(
+            slot.to_string(),
+            serde_json::json!({
+                "rx": st.rx,
+                "eos_bc": st.eos_bc,
+                "eos_p": st.eos_p,
+                "gb": st.gb,
+                "err": st.err,
+            }),
+        );
+    }
+    let payload = serde_json::json!({
+        "slots": slots_map,
+        "counters": format_counters_for_slots(active_slots, stats),
+    });
+    let mut out = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    out.push(b'\n');
+    out
+}
+
+fn serve_status_clients_for_slots(
+    listener: &OwnedFd,
+    active_slots: &[u8],
+    stats: &[SlotStats; NUM_SLOTS],
+) {
+    let payload = build_status_json(active_slots, stats);
+    for _ in 0..16 {
+        let client_raw = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        if client_raw < 0 {
+            let err = Errno::last();
+            if err == Errno::EAGAIN || err == Errno::EWOULDBLOCK {
+                break;
+            }
+            if err == Errno::EINTR {
+                continue;
+            }
+            break;
+        }
+        let client = unsafe { OwnedFd::from_raw_fd(client_raw) };
+        let _ = unsafe {
+            libc::send(
+                client.as_raw_fd(),
+                payload.as_ptr().cast(),
+                payload.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+    }
+}
+
+fn serve_status_clients(
+    listener: &OwnedFd,
+    slots: &[SlotEndpoint],
+    stats: &[SlotStats; NUM_SLOTS],
+) {
+    let active_slots: Vec<u8> = slots.iter().map(|s| s.slot).collect();
+    serve_status_clients_for_slots(listener, &active_slots, stats);
 }
 
 fn open_nofollow_readonly(path: &Path) -> Result<OwnedFd, String> {
@@ -356,8 +548,9 @@ fn open_all_slots() -> Result<Vec<SlotEndpoint>, String> {
     let host_ns = open_proc_self_ns()?;
     let mut endpoints = Vec::with_capacity(NUM_SLOTS);
 
-    for slot in 1u8..=(NUM_SLOTS as u8) {
-        let ns_path = format!("/run/netns/split-p{slot}");
+    for cfg in default_slot_table() {
+        let slot = cfg.slot;
+        let ns_path = cfg.netns_path;
         let ns_fd = match open_nofollow_readonly(Path::new(&ns_path)) {
             Ok(fd) => fd,
             Err(_) => continue,
@@ -960,15 +1153,8 @@ fn send_raw_ipv4(tx_sock: &OwnedFd, dst_ip: Ipv4Addr, pkt: &[u8]) -> Result<(), 
 }
 
 fn format_counters(slots: &[SlotEndpoint], stats: &[SlotStats; NUM_SLOTS]) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(slots.len());
-    for ep in slots {
-        let st = stats[(ep.slot - 1) as usize];
-        parts.push(format!(
-            "p{}:rx={},eos_bc={},eos_p={},gb={},err={}",
-            ep.slot, st.rx, st.eos_bc, st.eos_p, st.gb, st.err
-        ));
-    }
-    format!("[split-lan-relay] Sayaclar: {}", parts.join(" | "))
+    let active_slots: Vec<u8> = slots.iter().map(|s| s.slot).collect();
+    format_counters_for_slots(&active_slots, stats)
 }
 
 fn format_status(active: usize) -> String {
@@ -1309,6 +1495,42 @@ mod tests {
         assert_eq!(format_status(4), "STATUS=active (4/4 slots)");
         assert_eq!(format_status(2), "STATUS=active (2/4 slots)");
         assert_eq!(format_status(0), "STATUS=active (0/4 slots)");
+    }
+
+    #[test]
+    fn status_socket_round_trips_json_counters() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("split-relay-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("status.sock");
+
+        let listener = open_status_listener(&sock).expect("listen");
+        let mut stats = [SlotStats::default(); NUM_SLOTS];
+        stats[0].rx = 12;
+        stats[0].gb = 5;
+        stats[1].eos_p = 3;
+
+        let client = UnixStream::connect(&sock).expect("connect");
+        serve_status_clients_for_slots(&listener, &[1, 2], &stats);
+
+        let mut raw = String::new();
+        let mut client = client;
+        client.set_read_timeout(Some(Duration::from_secs(1))).expect("timeout");
+        client.read_to_string(&mut raw).expect("read");
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(v["slots"]["1"]["rx"], 12);
+        assert_eq!(v["slots"]["1"]["gb"], 5);
+        assert_eq!(v["slots"]["2"]["eos_p"], 3);
+        assert!(v["counters"]
+            .as_str()
+            .unwrap()
+            .contains("p1:rx=12,eos_bc=0,eos_p=0,gb=5,err=0"));
+
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

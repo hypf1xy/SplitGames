@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn safe_ovl_arg(p: &Path, link_dir: &Path, tag: &str) -> Result<String, String> {
+pub(crate) fn safe_ovl_arg(p: &Path, link_dir: &Path, tag: &str) -> Result<String, String> {
     if tag.is_empty()
         || tag == "."
         || tag == ".."

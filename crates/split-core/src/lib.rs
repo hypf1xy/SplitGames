@@ -48,6 +48,7 @@ pub use validate::{
 pub mod backup;
 pub mod input_filter;
 pub mod mangohud;
+pub mod ns;
 pub mod pipewire_cfg;
 pub mod sandbox;
 pub mod save_guard;

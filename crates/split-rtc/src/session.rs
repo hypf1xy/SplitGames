@@ -4,15 +4,25 @@
 //! Uses `pipewiresrc keepalive-time=1000` so static screens keep emitting frames, defaults
 //! to `BGRx` (`gamescope#2489` NVIDIA NV12 workaround), and supports hardware VA-API or
 //! software `x264enc`. Future embedded signaling can swap transport to `str0m` (0.25+).
+//!
+//! Note: `signaller::uri=ws://127.0.0.1:<port>` intentionally binds only loopback for the
+//! local `webrtcsink` signaller helper; remote peers never connect directly without an
+//! authenticated host proxy/token barrier (`SessionToken`).
 
 use serde::{Deserialize, Serialize};
 use split_core::pipewire_cfg::{RECOMMENDED_CAPTURE_FORMAT, slot_node_name};
+use std::collections::BTreeSet;
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const MAX_PAIRING_ATTEMPTS: u8 = 3;
+pub const MAX_PIN_LEN: usize = 32;
+pub const MAX_REMOTE_INPUT_JSON_BYTES: usize = 4096;
+pub const MAX_KEY_CODE_LEN: usize = 32;
 const ALLOWED_FORMATS: &[&str] = &["BGRx", "BGRA", "RGBx", "RGBA", "NV12", "I420"];
 
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +39,16 @@ pub enum RtcError {
     InvalidPixelFormat(String),
     #[error("Geçersiz PIN biçimi (4–8 rakam gerekli)")]
     InvalidPinFormat,
+    #[error("Geçersiz PIN yaşam süresi (Instant taşması)")]
+    InvalidTtl,
+    #[error("Uzak giriş mesajı boyut sınırını aştı: {0} bayt")]
+    MessageTooLarge(usize),
+    #[error("JSON içinde yinelenen anahtar reddedildi: {0}")]
+    DuplicateJsonKey(String),
+    #[error("Geçersiz uzak giriş mesajı: {0}")]
+    InvalidInputMsg(String),
+    #[error("JSON ayrıştırma hatası: {0}")]
+    Json(String),
     #[error("CSPRNG okuma hatası: {0}")]
     Rng(#[from] std::io::Error),
 }
@@ -63,11 +83,14 @@ impl RtcSessionConfig {
                 }
             })
             .collect();
+        let audio_monitor_source = format!("split_{cleaned}_p{slot_id}.monitor");
+        validate_media_target(&video_node)?;
+        validate_media_target(&audio_monitor_source)?;
         Ok(Self {
             slot_id,
             slug: slug.to_owned(),
             pipewire_video_node: video_node,
-            audio_monitor_source: format!("split_{cleaned}_p{slot_id}.monitor"),
+            audio_monitor_source,
             pixel_format: RECOMMENDED_CAPTURE_FORMAT.to_owned(),
             width: 1280,
             height: 720,
@@ -168,16 +191,31 @@ pub fn build_webrtcsink_pipeline(cfg: &RtcSessionConfig) -> Result<Vec<String>, 
     Ok(args)
 }
 
+fn ct_eq_bounded(a: &[u8], b: &[u8]) -> bool {
+    if a.len() > MAX_PIN_LEN || b.len() > MAX_PIN_LEN {
+        return false;
+    }
+    let mut padded_a = Zeroizing::new([0u8; MAX_PIN_LEN]);
+    let mut padded_b = Zeroizing::new([0u8; MAX_PIN_LEN]);
+    padded_a[..a.len()].copy_from_slice(a);
+    padded_b[..b.len()].copy_from_slice(b);
+    let len_eq = (a.len() as u8).ct_eq(&(b.len() as u8));
+    let bytes_eq = padded_a.as_ref().ct_eq(padded_b.as_ref());
+    bool::from(len_eq & bytes_eq)
+}
+
 /// One-time URL-safe invite token wiped on consumption or drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SessionToken {
-    secret: String,
+    secret: Zeroizing<String>,
+    #[zeroize(skip)]
     consumed: bool,
 }
 
 impl SessionToken {
     pub fn generate() -> Result<Self, RtcError> {
-        let mut buf = [0u8; 24];
-        File::open("/dev/urandom")?.read_exact(&mut buf)?;
+        let mut buf = Zeroizing::new([0u8; 24]);
+        File::open("/dev/urandom")?.read_exact(&mut *buf)?;
         const ALPHA: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut out = String::with_capacity(32);
@@ -189,14 +227,14 @@ impl SessionToken {
             out.push(ALPHA[(n & 0x3F) as usize] as char);
         }
         Ok(Self {
-            secret: out,
+            secret: Zeroizing::new(out),
             consumed: false,
         })
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.secret
+        self.secret.as_str()
     }
 
     #[must_use]
@@ -204,12 +242,12 @@ impl SessionToken {
         self.consumed
     }
 
-    /// Verifies in constant time and destroys the token on the first valid match.
+    /// Verifies in constant time (fixed padded buffer) and destroys the token on match.
     pub fn consume(&mut self, candidate: &str) -> bool {
         if self.consumed {
             return false;
         }
-        let ok = bool::from(self.secret.as_bytes().ct_eq(candidate.as_bytes()));
+        let ok = ct_eq_bounded(self.secret.as_bytes(), candidate.as_bytes());
         if ok {
             self.consumed = true;
             self.wipe();
@@ -218,19 +256,20 @@ impl SessionToken {
     }
 
     fn wipe(&mut self) {
-        // SAFETY: zeroing valid UTF-8 bytes with ASCII '0' preserves UTF-8 validity.
-        unsafe {
-            for byte in self.secret.as_bytes_mut() {
-                std::ptr::write_volatile(byte, 0);
-            }
-        }
-        self.secret.clear();
+        self.secret.zeroize();
     }
 }
 
-impl Drop for SessionToken {
-    fn drop(&mut self) {
-        self.wipe();
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct PinSecret(Zeroizing<String>);
+
+impl PinSecret {
+    fn new(pin: String) -> Self {
+        Self(Zeroizing::new(pin))
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
     }
 }
 
@@ -243,11 +282,10 @@ pub enum PairingOutcome {
     NotWaiting,
 }
 
-#[derive(Clone)]
 pub enum PairingState {
     Idle,
     AwaitingPin {
-        pin: String,
+        pin: PinSecret,
         expires_at: Instant,
         attempts: u8,
     },
@@ -255,8 +293,16 @@ pub enum PairingState {
     LockedOut,
 }
 
-impl std::fmt::Debug for PairingState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Drop for PairingState {
+    fn drop(&mut self) {
+        if let Self::AwaitingPin { pin, .. } = self {
+            pin.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for PairingState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Idle => f.write_str("Idle"),
             Self::AwaitingPin {
@@ -280,9 +326,10 @@ impl PairingState {
         if !(4..=8).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_digit()) {
             return Err(RtcError::InvalidPinFormat);
         }
+        let expires_at = now.checked_add(ttl).ok_or(RtcError::InvalidTtl)?;
         Ok(Self::AwaitingPin {
-            pin: pin.to_owned(),
-            expires_at: now + ttl,
+            pin: PinSecret::new(pin.to_owned()),
+            expires_at,
             attempts: 0,
         })
     }
@@ -296,15 +343,18 @@ impl PairingState {
                 attempts,
             } => {
                 if now >= *expires_at {
+                    pin.zeroize();
                     *self = Self::Idle;
                     return PairingOutcome::Expired;
                 }
-                if bool::from(pin.as_bytes().ct_eq(candidate.as_bytes())) {
+                if ct_eq_bounded(pin.as_bytes(), candidate.as_bytes()) {
+                    pin.zeroize();
                     *self = Self::Paired;
                     return PairingOutcome::Accepted;
                 }
                 *attempts = attempts.saturating_add(1);
                 if *attempts >= MAX_PAIRING_ATTEMPTS {
+                    pin.zeroize();
                     *self = Self::LockedOut;
                     PairingOutcome::LockedOut
                 } else {
@@ -328,6 +378,107 @@ pub enum RemoteInputMsg {
     MouseButton { button: u8, pressed: bool },
     Key { code: String, pressed: bool },
     Ping { seq: u32 },
+}
+
+struct NoDuplicateTopObject;
+
+impl<'de> serde::de::DeserializeSeed<'de> for NoDuplicateTopObject {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct ObjVisitor;
+        impl<'de> serde::de::Visitor<'de> for ObjVisitor {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object without duplicate keys")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("DUP_KEY:{key}")));
+                    }
+                    let _: serde::de::IgnoredAny = map.next_value()?;
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(ObjVisitor)
+    }
+}
+
+impl RemoteInputMsg {
+    pub fn validate(&self) -> Result<(), RtcError> {
+        match self {
+            Self::GamepadButton { index, .. } => {
+                if *index >= 32 {
+                    return Err(RtcError::InvalidInputMsg(format!(
+                        "gamepad button index out of range: {index}"
+                    )));
+                }
+            }
+            Self::GamepadAxis { index, value } => {
+                if *index >= 16 {
+                    return Err(RtcError::InvalidInputMsg(format!(
+                        "gamepad axis index out of range: {index}"
+                    )));
+                }
+                if !value.is_finite() || !(-1.0..=1.0).contains(value) {
+                    return Err(RtcError::InvalidInputMsg(format!(
+                        "gamepad axis value out of range: {value}"
+                    )));
+                }
+            }
+            Self::MouseMove { .. } | Self::Ping { .. } => {}
+            Self::MouseButton { button, .. } => {
+                if *button >= 16 {
+                    return Err(RtcError::InvalidInputMsg(format!(
+                        "mouse button out of range: {button}"
+                    )));
+                }
+            }
+            Self::Key { code, .. } => {
+                if code.is_empty()
+                    || code.len() > MAX_KEY_CODE_LEN
+                    || !code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Err(RtcError::InvalidInputMsg("invalid key code".to_owned()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, RtcError> {
+        if raw.len() > MAX_REMOTE_INPUT_JSON_BYTES {
+            return Err(RtcError::MessageTooLarge(raw.len()));
+        }
+        let mut de = serde_json::Deserializer::from_str(raw);
+        if let Err(err) = serde::de::DeserializeSeed::deserialize(NoDuplicateTopObject, &mut de) {
+            let msg = err.to_string();
+            if let Some(key) = msg.strip_prefix("DUP_KEY:") {
+                return Err(RtcError::DuplicateJsonKey(
+                    key.split(" at line ").next().unwrap_or(key).to_owned(),
+                ));
+            }
+            return Err(RtcError::Json(msg));
+        }
+        if let Err(err) = de.end() {
+            return Err(RtcError::Json(err.to_string()));
+        }
+
+        let parsed: Self =
+            serde_json::from_str(raw).map_err(|e| RtcError::Json(e.to_string()))?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +533,11 @@ mod tests {
             RtcSessionConfig::for_slot(1, "demo", 0, false),
             Err(RtcError::InvalidPort)
         ));
+        let long_slug = "a".repeat(200);
+        assert!(matches!(
+            RtcSessionConfig::for_slot(1, &long_slug, 47989, false),
+            Err(RtcError::InvalidMediaTarget(_))
+        ));
     }
 
     #[test]
@@ -390,6 +546,7 @@ mod tests {
         let saved = tok.as_str().to_owned();
         assert_eq!(saved.len(), 32);
         assert!(!tok.consume("wrong-token"));
+        assert!(!tok.consume(&"x".repeat(64)));
         assert!(!tok.is_consumed());
         assert!(tok.consume(&saved));
         assert!(tok.is_consumed());
@@ -398,19 +555,27 @@ mod tests {
     }
 
     #[test]
-    fn pairing_state_handles_success_expiry_and_lockout() {
+    fn pairing_state_handles_success_expiry_lockout_and_overflow() {
         let t0 = Instant::now();
         assert!(matches!(
             PairingState::start_pin("12", t0, Duration::from_secs(60)),
             Err(RtcError::InvalidPinFormat)
+        ));
+        assert!(matches!(
+            PairingState::start_pin("1234", t0, Duration::MAX),
+            Err(RtcError::InvalidTtl)
         ));
 
         let mut ok_state =
             PairingState::start_pin("482913", t0, Duration::from_secs(60)).expect("pin");
         assert!(!format!("{ok_state:?}").contains("482913"));
         assert_eq!(
-            ok_state.submit_pin("000000", t0 + Duration::from_secs(5)),
+            ok_state.submit_pin("0", t0 + Duration::from_secs(2)),
             PairingOutcome::WrongPin { attempts_left: 2 }
+        );
+        assert_eq!(
+            ok_state.submit_pin("48291300000000000000000000000000000", t0 + Duration::from_secs(3)),
+            PairingOutcome::WrongPin { attempts_left: 1 }
         );
         assert_eq!(
             ok_state.submit_pin("482913", t0 + Duration::from_secs(10)),
@@ -443,13 +608,73 @@ mod tests {
     }
 
     #[test]
-    fn remote_input_msg_round_trips_json() {
+    fn remote_input_msg_round_trips_and_validates_bounds() {
         let msg = RemoteInputMsg::GamepadAxis {
             index: 0,
             value: -0.75,
         };
         let json = serde_json::to_string(&msg).expect("ser");
-        let parsed: RemoteInputMsg = serde_json::from_str(&json).expect("de");
+        let parsed = RemoteInputMsg::from_json_str(&json).expect("de");
         assert_eq!(parsed, msg);
+
+        assert!(matches!(
+            RemoteInputMsg::GamepadAxis {
+                index: 0,
+                value: f32::NAN
+            }
+            .validate(),
+            Err(RtcError::InvalidInputMsg(_))
+        ));
+        assert!(matches!(
+            RemoteInputMsg::GamepadAxis {
+                index: 0,
+                value: f32::INFINITY
+            }
+            .validate(),
+            Err(RtcError::InvalidInputMsg(_))
+        ));
+        assert!(matches!(
+            RemoteInputMsg::GamepadAxis {
+                index: 0,
+                value: 1.5
+            }
+            .validate(),
+            Err(RtcError::InvalidInputMsg(_))
+        ));
+        assert!(matches!(
+            RemoteInputMsg::GamepadButton {
+                index: 32,
+                pressed: true
+            }
+            .validate(),
+            Err(RtcError::InvalidInputMsg(_))
+        ));
+        assert!(matches!(
+            RemoteInputMsg::MouseButton {
+                button: 16,
+                pressed: true
+            }
+            .validate(),
+            Err(RtcError::InvalidInputMsg(_))
+        ));
+        assert!(matches!(
+            RemoteInputMsg::Key {
+                code: "A".repeat(33),
+                pressed: true
+            }
+            .validate(),
+            Err(RtcError::InvalidInputMsg(_))
+        ));
+        assert!(matches!(
+            RemoteInputMsg::from_json_str(
+                r#"{"type":"ping","seq":1,"seq":2}"#
+            ),
+            Err(RtcError::DuplicateJsonKey(_))
+        ));
+        let huge = format!(r#"{{"type":"key","code":"{}","pressed":true}}"#, "A".repeat(5000));
+        assert!(matches!(
+            RemoteInputMsg::from_json_str(&huge),
+            Err(RtcError::MessageTooLarge(_))
+        ));
     }
 }

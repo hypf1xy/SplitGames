@@ -338,11 +338,11 @@ pub fn cli_main(args: &[String]) -> i32 {
     let sdir = split_run_dir();
     if sdir.is_dir() {
         let esc = regex::escape(&slug);
-        let inst_re = Regex::new(&format!(r"^(inst|env)-{esc}-[0-9]+\.json$")).expect("regex");
-        let sess_re = Regex::new(&format!(r"^{esc}\.(session|reaper\.pid|p[1-4]\.log|reaper\.log)$")).expect("regex");
-        let cold_re = Regex::new(&format!(r"^coldclient-{esc}-[0-9]+\.ini$")).expect("regex");
-        let gspid_re = Regex::new(&format!(r"^gspid-{esc}-[0-9]+$")).expect("regex");
-        let ct_re = Regex::new(&format!(r"^(cc|tmp)-{esc}-[0-9]+$")).expect("regex");
+        let inst_re = Regex::new(&format!(r"^(inst|env|userns)-{esc}-[0-9]+\.json$")).ok();
+        let sess_re = Regex::new(&format!(r"^{esc}\.(session|reaper\.pid|p[1-4]\.log|reaper\.log)$")).ok();
+        let cold_re = Regex::new(&format!(r"^coldclient-{esc}-[0-9]+\.ini$")).ok();
+        let gspid_re = Regex::new(&format!(r"^(gspid|scope)-{esc}-[0-9]+$")).ok();
+        let ct_re = Regex::new(&format!(r"^(cc|tmp|rt|mh)-{esc}-[0-9]+$")).ok();
         if let Ok(rd) = fs::read_dir(&sdir) {
             for e in rd.flatten() {
                 let fp = e.path();
@@ -351,15 +351,15 @@ pub fn cli_main(args: &[String]) -> i32 {
                     continue;
                 };
                 if meta.is_dir() && !meta.file_type().is_symlink() {
-                    if ct_re.is_match(&fnm) {
+                    if ct_re.as_ref().is_some_and(|re| re.is_match(&fnm)) {
                         rm_path(&fp, &mut removed, &mut freed);
                     }
                     continue;
                 }
-                if sess_re.is_match(&fnm)
-                    || inst_re.is_match(&fnm)
-                    || cold_re.is_match(&fnm)
-                    || gspid_re.is_match(&fnm)
+                if sess_re.as_ref().is_some_and(|re| re.is_match(&fnm))
+                    || inst_re.as_ref().is_some_and(|re| re.is_match(&fnm))
+                    || cold_re.as_ref().is_some_and(|re| re.is_match(&fnm))
+                    || gspid_re.as_ref().is_some_and(|re| re.is_match(&fnm))
                 {
                     rm_path(&fp, &mut removed, &mut freed);
                 } else if (fnm.starts_with("inst-") || fnm.starts_with("env-"))

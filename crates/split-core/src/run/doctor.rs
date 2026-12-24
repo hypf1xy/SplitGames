@@ -2,10 +2,441 @@
 
 use super::cfg_str;
 use super::prefix::{read_existing_steamid, stable_steamid};
+use crate::sysutil::{base_dir, run_with_timeout, split_run_dir, which};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, CString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+pub const OVERLAYFS_SAFE_OPTS: &str = "userxattr,index=off,metacopy=off,nfs_export=off";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SystemDoctorReport {
+    pub kernel_version: String,
+    pub userns: bool,
+    pub pivot_root: bool,
+    pub empty_mntns_supported: bool,
+    pub bwrap_version: Option<String>,
+    pub bwrap_is_setuid: Option<bool>,
+    pub bwrap_has_openat2: bool,
+    pub overlayfs_tmpfs_userxattr_probe: bool,
+    pub overlayfs_safe_opts: String,
+    pub fuse_overlayfs: bool,
+    pub landlock_abi: Option<u32>,
+    pub reflink_supported: bool,
+    pub uinput: bool,
+    pub pasta_version: Option<String>,
+    pub netns: bool,
+    pub systemd_version: Option<u32>,
+    pub cgroup_v2: bool,
+    pub gamescope_version: Option<String>,
+    pub libei_ok: bool,
+}
+
+pub(crate) fn parse_semver_triplet(raw: &str) -> Option<(u32, u32, u32)> {
+    for token in raw.split_whitespace() {
+        let trimmed = token.trim_start_matches('v');
+        let mut parts = trimmed.split('.');
+        let Ok(maj) = parts.next()?.parse::<u32>() else {
+            continue;
+        };
+        let Ok(min) = parts.next()?.parse::<u32>() else {
+            continue;
+        };
+        let patch_str = parts.next().unwrap_or("0");
+        let patch_digits: String = patch_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let patch = patch_digits.parse::<u32>().unwrap_or(0);
+        return Some((maj, min, patch));
+    }
+    None
+}
+
+fn parse_version_token(raw: &str) -> Option<String> {
+    parse_semver_triplet(raw).map(|(a, b, c)| format!("{a}.{b}.{c}"))
+}
+
+fn run_version_cmd(bin: &Path, args: &[&str]) -> Option<String> {
+    let out = run_with_timeout(Command::new(bin).args(args), Duration::from_secs(2))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if text.trim().is_empty() {
+        text = String::from_utf8_lossy(&out.stderr).into_owned();
+    }
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        None
+    } else {
+        Some(first_line.to_owned())
+    }
+}
+
+fn probe_landlock_abi() -> Option<u32> {
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+    let ver = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if ver > 0 {
+        u32::try_from(ver).ok()
+    } else {
+        None
+    }
+}
+
+fn probe_openat2_supported() -> bool {
+    !matches!(
+        rustix::fs::openat2(
+            rustix::fs::CWD,
+            ".",
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_MAGICLINKS,
+        ),
+        Err(rustix::io::Errno::NOSYS)
+    )
+}
+
+fn run_ephemeral_ns_probe<F: FnOnce() -> i32>(f: F) -> bool {
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        let code = f();
+        unsafe { libc::_exit(code) };
+    }
+    let mut status: libc::c_int = 0;
+    loop {
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc == pid {
+            return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+        }
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return false;
+    }
+}
+
+fn write_all_raw(path_c: &CStr, data: &[u8]) -> bool {
+    let fd = unsafe { libc::open(path_c.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return false;
+    }
+    let written = unsafe { libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len()) };
+    unsafe { libc::close(fd) };
+    written == data.len() as isize
+}
+
+pub(crate) fn probe_userns() -> bool {
+    if fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+        .map(|s| s.trim() == "0")
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    run_ephemeral_ns_probe(|| {
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+        if rc == 0 { 0 } else { 1 }
+    })
+}
+
+fn probe_empty_mntns() -> bool {
+    const UNSHARE_EMPTY_MNTNS: libc::c_int = 0x0010_0000;
+    run_ephemeral_ns_probe(|| {
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+            return 1;
+        }
+        if unsafe { libc::unshare(UNSHARE_EMPTY_MNTNS) } == 0 {
+            0
+        } else {
+            1
+        }
+    })
+}
+
+pub(crate) fn probe_pivot_root() -> bool {
+    let Ok(tmp) = tempfile::Builder::new().prefix("sg_piv_").tempdir() else {
+        return false;
+    };
+    let root_path = tmp.path().join("newroot");
+    let old_path = root_path.join("oldroot");
+    if fs::create_dir_all(&old_path).is_err() {
+        return false;
+    }
+    let uid = rustix::process::getuid().as_raw();
+    let gid = rustix::process::getgid().as_raw();
+    let uid_map = format!("{uid} {uid} 1\n");
+    let gid_map = format!("{gid} {gid} 1\n");
+    let Ok(root_c) = CString::new(root_path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(old_c) = CString::new(old_path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let setgroups_c = c"/proc/self/setgroups";
+    let uid_map_c = c"/proc/self/uid_map";
+    let gid_map_c = c"/proc/self/gid_map";
+    let tmpfs_c = c"tmpfs";
+    let slash_c = c"/";
+    let dot_c = c".";
+    let old_rel_c = c"oldroot";
+
+    run_ephemeral_ns_probe(move || {
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+            return 1;
+        }
+        let _ = write_all_raw(setgroups_c, b"deny\n");
+        if !write_all_raw(uid_map_c, uid_map.as_bytes()) {
+            return 1;
+        }
+        if !write_all_raw(gid_map_c, gid_map.as_bytes()) {
+            return 1;
+        }
+        if unsafe {
+            libc::mount(
+                std::ptr::null(),
+                slash_c.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_SLAVE,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            return 1;
+        }
+        if unsafe {
+            libc::mount(
+                tmpfs_c.as_ptr(),
+                root_c.as_ptr(),
+                tmpfs_c.as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            return 1;
+        }
+        let _ = unsafe { libc::mkdir(old_c.as_ptr(), 0o700) };
+        if unsafe { libc::chdir(root_c.as_ptr()) } != 0 {
+            return 1;
+        }
+        if unsafe { libc::syscall(libc::SYS_pivot_root, dot_c.as_ptr(), old_rel_c.as_ptr()) } == 0
+        {
+            0
+        } else {
+            1
+        }
+    })
+}
+
+pub fn probe_tmpfs_userxattr() -> bool {
+    let kernel_has_overlay = fs::read_to_string("/proc/filesystems")
+        .map(|s| s.lines().any(|l| l.split_ascii_whitespace().last() == Some("overlay")))
+        .unwrap_or(false);
+    if !kernel_has_overlay {
+        return false;
+    }
+    let candidate_parent = split_run_dir();
+    let probe_dir = if candidate_parent.is_dir() {
+        tempfile::Builder::new().prefix("sg_xattr_").tempdir_in(&candidate_parent)
+    } else {
+        tempfile::Builder::new().prefix("sg_xattr_").tempdir_in("/tmp")
+    };
+    let Ok(dir) = probe_dir else {
+        return false;
+    };
+    let probe_file = dir.path().join("probe");
+    if fs::write(&probe_file, b"1").is_err() {
+        return false;
+    }
+    rustix::fs::setxattr(
+        &probe_file,
+        "user.splitgames_probe",
+        b"1",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .is_ok()
+}
+
+fn probe_reflink_supported() -> bool {
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let base = base_dir();
+    let dir = if base.is_dir() {
+        tempfile::Builder::new().prefix("sg_reflink_").tempdir_in(&base)
+    } else {
+        tempfile::Builder::new().prefix("sg_reflink_").tempdir_in("/tmp")
+    };
+    let Ok(dir) = dir else {
+        return false;
+    };
+    let src_p = dir.path().join("src");
+    let dst_p = dir.path().join("dst");
+    if fs::write(&src_p, b"splitgames-reflink-probe").is_err() {
+        return false;
+    }
+    let Ok(src) = fs::File::open(&src_p) else {
+        return false;
+    };
+    let Ok(dst) = fs::File::create(&dst_p) else {
+        return false;
+    };
+    use std::os::fd::AsRawFd;
+    unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) == 0 }
+}
+
+fn probe_libei_ok(gamescope_bin: Option<&Path>) -> bool {
+    let common_libs = [
+        "/usr/lib/libei.so.1",
+        "/usr/lib/libei.so",
+        "/usr/lib64/libei.so.1",
+        "/usr/lib/x86_64-linux-gnu/libei.so.1",
+        "/usr/lib/x86_64-linux-gnu/libei.so",
+    ];
+    if common_libs.iter().any(|p| Path::new(p).exists()) {
+        return true;
+    }
+    gamescope_bin.is_some_and(|bin| {
+        run_version_cmd(bin, &["--help"]).is_some_and(|_| true)
+            && Command::new("ldd")
+                .arg(bin)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains("libei"))
+                .unwrap_or(false)
+    })
+}
+
+#[must_use]
+pub fn collect_system_report() -> SystemDoctorReport {
+    let kernel_version = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let bwrap_bin = which("bwrap");
+    let bwrap_raw = bwrap_bin.as_deref().and_then(|b| run_version_cmd(b, &["--version"]));
+    let bwrap_version = bwrap_raw.as_deref().and_then(parse_version_token);
+    let bwrap_is_setuid = bwrap_bin
+        .as_deref()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| (m.mode() & 0o4000) != 0);
+    let openat2_ok = probe_openat2_supported();
+    let bwrap_has_openat2 = openat2_ok
+        && bwrap_version
+            .as_deref()
+            .and_then(parse_semver_triplet)
+            .is_some_and(|v| v >= (0, 13, 1));
+
+    let pasta_version = which("pasta")
+        .as_deref()
+        .and_then(|b| run_version_cmd(b, &["--version"]))
+        .and_then(|raw| parse_version_token(&raw).or(Some(raw)));
+
+    let systemd_version = which("systemctl")
+        .as_deref()
+        .and_then(|b| run_version_cmd(b, &["--version"]))
+        .and_then(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u32>().ok())
+        });
+
+    let gs_bin = if Path::new("/usr/bin/gamescope").is_file() {
+        Some(PathBuf::from("/usr/bin/gamescope"))
+    } else {
+        which("gamescope")
+    };
+    let gamescope_version = gs_bin
+        .as_deref()
+        .and_then(|b| run_version_cmd(b, &["--version"]))
+        .and_then(|raw| parse_version_token(&raw).or(Some(raw)));
+    let libei_ok = probe_libei_ok(gs_bin.as_deref());
+
+    let uinput = Path::new("/dev/uinput").exists()
+        && fs::OpenOptions::new().write(true).open("/dev/uinput").is_ok();
+    let netns = (1..=4).all(|slot| Path::new(&format!("/run/netns/split-p{slot}")).exists());
+
+    SystemDoctorReport {
+        kernel_version,
+        userns: probe_userns(),
+        pivot_root: probe_pivot_root(),
+        empty_mntns_supported: probe_empty_mntns(),
+        bwrap_version,
+        bwrap_is_setuid,
+        bwrap_has_openat2,
+        overlayfs_tmpfs_userxattr_probe: probe_tmpfs_userxattr(),
+        overlayfs_safe_opts: OVERLAYFS_SAFE_OPTS.to_owned(),
+        fuse_overlayfs: which("fuse-overlayfs").is_some(),
+        landlock_abi: probe_landlock_abi(),
+        reflink_supported: probe_reflink_supported(),
+        uinput,
+        pasta_version,
+        netns,
+        systemd_version,
+        cgroup_v2: Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
+        gamescope_version,
+        libei_ok,
+    }
+}
+
+pub fn cli_main(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("Usage: splitgames doctor [--json]");
+        return 0;
+    }
+    let json_mode = args.iter().any(|a| a == "--json");
+    let report = collect_system_report();
+    if json_mode {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("[split-doctor] JSON serialization error: {e}");
+                return 1;
+            }
+        }
+    } else {
+        println!("kernel_version: {}", report.kernel_version);
+        println!("userns: {}", report.userns);
+        println!("pivot_root: {}", report.pivot_root);
+        println!("empty_mntns_supported: {}", report.empty_mntns_supported);
+        println!(
+            "bwrap: {} (setuid={:?}, openat2={})",
+            report.bwrap_version.as_deref().unwrap_or("missing"),
+            report.bwrap_is_setuid,
+            report.bwrap_has_openat2
+        );
+        println!(
+            "overlayfs_tmpfs_userxattr_probe: {} ({})",
+            report.overlayfs_tmpfs_userxattr_probe, report.overlayfs_safe_opts
+        );
+        println!("fuse_overlayfs: {}", report.fuse_overlayfs);
+        println!("landlock_abi: {:?}", report.landlock_abi);
+        println!("reflink_supported: {}", report.reflink_supported);
+        println!("uinput: {}", report.uinput);
+        println!(
+            "pasta: {} | netns: {}",
+            report.pasta_version.as_deref().unwrap_or("missing"),
+            report.netns
+        );
+        println!(
+            "systemd: {:?} | cgroup_v2: {}",
+            report.systemd_version, report.cgroup_v2
+        );
+        println!(
+            "gamescope: {} | libei_ok: {}",
+            report.gamescope_version.as_deref().unwrap_or("missing"),
+            report.libei_ok
+        );
+    }
+    0
+}
 
 const RELAY_HOST_IP: &str = "10.200.1.1";
 const PLUTONIUM_MIN_SAFE_REV: u64 = 5202; // r5202 (2026-01-05) derives LAN GUID from username hash
@@ -558,5 +989,36 @@ mod tests {
         let profs = vec!["Player1".to_string()];
         let warnings = collect_warnings(&mk_ctx(&cfg, &base, &game_dir, &profs, false));
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn system_doctor_report_serializes_all_required_fields() {
+        let report = collect_system_report();
+        let val = serde_json::to_value(&report).expect("serialize report");
+        let obj = val.as_object().expect("json object");
+        for key in [
+            "kernel_version",
+            "userns",
+            "pivot_root",
+            "empty_mntns_supported",
+            "bwrap_version",
+            "bwrap_is_setuid",
+            "bwrap_has_openat2",
+            "overlayfs_tmpfs_userxattr_probe",
+            "overlayfs_safe_opts",
+            "fuse_overlayfs",
+            "landlock_abi",
+            "reflink_supported",
+            "uinput",
+            "pasta_version",
+            "netns",
+            "systemd_version",
+            "cgroup_v2",
+            "gamescope_version",
+            "libei_ok",
+        ] {
+            assert!(obj.contains_key(key), "missing key {key} in doctor json");
+        }
+        assert_eq!(report.overlayfs_safe_opts, OVERLAYFS_SAFE_OPTS);
     }
 }

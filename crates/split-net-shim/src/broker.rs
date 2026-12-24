@@ -3,19 +3,41 @@
 //! Uses a dedicated per-slot `Arc<Mutex<UnixStream>>` writer so concurrent broadcasts
 //! never interleave partial frames on a recipient socket. Dead peers are pruned cleanly.
 
-use crate::protocol::{FrameReader, MsgType, ReadStatus, RelayFrame, write_frame};
+use crate::protocol::{FrameIoError, FrameReader, MsgType, ReadStatus, RelayFrame, write_frame};
+use rustix::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, fchmod, fstat, openat, statat, unlinkat};
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_SLOTS: u8 = 16;
+pub const DEFAULT_REGISTER_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_CONSECUTIVE_SEND_TIMEOUTS: usize = 3;
+
+#[derive(Debug, Clone, Copy)]
+struct BrokerConfig {
+    register_timeout: Duration,
+    partial_frame_timeout: Duration,
+}
+
+impl Default for BrokerConfig {
+    fn default() -> Self {
+        Self {
+            register_timeout: DEFAULT_REGISTER_TIMEOUT,
+            partial_frame_timeout: DEFAULT_PARTIAL_FRAME_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
@@ -30,6 +52,8 @@ pub enum BrokerError {
 struct PeerEntry {
     virtual_ip: [u8; 4],
     writer: Arc<Mutex<UnixStream>>,
+    closed: Arc<AtomicBool>,
+    consecutive_timeouts: Arc<AtomicUsize>,
 }
 
 type PeerMap = Arc<Mutex<HashMap<u8, PeerEntry>>>;
@@ -38,27 +62,70 @@ fn default_virtual_ip(slot_id: u8) -> [u8; 4] {
     [10, 200, 1, slot_id]
 }
 
-fn send_to_peer(peers: &PeerMap, target_slot: u8, frame: &RelayFrame) {
-    let writer = {
-        let Ok(guard) = peers.lock() else {
-            return;
-        };
-        guard.get(&target_slot).map(|p| Arc::clone(&p.writer))
-    };
-    let Some(w) = writer else {
-        return;
-    };
-    let failed = match w.lock() {
-        Ok(mut stream) => write_frame(&mut *stream, frame).is_err(),
-        Err(_) => true,
-    };
-    if failed
-        && let Ok(mut guard) = peers.lock()
+fn mark_peer_dropped(
+    peers: &PeerMap,
+    target_slot: u8,
+    expected_writer: &Arc<Mutex<UnixStream>>,
+    closed: &AtomicBool,
+) {
+    closed.store(true, Ordering::Release);
+    if let Ok(stream) = expected_writer.lock() {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    if let Ok(mut guard) = peers.lock()
         && guard
             .get(&target_slot)
-            .is_some_and(|p| Arc::ptr_eq(&p.writer, &w))
+            .is_some_and(|p| Arc::ptr_eq(&p.writer, expected_writer))
     {
         guard.remove(&target_slot);
+    }
+}
+
+fn send_to_peer(peers: &PeerMap, target_slot: u8, frame: &RelayFrame) {
+    let entry = {
+        let Ok(guard) = peers.lock() else {
+            eprintln!("[split-net-shim] peers mutex poisoned in send_to_peer");
+            return;
+        };
+        guard.get(&target_slot).map(|p| {
+            (
+                Arc::clone(&p.writer),
+                Arc::clone(&p.closed),
+                Arc::clone(&p.consecutive_timeouts),
+            )
+        })
+    };
+    let Some((w, closed, consec_timeouts)) = entry else {
+        return;
+    };
+    if closed.load(Ordering::Acquire) {
+        return;
+    }
+
+    let write_res = match w.lock() {
+        Ok(mut stream) => write_frame(&mut *stream, frame),
+        Err(_) => {
+            eprintln!("[split-net-shim] writer mutex poisoned for slot {target_slot}");
+            mark_peer_dropped(peers, target_slot, &w, &closed);
+            return;
+        }
+    };
+
+    match write_res {
+        Ok(()) => {
+            consec_timeouts.store(0, Ordering::Relaxed);
+        }
+        Err(FrameIoError::Io(ref e))
+            if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+        {
+            let prev = consec_timeouts.fetch_add(1, Ordering::Relaxed);
+            if prev + 1 >= MAX_CONSECUTIVE_SEND_TIMEOUTS {
+                mark_peer_dropped(peers, target_slot, &w, &closed);
+            }
+        }
+        Err(_) => {
+            mark_peer_dropped(peers, target_slot, &w, &closed);
+        }
     }
 }
 
@@ -71,7 +138,10 @@ fn route_frame(peers: &PeerMap, sender_slot: u8, frame: &RelayFrame) {
                     .copied()
                     .filter(|&id| id != sender_slot)
                     .collect(),
-                Err(_) => return,
+                Err(_) => {
+                    eprintln!("[split-net-shim] peers mutex poisoned in broadcast");
+                    return;
+                }
             };
             for target_id in targets {
                 send_to_peer(peers, target_id, frame);
@@ -83,7 +153,10 @@ fn route_frame(peers: &PeerMap, sender_slot: u8, frame: &RelayFrame) {
                     .iter()
                     .find(|(id, p)| **id != sender_slot && p.virtual_ip == frame.dst_ipv4)
                     .map(|(id, _)| *id),
-                Err(_) => return,
+                Err(_) => {
+                    eprintln!("[split-net-shim] peers mutex poisoned in unicast");
+                    return;
+                }
             };
             if let Some(target_id) = target {
                 send_to_peer(peers, target_id, frame);
@@ -96,100 +169,255 @@ fn route_frame(peers: &PeerMap, sender_slot: u8, frame: &RelayFrame) {
     }
 }
 
-fn handle_client(mut stream: UnixStream, peers: PeerMap, stop: Arc<AtomicBool>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    let mut registered: Option<(u8, Arc<Mutex<UnixStream>>)> = None;
+fn handle_client(
+    mut stream: UnixStream,
+    _peer_pidfd: Option<OwnedFd>,
+    peers: PeerMap,
+    stop: Arc<AtomicBool>,
+    cfg: BrokerConfig,
+) {
+    if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(80))) {
+        eprintln!("[split-net-shim] set_read_timeout failed: {e}");
+        return;
+    }
+    if let Err(e) = stream.set_write_timeout(Some(Duration::from_millis(200))) {
+        eprintln!("[split-net-shim] set_write_timeout failed: {e}");
+        return;
+    }
+    let mut registered: Option<(u8, Arc<Mutex<UnixStream>>, Arc<AtomicBool>)> = None;
     let mut reader = FrameReader::default();
+    let connected_at = Instant::now();
+    let mut partial_since: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some((_, _, ref closed)) = registered
+            && closed.load(Ordering::Acquire)
+        {
+            break;
+        }
+        if registered.is_none() && connected_at.elapsed() >= cfg.register_timeout {
+            break;
+        }
+        if partial_since.is_some_and(|t| t.elapsed() >= cfg.partial_frame_timeout) {
+            break;
+        }
+
         match reader.poll_frame(&mut stream) {
-            Ok(ReadStatus::Frame(frame)) => match frame.msg_type {
-                MsgType::RegisterSlot => {
-                    if frame.slot_id == 0 || frame.slot_id > MAX_SLOTS {
-                        break;
-                    }
-                    let vip = if frame.dst_ipv4 == [0, 0, 0, 0] {
-                        default_virtual_ip(frame.slot_id)
-                    } else if frame.dst_ipv4 == default_virtual_ip(frame.slot_id) {
-                        frame.dst_ipv4
-                    } else {
-                        break;
-                    };
-                    let Ok(cloned) = stream.try_clone() else {
-                        break;
-                    };
-                    let writer = Arc::new(Mutex::new(cloned));
-                    let mut conflict = false;
-                    if let Ok(mut guard) = peers.lock() {
-                        if let Some(existing) = guard.get(&frame.slot_id)
-                            && registered
-                                .as_ref()
-                                .is_none_or(|(id, w)| *id != frame.slot_id || !Arc::ptr_eq(&existing.writer, w))
-                        {
-                            conflict = true;
+            Ok(ReadStatus::Frame(frame)) => {
+                partial_since = None;
+                match frame.msg_type {
+                    MsgType::RegisterSlot => {
+                        if frame.slot_id == 0 || frame.slot_id > MAX_SLOTS {
+                            break;
+                        }
+                        let vip = if frame.dst_ipv4 == [0, 0, 0, 0] {
+                            default_virtual_ip(frame.slot_id)
+                        } else if frame.dst_ipv4 == default_virtual_ip(frame.slot_id) {
+                            frame.dst_ipv4
                         } else {
-                            guard.insert(
-                                frame.slot_id,
-                                PeerEntry {
-                                    virtual_ip: vip,
-                                    writer: Arc::clone(&writer),
-                                },
-                            );
+                            break;
+                        };
+                        let Ok(cloned) = stream.try_clone() else {
+                            break;
+                        };
+                        let writer = Arc::new(Mutex::new(cloned));
+                        let closed = Arc::new(AtomicBool::new(false));
+                        let consecutive_timeouts = Arc::new(AtomicUsize::new(0));
+                        let mut conflict = false;
+                        if let Ok(mut guard) = peers.lock() {
+                            if let Some(existing) = guard.get(&frame.slot_id)
+                                && registered
+                                    .as_ref()
+                                    .is_none_or(|(id, w, _)| {
+                                        *id != frame.slot_id || !Arc::ptr_eq(&existing.writer, w)
+                                    })
+                            {
+                                conflict = true;
+                            } else {
+                                guard.insert(
+                                    frame.slot_id,
+                                    PeerEntry {
+                                        virtual_ip: vip,
+                                        writer: Arc::clone(&writer),
+                                        closed: Arc::clone(&closed),
+                                        consecutive_timeouts,
+                                    },
+                                );
+                            }
+                        } else {
+                            eprintln!("[split-net-shim] peers mutex poisoned during register");
+                            break;
+                        }
+                        if conflict {
+                            break;
+                        }
+                        if let Some((old_id, old_writer, old_closed)) =
+                            registered.replace((frame.slot_id, writer, closed))
+                            && old_id != frame.slot_id
+                        {
+                            old_closed.store(true, Ordering::Release);
+                            if let Ok(mut guard) = peers.lock()
+                                && guard
+                                    .get(&old_id)
+                                    .is_some_and(|p| Arc::ptr_eq(&p.writer, &old_writer))
+                            {
+                                guard.remove(&old_id);
+                            }
                         }
                     }
-                    if conflict {
-                        break;
-                    }
-                    if let Some((old_id, old_writer)) =
-                        registered.replace((frame.slot_id, writer))
-                        && old_id != frame.slot_id
-                        && let Ok(mut guard) = peers.lock()
-                        && guard
-                            .get(&old_id)
-                            .is_some_and(|p| Arc::ptr_eq(&p.writer, &old_writer))
-                    {
-                        guard.remove(&old_id);
+                    MsgType::UdpBroadcast | MsgType::UdpUnicast | MsgType::Heartbeat => {
+                        if let Some((slot_id, _, _)) = &registered {
+                            let routed = RelayFrame {
+                                slot_id: *slot_id,
+                                ..frame
+                            };
+                            route_frame(&peers, *slot_id, &routed);
+                        }
                     }
                 }
-                MsgType::UdpBroadcast | MsgType::UdpUnicast | MsgType::Heartbeat => {
-                    if let Some((slot_id, _)) = &registered {
-                        let routed = RelayFrame {
-                            slot_id: *slot_id,
-                            ..frame
-                        };
-                        route_frame(&peers, *slot_id, &routed);
+            }
+            Ok(ReadStatus::WouldBlock) => {
+                if reader.has_partial_frame() {
+                    if partial_since.is_none() {
+                        partial_since = Some(Instant::now());
                     }
+                } else {
+                    partial_since = None;
                 }
-            },
-            Ok(ReadStatus::WouldBlock) => continue,
+            }
             Ok(ReadStatus::Eof) | Err(_) => break,
         }
     }
 
-    if let Some((slot_id, my_writer)) = registered
-        && let Ok(mut guard) = peers.lock()
-        && guard
-            .get(&slot_id)
-            .is_some_and(|p| Arc::ptr_eq(&p.writer, &my_writer))
-    {
-        guard.remove(&slot_id);
+    if let Some((slot_id, my_writer, my_closed)) = registered {
+        my_closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = peers.lock()
+            && guard
+                .get(&slot_id)
+                .is_some_and(|p| Arc::ptr_eq(&p.writer, &my_writer))
+        {
+            guard.remove(&slot_id);
+        }
     }
 }
 
 fn current_euid() -> u32 {
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:")
-                && let Some(euid_str) = rest.split_whitespace().nth(1)
-                && let Ok(uid) = euid_str.parse::<u32>()
-            {
-                return uid;
+    rustix::process::geteuid().as_raw()
+}
+
+fn verify_peer_ucred(stream: &UnixStream, expected_uid: u32) -> bool {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return false;
+    }
+    cred.uid == expected_uid
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PeerPidfdOutcome {
+    Acquired(i32),
+    Unsupported,
+    TransientExhausted(i32),
+}
+
+fn parse_peer_pidfd_getsockopt(rc: i32, raw_fd: i32, errno: i32) -> PeerPidfdOutcome {
+    if rc == 0 && raw_fd >= 0 {
+        return PeerPidfdOutcome::Acquired(raw_fd);
+    }
+    match errno {
+        libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::EINVAL => PeerPidfdOutcome::Unsupported,
+        _ => PeerPidfdOutcome::TransientExhausted(errno),
+    }
+}
+
+fn acquire_peer_pidfd(stream: &UnixStream) -> Result<Option<OwnedFd>, io::Error> {
+    let mut raw_fd: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&mut raw_fd as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    let errno = if rc == 0 {
+        0
+    } else {
+        io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL)
+    };
+    match parse_peer_pidfd_getsockopt(rc, raw_fd, errno) {
+        PeerPidfdOutcome::Acquired(fd) => {
+            if len as usize != std::mem::size_of::<libc::c_int>() {
+                unsafe { libc::close(fd) };
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
             }
+            // SAFETY: getsockopt(SO_PEERPIDFD) returned a newly allocated CLOEXEC fd.
+            Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+        }
+        PeerPidfdOutcome::Unsupported => Ok(None),
+        PeerPidfdOutcome::TransientExhausted(err) => Err(io::Error::from_raw_os_error(err)),
+    }
+}
+
+fn open_and_secure_parent_dirfd(parent: &Path, my_uid: u32) -> Result<OwnedFd, BrokerError> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+
+    let dir_fd = openat(
+        CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| BrokerError::Io(io::Error::from(e)))?;
+
+    let st = fstat(&dir_fd).map_err(|e| BrokerError::Io(io::Error::from(e)))?;
+    let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    if !is_dir || st.st_uid != my_uid || (st.st_mode & 0o1000) != 0 {
+        return Err(BrokerError::InvalidSocketPath(parent.display().to_string()));
+    }
+    if (st.st_mode & 0o777) != 0o700 {
+        fchmod(&dir_fd, Mode::from_raw_mode(0o700))
+            .map_err(|e| BrokerError::Io(io::Error::from(e)))?;
+        let recheck = fstat(&dir_fd).map_err(|e| BrokerError::Io(io::Error::from(e)))?;
+        if (recheck.st_mode & 0o777) != 0o700 {
+            return Err(BrokerError::InvalidSocketPath(parent.display().to_string()));
         }
     }
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX)
+    Ok(dir_fd)
+}
+
+fn bind_unix_socket_via_dirfd(dir_fd: &OwnedFd, file_name: &Path) -> io::Result<UnixListener> {
+    // Bind directly through `/proc/self/fd/<dir_fd>/<file_name>` so parent path components
+    // cannot be swapped after `open_and_secure_parent_dirfd` verified the directory inode.
+    let proc_target = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd())).join(file_name);
+    if proc_target.as_os_str().len() < 104
+        && let Ok(listener) = UnixListener::bind(&proc_target)
+    {
+        return Ok(listener);
+    }
+    let dir_c = CString::new(file_name.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in socket name"))?;
+    let _ = dir_c;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "procfs dirfd bind unavailable",
+    ))
 }
 
 pub struct UserspaceRelayBroker {
@@ -201,48 +429,80 @@ pub struct UserspaceRelayBroker {
 impl UserspaceRelayBroker {
     /// Binds a `0o600` Unix listener and starts relaying registered slot frames.
     pub fn spawn(socket_path: &Path) -> Result<Self, BrokerError> {
+        Self::spawn_with_config(socket_path, BrokerConfig::default())
+    }
+
+    fn spawn_with_config(socket_path: &Path, cfg: BrokerConfig) -> Result<Self, BrokerError> {
         if socket_path.as_os_str().is_empty() || !socket_path.is_absolute() {
             return Err(BrokerError::InvalidSocketPath(
                 socket_path.display().to_string(),
             ));
         }
-        use std::os::unix::fs::MetadataExt;
+        let Some(file_name) = socket_path.file_name() else {
+            return Err(BrokerError::InvalidSocketPath(
+                socket_path.display().to_string(),
+            ));
+        };
+        let parent = socket_path.parent().filter(|p| !p.as_os_str().is_empty());
         let my_uid = current_euid();
-        if let Some(parent) = socket_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-            let pmeta = fs::symlink_metadata(parent)?;
-            if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
-                return Err(BrokerError::InvalidSocketPath(parent.display().to_string()));
-            }
-            if pmeta.uid() != my_uid || (pmeta.mode() & 0o1000) != 0 {
-                return Err(BrokerError::InvalidSocketPath(parent.display().to_string()));
-            }
-            if (pmeta.mode() & 0o777) != 0o700 {
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        match fs::symlink_metadata(socket_path) {
-            Ok(meta) if meta.file_type().is_socket() => {
-                if meta.uid() != my_uid {
-                    return Err(BrokerError::InvalidSocketPath(
-                        socket_path.display().to_string(),
-                    ));
+
+        let parent_dirfd = if let Some(parent_path) = parent {
+            Some(open_and_secure_parent_dirfd(parent_path, my_uid)?)
+        } else {
+            None
+        };
+
+        if let Some(ref dir_fd) = parent_dirfd {
+            match statat(dir_fd.as_fd(), file_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK => {
+                    if st.st_uid != my_uid {
+                        return Err(BrokerError::InvalidSocketPath(
+                            socket_path.display().to_string(),
+                        ));
+                    }
+                    unlinkat(dir_fd.as_fd(), file_name, AtFlags::empty())
+                        .map_err(|e| BrokerError::Io(io::Error::from(e)))?;
                 }
-                fs::remove_file(socket_path)?;
+                Ok(_) => return Err(BrokerError::NotASocket(socket_path.to_path_buf())),
+                Err(e) if e == rustix::io::Errno::NOENT => {}
+                Err(e) => return Err(BrokerError::Io(io::Error::from(e))),
             }
-            Ok(_) => return Err(BrokerError::NotASocket(socket_path.to_path_buf())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(BrokerError::Io(e)),
         }
 
-        let listener = UnixListener::bind(socket_path)?;
-        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
+        let listener = match parent_dirfd.as_ref() {
+            Some(dir_fd) => match bind_unix_socket_via_dirfd(dir_fd, Path::new(file_name)) {
+                Ok(l) => l,
+                Err(_) => UnixListener::bind(socket_path)?,
+            },
+            None => UnixListener::bind(socket_path)?,
+        };
+
+        if let Some(ref dir_fd) = parent_dirfd {
+            let st = statat(dir_fd.as_fd(), file_name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| BrokerError::Io(io::Error::from(e)))?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK || st.st_uid != my_uid {
+                return Err(BrokerError::InvalidSocketPath(
+                    socket_path.display().to_string(),
+                ));
+            }
+            let _ = fchmod(
+                openat(
+                    dir_fd.as_fd(),
+                    file_name,
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| BrokerError::Io(io::Error::from(e)))?,
+                Mode::from_raw_mode(0o600),
+            );
+            // Fallback chmod via dir-scoped `/proc/self/fd` or path since Linux O_PATH fchmod may return EBADF.
+            let _ = fs::set_permissions(socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        } else {
+            fs::set_permissions(
+                socket_path,
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            )?;
+        }
         listener.set_nonblocking(true)?;
 
         let peers: PeerMap = Arc::new(Mutex::new(HashMap::new()));
@@ -252,16 +512,32 @@ impl UserspaceRelayBroker {
         let accept_thread = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !stop_bg.load(Ordering::Relaxed) {
+                workers.retain(|h| !h.is_finished());
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        workers.retain(|h| !h.is_finished());
                         if workers.len() >= 32 {
                             drop(stream);
                             continue;
                         }
+                        if !verify_peer_ucred(&stream, my_uid) {
+                            drop(stream);
+                            continue;
+                        }
+                        let peer_pidfd = match acquire_peer_pidfd(&stream) {
+                            Ok(fd) => fd,
+                            Err(e) => {
+                                eprintln!(
+                                    "[split-net-shim] SO_PEERPIDFD failed, dropping connection: {e}"
+                                );
+                                drop(stream);
+                                continue;
+                            }
+                        };
                         let p = Arc::clone(&peers);
                         let s = Arc::clone(&stop_bg);
-                        workers.push(thread::spawn(move || handle_client(stream, p, s)));
+                        workers.push(thread::spawn(move || {
+                            handle_client(stream, peer_pidfd, p, s, cfg)
+                        }));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(15));
@@ -450,17 +726,77 @@ mod tests {
         )
         .expect("send spoof reg");
         thread::sleep(Duration::from_millis(40));
-        write_frame(&mut c1, &RelayFrame {
-            msg_type: MsgType::UdpUnicast,
-            slot_id: 1,
-            dst_ipv4: [10, 200, 1, 2],
-            dst_port: 47585,
-            src_port: 47586,
-            payload: b"only-c2".to_vec(),
-        }).expect("send uc");
+        write_frame(
+            &mut c1,
+            &RelayFrame {
+                msg_type: MsgType::UdpUnicast,
+                slot_id: 1,
+                dst_ipv4: [10, 200, 1, 2],
+                dst_port: 47585,
+                src_port: 47586,
+                payload: b"only-c2".to_vec(),
+            },
+        )
+        .expect("send uc");
         let u2 = read_frame(&mut c2).expect("c2 intact").expect("frame");
         assert_eq!(u2.payload, b"only-c2");
 
         broker.shutdown();
+    }
+
+    #[test]
+    fn disconnects_unregistered_client_after_timeout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock = tmp.path().join("lan.sock");
+        let cfg = BrokerConfig {
+            register_timeout: Duration::from_millis(120),
+            partial_frame_timeout: Duration::from_millis(120),
+        };
+        let broker = UserspaceRelayBroker::spawn_with_config(&sock, cfg).expect("spawn");
+
+        let mut idle = UnixStream::connect(&sock).expect("connect");
+        idle.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("timeout");
+        thread::sleep(Duration::from_millis(240));
+        assert!(matches!(read_frame(&mut idle), Ok(None)));
+
+        broker.shutdown();
+    }
+
+    #[test]
+    fn poisoned_peers_mutex_and_emfile_pidfd_are_non_fatal() {
+        assert_eq!(
+            parse_peer_pidfd_getsockopt(-1, -1, libc::EMFILE),
+            PeerPidfdOutcome::TransientExhausted(libc::EMFILE)
+        );
+        assert_eq!(
+            parse_peer_pidfd_getsockopt(-1, -1, libc::ENFILE),
+            PeerPidfdOutcome::TransientExhausted(libc::ENFILE)
+        );
+        assert_eq!(
+            parse_peer_pidfd_getsockopt(-1, -1, libc::ENOPROTOOPT),
+            PeerPidfdOutcome::Unsupported
+        );
+
+        let (s1, _s2) = UnixStream::pair().expect("pair");
+        assert!(verify_peer_ucred(&s1, current_euid()));
+
+        let peers: PeerMap = Arc::new(Mutex::new(HashMap::new()));
+        let peers_clone = Arc::clone(&peers);
+        let _ = thread::spawn(move || {
+            let _guard = peers_clone.lock().unwrap();
+            panic!("poison test");
+        })
+        .join();
+        let frame = RelayFrame {
+            msg_type: MsgType::UdpBroadcast,
+            slot_id: 1,
+            dst_ipv4: [255, 255, 255, 255],
+            dst_port: 47584,
+            src_port: 47584,
+            payload: b"ok".to_vec(),
+        };
+        route_frame(&peers, 1, &frame);
+        send_to_peer(&peers, 2, &frame);
     }
 }

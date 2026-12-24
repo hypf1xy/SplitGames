@@ -18,7 +18,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use split_core::validate::{valid_hex_color, valid_slug};
 use std::fs;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +38,7 @@ struct Config {
     layout_mode: String,
     session_file: PathBuf,
     sid: String,
+    ready_fd: Option<i32>,
 }
 
 struct BackdropApp {
@@ -226,11 +227,22 @@ fn session_alive(cfg: &Config) -> bool {
         .unwrap_or(false)
 }
 
+fn signal_ready_fd(ready_fd: &mut Option<i32>) {
+    if let Some(fd) = ready_fd.take()
+        && fd >= 3
+    {
+        // SAFETY: fd comes strictly from `--ready-fd >= 3` and is consumed once here.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        let _ = nix::unistd::write(borrowed, b"1\n");
+        let _ = nix::unistd::close(fd);
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "Usage: split-backdrop <slug> <sid> [--divider PX] [--color #RRGGBB] [--players N] [--horizontal|--vertical] [--layout-mode auto|3x1|1x3]"
+            "Usage: split-backdrop <slug> <sid> [--divider PX] [--color #RRGGBB] [--players N] [--horizontal|--vertical] [--layout-mode auto|3x1|1x3] [--ready-fd FD]"
         );
         return ExitCode::SUCCESS;
     }
@@ -244,6 +256,7 @@ fn main() -> ExitCode {
     let mut players = 2u8;
     let mut vertical = true;
     let mut layout_mode = "auto".to_string();
+    let mut ready_fd: Option<i32> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -272,6 +285,13 @@ fn main() -> ExitCode {
         } else if a == "--layout-mode" && i + 1 < args.len() {
             layout_mode = args[i + 1].trim().to_lowercase();
             i += 2;
+        } else if a == "--ready-fd" && i + 1 < args.len() {
+            if let Ok(fd) = args[i + 1].parse::<i32>()
+                && fd >= 3
+            {
+                ready_fd = Some(fd);
+            }
+            i += 2;
         } else {
             i += 1;
         }
@@ -289,6 +309,7 @@ fn main() -> ExitCode {
         layout_mode,
         session_file: rt.join("split-run").join(format!("{slug}.session")),
         sid,
+        ready_fd,
     };
 
     EXIT_FLAG.store(false, Ordering::Relaxed);
@@ -355,6 +376,9 @@ fn main() -> ExitCode {
     };
 
     let _ = event_queue.roundtrip(&mut app);
+    if app.configured {
+        signal_ready_fd(&mut app.cfg.ready_fd);
+    }
 
     while !app.exit && !EXIT_FLAG.load(Ordering::Relaxed) {
         if !session_alive(&app.cfg) {
@@ -362,6 +386,9 @@ fn main() -> ExitCode {
         }
         if event_queue.dispatch_pending(&mut app).is_err() {
             break;
+        }
+        if app.configured {
+            signal_ready_fd(&mut app.cfg.ready_fd);
         }
         if conn.flush().is_err() {
             break;
@@ -406,5 +433,19 @@ mod tests {
         assert!(wayland_poll_should_exit(PollFlags::POLLERR));
         assert!(!wayland_poll_should_exit(PollFlags::POLLIN));
         assert!(!wayland_poll_should_exit(PollFlags::POLLIN | PollFlags::POLLHUP));
+    }
+
+    #[test]
+    fn signal_ready_fd_writes_once_and_closes() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        let (r_fd, w_fd) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("pipe2");
+        let mut opt = Some(w_fd.into_raw_fd());
+        signal_ready_fd(&mut opt);
+        assert!(opt.is_none());
+        let mut file = std::fs::File::from(r_fd);
+        let mut buf = String::new();
+        file.read_to_string(&mut buf).expect("read");
+        assert_eq!(buf, "1\n");
     }
 }

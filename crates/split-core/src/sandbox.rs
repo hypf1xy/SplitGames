@@ -25,6 +25,14 @@ pub const SYSTEM_DBUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 pub const SYSTEMD_PRIVATE_SOCKET: &str = "/run/systemd/private";
 pub const UINPUT_DEV: &str = "/dev/uinput";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BwrapOverlaySpec {
+    pub lowers: Vec<PathBuf>,
+    pub upper_rw: Option<PathBuf>,
+    pub work_dir: Option<PathBuf>,
+    pub dest: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub struct SlotSandboxConfig {
     pub slot_id: u8,
@@ -40,6 +48,9 @@ pub struct SlotSandboxConfig {
     pub ipc_port: Option<u16>,
     pub gamescope_limiter_file: Option<PathBuf>,
     pub mango_conf_path: Option<PathBuf>,
+    pub sync_fd: Option<i32>,
+    pub info_fd: Option<i32>,
+    pub overlay: Option<BwrapOverlaySpec>,
 }
 
 impl SlotSandboxConfig {
@@ -59,6 +70,9 @@ impl SlotSandboxConfig {
             ipc_port: None,
             gamescope_limiter_file: None,
             mango_conf_path: None,
+            sync_fd: None,
+            info_fd: None,
+            overlay: None,
         }
     }
 }
@@ -84,6 +98,12 @@ pub enum SandboxError {
     ForbiddenDevice(String),
     #[error("Girdi beyaz listesi hatası: {0}")]
     InputWhitelist(String),
+    #[error("Geçersiz file descriptor ({0})")]
+    InvalidFd(i32),
+    #[error("Geçersiz bwrap overlay yapılandırması: {0}")]
+    InvalidOverlay(String),
+    #[error("Boş bwrap argümanı üretilemez (bwrap >= 0.13.0 yasağı)")]
+    EmptyArgument,
 }
 
 fn validate_abs_path(path: &Path, field: &'static str) -> Result<String, SandboxError> {
@@ -136,41 +156,25 @@ fn append_colon_unique(env: &mut BTreeMap<String, String>, key: &str, value: &st
     env.insert(key.to_owned(), parts.join(":"));
 }
 
-/// Builds a deterministic, side-effect-free `bwrap` plan for a single player slot.
-pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, SandboxError> {
+pub(crate) struct ValidatedSlotConfig {
+    pub runtime_dir: String,
+    pub allowed_runtime_sockets: Vec<String>,
+    pub allowed_hidraw: BTreeSet<String>,
+    pub masked_hidraw: BTreeSet<String>,
+    pub env: BTreeMap<String, String>,
+    pub unset_env: Vec<String>,
+    pub pv_ro_extra_binds: Vec<String>,
+}
+
+pub(crate) fn validate_slot_config(cfg: &SlotSandboxConfig) -> Result<ValidatedSlotConfig, SandboxError> {
     if !(1..=16).contains(&cfg.slot_id) {
         return Err(SandboxError::InvalidSlotId(cfg.slot_id));
     }
 
     let rt_dir = validate_abs_path(&cfg.runtime_dir, "runtime_dir")?;
-    let mut bwrap_args = vec![
-        "bwrap".to_owned(),
-        "--die-with-parent".to_owned(),
-        "--dev-bind".to_owned(),
-        "/".to_owned(),
-        "/".to_owned(),
-    ];
 
-    if cfg.unshare_ipc {
-        bwrap_args.push("--unshare-ipc".to_owned());
-    }
-
-    // Fresh /tmp avoids stale host sockets and root-owned .X11-unix UID 65534 errors.
-    bwrap_args.extend(["--tmpfs".to_owned(), "/tmp".to_owned()]);
-    if let Some(dnum) = cfg.x11_socket_num {
-        let xsock = format!("/tmp/.X11-unix/X{dnum}");
-        bwrap_args.extend([
-            "--dir".to_owned(),
-            "/tmp/.X11-unix".to_owned(),
-            "--ro-bind".to_owned(),
-            xsock.clone(),
-            xsock,
-        ]);
-    }
-
-    // Mask host session bus, user systemd/private, and compositor sockets in one tmpfs layer.
-    bwrap_args.extend(["--tmpfs".to_owned(), rt_dir.clone()]);
     let mut seen_rt_socks = BTreeSet::new();
+    let mut allowed_runtime_sockets = Vec::new();
     for sock in &cfg.allowed_runtime_sockets {
         let sock_s = validate_abs_path(sock, "allowed_runtime_sockets")?;
         let rel = sock
@@ -180,37 +184,15 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
             return Err(SandboxError::ForbiddenRuntimeSocket(sock_s));
         }
         if seen_rt_socks.insert(sock_s.clone()) {
-            bwrap_args.extend(["--bind".to_owned(), sock_s.clone(), sock_s]);
+            allowed_runtime_sockets.push(sock_s);
         }
     }
 
-    if cfg.mask_system_sockets {
-        for sys_sock in [SYSTEM_DBUS_SOCKET, SYSTEMD_PRIVATE_SOCKET] {
-            bwrap_args.extend([
-                "--ro-bind".to_owned(),
-                "/dev/null".to_owned(),
-                sys_sock.to_owned(),
-            ]);
-        }
-    }
-
-    // Never allow /dev/uinput into assigned input nodes.
     for node in &cfg.assigned_input_nodes {
         let s = validate_abs_path(node, "assigned_input_nodes")?;
         if s == UINPUT_DEV {
             return Err(SandboxError::ForbiddenDevice(s));
         }
-    }
-    let wl_args = build_input_whitelist_args(&cfg.assigned_input_nodes)
-        .map_err(SandboxError::InputWhitelist)?;
-    bwrap_args.extend(wl_args);
-
-    if cfg.mask_uinput {
-        bwrap_args.extend([
-            "--ro-bind".to_owned(),
-            "/dev/null".to_owned(),
-            UINPUT_DEV.to_owned(),
-        ]);
     }
 
     let mut allowed_hidraw = BTreeSet::new();
@@ -219,23 +201,22 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
         if !is_valid_hidraw_path(&s) {
             return Err(SandboxError::ForbiddenDevice(s));
         }
-        if allowed_hidraw.insert(s.clone()) {
-            bwrap_args.extend(["--dev-bind".to_owned(), s.clone(), s]);
-        }
+        allowed_hidraw.insert(s);
     }
+
     let mut masked_hidraw = BTreeSet::new();
     for hnode in &cfg.all_hidraw_nodes {
         let s = validate_abs_path(hnode, "all_hidraw_nodes")?;
         if !is_valid_hidraw_path(&s) {
             return Err(SandboxError::ForbiddenDevice(s));
         }
-        if !allowed_hidraw.contains(&s) && masked_hidraw.insert(s.clone()) {
-            bwrap_args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), s]);
+        if !allowed_hidraw.contains(&s) {
+            masked_hidraw.insert(s);
         }
     }
 
     let mut env = BTreeMap::new();
-    env.insert("XDG_RUNTIME_DIR".to_owned(), rt_dir);
+    env.insert("XDG_RUNTIME_DIR".to_owned(), rt_dir.clone());
 
     let mut unset_env = vec![
         "MANGOHUD_CONFIG".to_owned(),
@@ -257,13 +238,14 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
     }
 
     let mut ro_bind_seen = BTreeSet::new();
+    let mut pv_ro_extra_binds = Vec::new();
     let mut maybe_ro_bind_pv = |path: &Path, field: &'static str| -> Result<String, SandboxError> {
         let s = validate_pv_ro_path(path, field)?;
         append_colon_unique(&mut env, "PRESSURE_VESSEL_FILESYSTEMS_RO", &s);
         if (s.starts_with("/tmp/") || path.starts_with(&cfg.runtime_dir))
             && ro_bind_seen.insert(s.clone())
         {
-            bwrap_args.extend(["--ro-bind".to_owned(), s.clone(), s.clone()]);
+            pv_ro_extra_binds.push(s.clone());
         }
         Ok(s)
     };
@@ -282,10 +264,134 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
         unset_env.push("MANGOHUD_DLSYM".to_owned());
     }
 
-    Ok(SandboxPlan {
-        bwrap_args,
+    Ok(ValidatedSlotConfig {
+        runtime_dir: rt_dir,
+        allowed_runtime_sockets,
+        allowed_hidraw,
+        masked_hidraw,
         env,
         unset_env,
+        pv_ro_extra_binds,
+    })
+}
+
+/// Builds a deterministic, side-effect-free `bwrap` plan for a single player slot.
+pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, SandboxError> {
+    let validated = validate_slot_config(cfg)?;
+    let rt_dir = validated.runtime_dir;
+
+    let mut bwrap_args = vec![
+        "bwrap".to_owned(),
+        "--die-with-parent".to_owned(),
+        "--dev-bind".to_owned(),
+        "/".to_owned(),
+        "/".to_owned(),
+    ];
+
+    if let Some(fd) = cfg.sync_fd {
+        if fd < 0 {
+            return Err(SandboxError::InvalidFd(fd));
+        }
+        bwrap_args.extend(["--sync-fd".to_owned(), fd.to_string()]);
+    }
+    if let Some(fd) = cfg.info_fd {
+        if fd < 0 {
+            return Err(SandboxError::InvalidFd(fd));
+        }
+        bwrap_args.extend(["--info-fd".to_owned(), fd.to_string()]);
+    }
+
+    if cfg.unshare_ipc {
+        bwrap_args.push("--unshare-ipc".to_owned());
+    }
+
+    if let Some(ref ovl) = cfg.overlay {
+        if ovl.lowers.is_empty() {
+            return Err(SandboxError::InvalidOverlay(
+                "en az bir overlay-src lower katmanı gereklidir".to_owned(),
+            ));
+        }
+        for lower in &ovl.lowers {
+            let ls = validate_abs_path(lower, "overlay.lowers")?;
+            bwrap_args.extend(["--overlay-src".to_owned(), ls]);
+        }
+        let dest_s = validate_abs_path(&ovl.dest, "overlay.dest")?;
+        match (&ovl.upper_rw, &ovl.work_dir) {
+            (Some(rw), Some(work)) => {
+                let rw_s = validate_abs_path(rw, "overlay.upper_rw")?;
+                let wk_s = validate_abs_path(work, "overlay.work_dir")?;
+                bwrap_args.extend(["--overlay".to_owned(), rw_s, wk_s, dest_s]);
+            }
+            (None, None) => {
+                bwrap_args.extend(["--tmp-overlay".to_owned(), dest_s]);
+            }
+            _ => {
+                return Err(SandboxError::InvalidOverlay(
+                    "upper_rw ve work_dir birlikte sağlanmalıdır".to_owned(),
+                ));
+            }
+        }
+    }
+
+    // Fresh /tmp avoids stale host sockets and root-owned .X11-unix UID 65534 errors.
+    bwrap_args.extend(["--tmpfs".to_owned(), "/tmp".to_owned()]);
+    if let Some(dnum) = cfg.x11_socket_num {
+        let xsock = format!("/tmp/.X11-unix/X{dnum}");
+        bwrap_args.extend([
+            "--dir".to_owned(),
+            "/tmp/.X11-unix".to_owned(),
+            "--ro-bind".to_owned(),
+            xsock.clone(),
+            xsock,
+        ]);
+    }
+
+    // Mask host session bus, user systemd/private, and compositor sockets in one tmpfs layer.
+    bwrap_args.extend(["--tmpfs".to_owned(), rt_dir]);
+    for sock_s in validated.allowed_runtime_sockets {
+        bwrap_args.extend(["--bind".to_owned(), sock_s.clone(), sock_s]);
+    }
+
+    if cfg.mask_system_sockets {
+        for sys_sock in [SYSTEM_DBUS_SOCKET, SYSTEMD_PRIVATE_SOCKET] {
+            bwrap_args.extend([
+                "--ro-bind".to_owned(),
+                "/dev/null".to_owned(),
+                sys_sock.to_owned(),
+            ]);
+        }
+    }
+
+    let wl_args = build_input_whitelist_args(&cfg.assigned_input_nodes)
+        .map_err(SandboxError::InputWhitelist)?;
+    bwrap_args.extend(wl_args);
+
+    if cfg.mask_uinput {
+        bwrap_args.extend([
+            "--ro-bind".to_owned(),
+            "/dev/null".to_owned(),
+            UINPUT_DEV.to_owned(),
+        ]);
+    }
+
+    for s in validated.allowed_hidraw {
+        bwrap_args.extend(["--dev-bind".to_owned(), s.clone(), s]);
+    }
+    for s in validated.masked_hidraw {
+        bwrap_args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), s]);
+    }
+    for s in validated.pv_ro_extra_binds {
+        bwrap_args.extend(["--ro-bind".to_owned(), s.clone(), s]);
+    }
+
+    if bwrap_args.iter().any(String::is_empty) {
+        return Err(SandboxError::EmptyArgument);
+    }
+
+    Ok(SandboxPlan {
+        bwrap_args,
+        env: validated.env,
+        unset_env: validated.unset_env,
     })
 }
 
@@ -440,5 +546,58 @@ mod tests {
             assert!(plan.unset_env.iter().any(|k| k == key));
         }
         assert!(!plan.env.contains_key("MANGOHUD"));
+    }
+
+    #[test]
+    fn bwrap_sync_fd_info_fd_and_overlay_src_options_without_empty_args() {
+        let mut cfg = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
+        cfg.sync_fd = Some(5);
+        cfg.info_fd = Some(6);
+        cfg.overlay = Some(BwrapOverlaySpec {
+            lowers: vec![PathBuf::from("/opt/game"), PathBuf::from("/opt/ovl")],
+            upper_rw: Some(PathBuf::from("/home/u/save")),
+            work_dir: Some(PathBuf::from("/home/u/work")),
+            dest: PathBuf::from("/mnt/game"),
+        });
+
+        let plan = build_sandbox_plan(&cfg).expect("plan");
+        assert!(!plan.bwrap_args.iter().any(String::is_empty));
+        assert!(has_seq(&plan.bwrap_args, &["--sync-fd", "5"]));
+        assert!(has_seq(&plan.bwrap_args, &["--info-fd", "6"]));
+        assert!(has_seq(&plan.bwrap_args, &["--overlay-src", "/opt/game"]));
+        assert!(has_seq(&plan.bwrap_args, &["--overlay-src", "/opt/ovl"]));
+        assert!(has_seq(
+            &plan.bwrap_args,
+            &["--overlay", "/home/u/save", "/home/u/work", "/mnt/game"]
+        ));
+
+        let mut tmp_ovl = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
+        tmp_ovl.overlay = Some(BwrapOverlaySpec {
+            lowers: vec![PathBuf::from("/opt/game")],
+            upper_rw: None,
+            work_dir: None,
+            dest: PathBuf::from("/mnt/game"),
+        });
+        let tmp_plan = build_sandbox_plan(&tmp_ovl).expect("tmp overlay plan");
+        assert!(has_seq(&tmp_plan.bwrap_args, &["--tmp-overlay", "/mnt/game"]));
+
+        let mut bad_fd = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
+        bad_fd.sync_fd = Some(-1);
+        assert!(matches!(
+            build_sandbox_plan(&bad_fd),
+            Err(SandboxError::InvalidFd(-1))
+        ));
+
+        let mut bad_ovl = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
+        bad_ovl.overlay = Some(BwrapOverlaySpec {
+            lowers: vec![],
+            upper_rw: None,
+            work_dir: None,
+            dest: PathBuf::from("/mnt/game"),
+        });
+        assert!(matches!(
+            build_sandbox_plan(&bad_ovl),
+            Err(SandboxError::InvalidOverlay(_))
+        ));
     }
 }

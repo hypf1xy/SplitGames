@@ -28,13 +28,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-mod args;
-mod doctor;
-mod env;
-mod overlay;
-mod prefix;
-mod reaper;
-mod session;
+pub mod args;
+pub mod doctor;
+pub mod env;
+pub mod overlay;
+pub mod prefix;
+pub mod reaper;
+pub mod scope;
+pub mod session;
 
 use self::args::{compute_inst_res, find_exe_case, fmt_args, self_subcmd};
 use self::env::{resolve_proton, resolve_steam_runtime, sanitized_base_env, warn_low_ram};
@@ -42,6 +43,7 @@ use self::overlay::safe_ovl_arg;
 use self::prefix::{check_emu_username_mismatch, read_existing_steamid, sync_user_ini, to_win_path};
 use self::reaper::{TERM_REQUESTED, handle_wait_sig, run_reaper};
 use self::session::{read_session_sid, session_counts};
+pub use self::doctor::{SystemDoctorReport, collect_system_report, cli_main as doctor_cli_main};
 pub use self::prefix::stable_steamid;
 
 fn cfg_bool(cfg: &Map<String, Value>, key: &str, default: bool) -> bool {
@@ -60,6 +62,58 @@ fn cfg_i64(cfg: &Map<String, Value>, key: &str, default: i64) -> i64 {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(default),
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(default),
         _ => default,
+    }
+}
+
+struct ShaderCacheCtx<'a> {
+    cfg: &'a Map<String, Value>,
+    base: &'a Path,
+    slug: &'a str,
+    slot: usize,
+    native: bool,
+}
+
+fn configure_shader_cache(
+    ctx: &ShaderCacheCtx<'_>,
+    env_d: &mut Map<String, Value>,
+    h_ro: &mut Vec<String>,
+    h_rw: &mut Vec<String>,
+) {
+    if !cfg_bool(ctx.cfg, "shared_shader_cache", true) {
+        return;
+    }
+    let cache_root = ctx.base.join("cache").join(ctx.slug);
+    let mesa_dir = cache_root.join("mesa");
+    let dxvk_dir = cache_root.join("dxvk");
+    if fs::create_dir_all(&mesa_dir).is_err()
+        || (!ctx.native && fs::create_dir_all(&dxvk_dir).is_err())
+    {
+        return;
+    }
+    let ro_secondary =
+        cfg_str(ctx.cfg, "shader_cache_mode").eq_ignore_ascii_case("ro") && ctx.slot > 1;
+    let mesa_s = mesa_dir.to_string_lossy().into_owned();
+    if !env_d.contains_key("MESA_SHADER_CACHE_DIR") {
+        env_d.insert("MESA_SHADER_CACHE_DIR".into(), Value::String(mesa_s.clone()));
+    }
+    let target_list = if ro_secondary { &mut *h_ro } else { &mut *h_rw };
+    if !target_list.contains(&mesa_s) {
+        target_list.push(mesa_s);
+    }
+    if ro_secondary {
+        env_d
+            .entry("MESA_SHADER_CACHE_READ_ONLY_FOSSILIZE_DB")
+            .or_insert_with(|| Value::String("1".into()));
+    }
+    if !ctx.native {
+        let dxvk_s = dxvk_dir.to_string_lossy().into_owned();
+        if !env_d.contains_key("DXVK_STATE_CACHE_PATH") {
+            env_d.insert("DXVK_STATE_CACHE_PATH".into(), Value::String(dxvk_s.clone()));
+        }
+        let target_list = if ro_secondary { h_ro } else { h_rw };
+        if !target_list.contains(&dxvk_s) {
+            target_list.push(dxvk_s);
+        }
     }
 }
 
@@ -112,11 +166,11 @@ pub fn cli_main(args: &[String]) -> i32 {
         run_reaper(&args[1], &args[2], &args[3], use_gs, native, ep, ig);
         return 0;
     }
-    if args.is_empty() {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
             "Usage: split-run <game-slug> [--players N] [--vertical] [--horizontal] [--split] [--no-gamescope] [--swap-pads] [--pads 0,1] [--stop]"
         );
-        return 1;
+        return if args.is_empty() { 1 } else { 0 };
     }
 
     let slug = &args[0];
@@ -568,10 +622,13 @@ pub fn cli_main(args: &[String]) -> i32 {
         let mut cmds = Vec::new();
         let mut assigned_evs: Vec<String> = Vec::new();
 
-        let rt_re = Regex::new(r#"require_tool_appid"[ \t]+"([0-9]+)"#).unwrap();
+        let rt_re = Regex::new(r#"require_tool_appid"[ \t]+"([0-9]+)"#)
+            .map_err(|e| format!("regex error: {e}"))?;
         for i in 0..players {
             let slot = i + 1;
             let _ = fs::remove_file(sdir.join(format!("gspid-{slug}-{slot}")));
+            let _ = fs::remove_file(sdir.join(format!("userns-{slug}-{slot}.json")));
+            let _ = fs::remove_file(sdir.join(format!("scope-{slug}-{slot}")));
             let pname = prof_names
                 .get(i)
                 .cloned()
@@ -1029,6 +1086,19 @@ pub fn cli_main(args: &[String]) -> i32 {
                 })
                 .unwrap_or_default();
 
+            configure_shader_cache(
+                &ShaderCacheCtx {
+                    cfg: &cfg,
+                    base: &base,
+                    slug,
+                    slot,
+                    native,
+                },
+                &mut env_d,
+                &mut h_ro,
+                &mut h_rw,
+            );
+
             let is_appimage = launch_exe
                 .to_string_lossy()
                 .to_ascii_lowercase()
@@ -1219,6 +1289,9 @@ pub fn cli_main(args: &[String]) -> i32 {
             inst_map.insert("pad_sig".into(), Value::from(pad_sig));
             inst_map.insert("pad_event".into(), Value::from(pad_ev));
             inst_map.insert("use_gamescope".into(), Value::from(use_gs));
+            inst_map.insert("gamescope_wsi".into(), Value::from(cfg_bool(&cfg, "gamescope_wsi", false)));
+            inst_map.insert("gamescope_backend".into(), Value::from(cfg_str(&cfg, "gamescope_backend")));
+            inst_map.insert("sandbox_backend".into(), Value::from(cfg_str(&cfg, "sandbox_backend")));
             inst_map.insert("native".into(), Value::from(native));
             inst_map.insert("arch".into(), Value::from(arch_lbl.as_str()));
             inst_map.insert("iw".into(), Value::from(iw));
@@ -1240,6 +1313,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                 Value::from(cfg_bool(&cfg, "allow_steam_input", false)),
             );
             inst_map.insert("isolate_tmp".into(), Value::from(cfg_bool(&cfg, "isolate_tmp", false)));
+            inst_map.insert("unshare_ipc".into(), Value::from(cfg_bool(&cfg, "unshare_ipc", false)));
             inst_map.insert(
                 "isolate_dbus".into(),
                 Value::from(iso_dbus_ovr.unwrap_or_else(|| cfg_bool(&cfg, "isolate_dbus", false))),
@@ -1381,7 +1455,83 @@ pub fn cli_main(args: &[String]) -> i32 {
     }
     .clamp(0, 60) as u64;
 
+    let enable_scope = cfg_bool(&cfg, "systemd_scope", true);
+    let scope_limits = scope::ScopeLimits {
+        cpu_weight: cfg
+            .get("scope_cpu_weight")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+        memory_high_mb: cfg
+            .get("scope_memory_high_mb")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+    };
+
+    let wm_eff = if !wm_ovr.is_empty() {
+        wm_ovr
+    } else {
+        cfg_str(&cfg, "wm_backend").to_ascii_lowercase()
+    };
+    let build_tile_args = |pids: &[String]| -> Vec<String> {
+        let mut targs = vec![
+            "--players".to_string(),
+            players.to_string(),
+            if vertical_2p {
+                "--vertical"
+            } else {
+                "--horizontal"
+            }
+            .into(),
+        ];
+        if force_split {
+            targs.push("--split".into());
+        }
+        let lm = cfg_str(&cfg, "layout_mode").to_ascii_lowercase();
+        if matches!(lm.as_str(), "3x1" | "1x3") {
+            targs.extend(["--layout-mode".into(), lm]);
+        }
+        let t_div = cfg_i64(&cfg, "divider_px", 0);
+        if t_div > 0 {
+            targs.extend(["--divider".into(), t_div.min(16).to_string()]);
+        }
+        if let Some(pms) = cfg.get("player_monitors").and_then(Value::as_array) {
+            let nums: Vec<String> = pms
+                .iter()
+                .filter_map(Value::as_i64)
+                .map(|v| v.to_string())
+                .collect();
+            if !nums.is_empty() {
+                targs.extend(["--player-monitors".into(), nums.join(",")]);
+            }
+        }
+        if cfg_bool(&cfg, "hide_panels", false) {
+            targs.push("--hide-panels".into());
+        }
+        if matches!(wm_eff.as_str(), "kwin" | "hyprland" | "niri") {
+            targs.extend(["--wm".into(), wm_eff.clone()]);
+        }
+        if let Some(m) = mon_ovr {
+            targs.extend(["--monitor".into(), m.to_string()]);
+        }
+        if use_gs && !pids.is_empty() {
+            targs.extend(["--pids".into(), pids.join(",")]);
+        }
+        if !use_gs {
+            let stem = Path::new(&exe_name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !stem.is_empty() {
+                targs.extend(["--match".into(), stem.clone()]);
+            }
+            let exe_low = exe_name.to_ascii_lowercase();
+            if exe_low != stem {
+                targs.extend(["--match".into(), exe_low]);
+            }
+        }
+        targs
+    };
+
     let mut launched: Vec<(usize, Child)> = Vec::new();
+    let mut early_tiled_count = 0usize;
     for (idx, spec) in cmds_to_launch.iter().enumerate() {
         let log_fp = sdir.join(format!("{slug}.p{}.log", spec.slot));
         let Ok(logf) = File::create(&log_fp) else {
@@ -1406,6 +1556,15 @@ pub fn cli_main(args: &[String]) -> i32 {
             let _ = stop::stop_game_locked(Some(slug), true);
             return 1;
         };
+        if enable_scope
+            && let Ok(unit) = scope::start_transient_slot_scope(slug, spec.slot, child.id(), &scope_limits)
+        {
+            let _ = write_atomic(
+                &sdir.join(format!("scope-{slug}-{}", spec.slot)),
+                unit.as_bytes(),
+                0o600,
+            );
+        }
         launched.push((spec.slot, child));
         if idx + 1 < cmds_to_launch.len() {
             if use_gs && wfw > 0 {
@@ -1417,7 +1576,24 @@ pub fn cli_main(args: &[String]) -> i32 {
                     {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(150));
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            // Apply tiling immediately once P1's gamescope PID exists so it never flashes fullscreen while P2 spawns.
+            if use_gs {
+                let mut cur_early = Vec::new();
+                for (slot, _) in &launched {
+                    let gf = sdir.join(format!("gspid-{slug}-{slot}"));
+                    if let Ok(txt) = fs::read_to_string(&gf) {
+                        let v = txt.trim();
+                        if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                            cur_early.push(v.to_string());
+                        }
+                    }
+                }
+                if cur_early.len() > early_tiled_count {
+                    let _ = tile::cli_main(&build_tile_args(&cur_early));
+                    early_tiled_count = cur_early.len();
                 }
             }
             if pause_sec > 0.0 {
@@ -1460,75 +1636,16 @@ pub fn cli_main(args: &[String]) -> i32 {
         println!(
             "  [WARN] Could not detect gamescope PID; skipped split-tile to avoid affecting other windows."
         );
-    } else {
-        let mut targs = vec![
-            "--players".to_string(),
-            players.to_string(),
-            if vertical_2p {
-                "--vertical"
-            } else {
-                "--horizontal"
-            }
-            .into(),
-        ];
-        if force_split {
-            targs.push("--split".into());
-        }
-        let lm = cfg_str(&cfg, "layout_mode").to_ascii_lowercase();
-        if matches!(lm.as_str(), "3x1" | "1x3") {
-            targs.extend(["--layout-mode".into(), lm]);
-        }
-        let t_div = cfg_i64(&cfg, "divider_px", 0);
-        if t_div > 0 {
-            targs.extend(["--divider".into(), t_div.min(16).to_string()]);
-        }
-        if let Some(pms) = cfg.get("player_monitors").and_then(Value::as_array) {
-            let nums: Vec<String> = pms
-                .iter()
-                .filter_map(Value::as_i64)
-                .map(|v| v.to_string())
-                .collect();
-            if !nums.is_empty() {
-                targs.extend(["--player-monitors".into(), nums.join(",")]);
-            }
-        }
-        if cfg_bool(&cfg, "hide_panels", false) {
-            targs.push("--hide-panels".into());
-        }
-        let wm_eff = if !wm_ovr.is_empty() {
-            wm_ovr
-        } else {
-            cfg_str(&cfg, "wm_backend").to_ascii_lowercase()
-        };
-        if matches!(wm_eff.as_str(), "kwin" | "hyprland" | "niri") {
-            targs.extend(["--wm".into(), wm_eff]);
-        }
-        if let Some(m) = mon_ovr {
-            targs.extend(["--monitor".into(), m.to_string()]);
-        }
-        if use_gs && !gs_pids.is_empty() {
-            targs.extend(["--pids".into(), gs_pids.join(",")]);
-        }
-        if !use_gs {
-            let stem = Path::new(&exe_name)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if !stem.is_empty() {
-                targs.extend(["--match".into(), stem.clone()]);
-            }
-            let exe_low = exe_name.to_ascii_lowercase();
-            if exe_low != stem {
-                targs.extend(["--match".into(), exe_low]);
-            }
-        }
-        let _ = tile::cli_main(&targs);
+    } else if !use_gs || gs_pids.len() != early_tiled_count || early_tiled_count == 0 {
+        let _ = tile::cli_main(&build_tile_args(&gs_pids));
     }
 
     drop(flock_guard);
 
     let b_div = cfg_i64(&cfg, "divider_px", 0);
     if (cfg_bool(&cfg, "black_backdrop", false) || b_div > 0) && use_gs && backdrop_bin.is_file() {
+        use std::os::fd::AsRawFd;
+        let ready_pipe = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).ok();
         let mut bcmd = Command::new(&backdrop_bin);
         bcmd.args([
             slug.as_str(),
@@ -1557,10 +1674,39 @@ pub fn cli_main(args: &[String]) -> i32 {
         if matches!(blm.as_str(), "3x1" | "1x3") {
             bcmd.args(["--layout-mode", &blm]);
         }
-        bcmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = spawn_detached(&mut bcmd);
+        if let Some((_, ref w_fd)) = ready_pipe {
+            let w_raw = w_fd.as_raw_fd();
+            bcmd.args(["--ready-fd", &w_raw.to_string()]);
+            // SAFETY: setsid + clearing FD_CLOEXEC only on the dedicated readiness pipe FD.
+            unsafe {
+                bcmd.pre_exec(move || {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::fcntl(w_raw, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            bcmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let spawned = bcmd.spawn().is_ok();
+            if let Some((r_fd, w_fd)) = ready_pipe {
+                drop(w_fd);
+                if spawned {
+                    use std::os::fd::AsFd;
+                    let mut pfd = [nix::poll::PollFd::new(r_fd.as_fd(), nix::poll::PollFlags::POLLIN)];
+                    let _ = nix::poll::poll(&mut pfd, nix::poll::PollTimeout::from(800u16));
+                }
+            }
+        } else {
+            bcmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = spawn_detached(&mut bcmd);
+        }
     }
 
     let gptk_raw = cfg_str(&cfg, "gptokeyb_profile");
@@ -1709,5 +1855,74 @@ mod tests {
         assert!(resolve_players_count(&cfg, None).is_err());
         cfg.insert("players".into(), json!(4));
         assert_eq!(resolve_players_count(&cfg, None).unwrap(), 4);
+    }
+
+    #[test]
+    fn shader_cache_coordination_supports_shared_rw_and_ro_secondary_slots() {
+        let dir = tempdir().unwrap();
+        let cfg = Map::new();
+        let mut env1 = Map::new();
+        let mut h_ro1 = Vec::new();
+        let mut h_rw1 = Vec::new();
+        configure_shader_cache(
+            &ShaderCacheCtx {
+                cfg: &cfg,
+                base: dir.path(),
+                slug: "demo",
+                slot: 1,
+                native: false,
+            },
+            &mut env1,
+            &mut h_ro1,
+            &mut h_rw1,
+        );
+        assert!(env1.contains_key("MESA_SHADER_CACHE_DIR"));
+        assert!(env1.contains_key("DXVK_STATE_CACHE_PATH"));
+        assert_eq!(h_rw1.len(), 2);
+        assert!(h_ro1.is_empty());
+
+        let mut ro_cfg = Map::new();
+        ro_cfg.insert("shader_cache_mode".into(), json!("ro"));
+        let mut env2 = Map::new();
+        let mut h_ro2 = Vec::new();
+        let mut h_rw2 = Vec::new();
+        configure_shader_cache(
+            &ShaderCacheCtx {
+                cfg: &ro_cfg,
+                base: dir.path(),
+                slug: "demo",
+                slot: 2,
+                native: false,
+            },
+            &mut env2,
+            &mut h_ro2,
+            &mut h_rw2,
+        );
+        assert_eq!(h_ro2.len(), 2);
+        assert!(h_rw2.is_empty());
+        assert_eq!(
+            env2.get("MESA_SHADER_CACHE_READ_ONLY_FOSSILIZE_DB")
+                .and_then(Value::as_str),
+            Some("1")
+        );
+
+        let mut dis_cfg = Map::new();
+        dis_cfg.insert("shared_shader_cache".into(), json!(false));
+        let mut env3 = Map::new();
+        let mut h_ro3 = Vec::new();
+        let mut h_rw3 = Vec::new();
+        configure_shader_cache(
+            &ShaderCacheCtx {
+                cfg: &dis_cfg,
+                base: dir.path(),
+                slug: "demo",
+                slot: 1,
+                native: true,
+            },
+            &mut env3,
+            &mut h_ro3,
+            &mut h_rw3,
+        );
+        assert!(env3.is_empty());
     }
 }

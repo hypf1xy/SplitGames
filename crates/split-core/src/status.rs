@@ -12,9 +12,11 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 pub const SKIP_COMM: &[&str] = &[
     "lutris",
@@ -570,7 +572,34 @@ pub fn collect_system_snapshot(paths: &SplitPaths, prev_fp: &[String]) -> System
     }
 }
 
+pub const RELAY_STATUS_SOCK: &str = "/run/split-lan-relay/status.sock";
+
+pub fn read_relay_stats_from_sock(sock_path: &Path) -> Option<String> {
+    let stream = UnixStream::connect(sock_path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut raw = String::new();
+    stream.take(8192).read_to_string(&mut raw).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && let Some(c) = v.get("counters").and_then(Value::as_str)
+    {
+        return Some(c.trim().to_string());
+    }
+    Some(trimmed.to_string())
+}
+
 pub fn get_relay_stats() -> String {
+    let sock_path = env::var_os("SPLIT_RELAY_STATUS_SOCK")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(RELAY_STATUS_SOCK));
+    if let Some(stats) = read_relay_stats_from_sock(&sock_path) {
+        return stats;
+    }
+
     match Command::new("journalctl")
         .args(["-u", "split-lan-relay.service", "-n", "30", "--no-pager", "-o", "cat"])
         .stdout(Stdio::piped())
@@ -1490,5 +1519,25 @@ mod tests {
         let sc_pos = after.find("X-KDE-Shortcuts=Meta+Shift+Escape").unwrap();
         let action_pos = after.find("[Desktop Action P1]").unwrap();
         assert!(sc_pos < action_pos, "shortcut placed outside [Desktop Entry]: {after}");
+    }
+
+    #[test]
+    fn read_relay_stats_from_unix_socket_extracts_counters() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("status.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(
+                    br#"{"slots":{"1":{"rx":7}},"counters":"[split-lan-relay] Sayaclar: p1:rx=7,eos_bc=0,eos_p=0,gb=0,err=0"}"#,
+                );
+            }
+        });
+        let got = read_relay_stats_from_sock(&sock).expect("stats");
+        assert_eq!(got, "[split-lan-relay] Sayaclar: p1:rx=7,eos_bc=0,eos_p=0,gb=0,err=0");
+        let _ = srv.join();
     }
 }

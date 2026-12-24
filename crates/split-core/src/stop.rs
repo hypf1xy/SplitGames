@@ -492,6 +492,26 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
         }
     }
 
+    // 3b. Stop any remaining systemd --user transient scopes for this session cleanly
+    if sdir.is_dir()
+        && let Ok(rd) = fs::read_dir(&sdir)
+    {
+        let scope_re = slug.and_then(|s| Regex::new(&format!(r"^scope-{}-[0-9]+$", regex::escape(s))).ok());
+        for entry in rd.flatten() {
+            let fnm = entry.file_name().to_string_lossy().into_owned();
+            let matched = match &scope_re {
+                Some(re) => re.is_match(&fnm),
+                None => fnm.starts_with("scope-"),
+            };
+            if matched
+                && let Some(raw) = read_bounded_no_symlink(&entry.path(), 512)
+                && let Ok(unit) = std::str::from_utf8(&raw)
+            {
+                let _ = crate::run::scope::stop_transient_scope(unit.trim());
+            }
+        }
+    }
+
     // 4. Restore panels and unload KWin script if no other split session is live
     let other_live = slug.map(has_other_live_split).unwrap_or(false);
     if slug.is_none() || !other_live {
@@ -652,11 +672,12 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
 
     // 9. Runtime dir cleanup (preserving *.log)
     if sdir.is_dir() {
-        let inst_re = slug.and_then(|s| Regex::new(&format!(r"^(inst|env)-{}-[0-9]+\.json$", regex::escape(s))).ok());
+        let inst_re = slug.and_then(|s| Regex::new(&format!(r"^(inst|env|userns)-{}-[0-9]+\.json$", regex::escape(s))).ok());
         let sess_re = slug.and_then(|s| Regex::new(&format!(r"^{}\.(session|reaper\.pid)$", regex::escape(s))).ok());
         let cold_re = slug.and_then(|s| Regex::new(&format!(r"^coldclient-{}-[0-9]+\.ini$", regex::escape(s))).ok());
         let gspid_re = slug.and_then(|s| Regex::new(&format!(r"^gspid-{}-[0-9]+$", regex::escape(s))).ok());
         let ct_re = slug.and_then(|s| Regex::new(&format!(r"^(cc|tmp|rt|mh)-{}-[0-9]+$", regex::escape(s))).ok());
+        let scope_re = slug.and_then(|s| Regex::new(&format!(r"^scope-{}-[0-9]+$", regex::escape(s))).ok());
 
         if let Ok(rd) = fs::read_dir(&sdir) {
             for e in rd.flatten() {
@@ -675,8 +696,9 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
                                 || fnm.starts_with("tmp-")
                                 || fnm.starts_with("rt-")
                                 || fnm.starts_with("mh-")
+                                || fnm == "ns-stage"
                         }
-                        Some(re) => re.is_match(&fnm),
+                        Some(re) => re.is_match(&fnm) || (fnm == "ns-stage" && !other_live),
                     };
                     if rm_dir {
                         remove_dir_force(&fp);
@@ -695,6 +717,8 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
                             || fnm == "tile_state.json"
                             || fnm.starts_with("inst-")
                             || fnm.starts_with("env-")
+                            || fnm.starts_with("userns-")
+                            || fnm.starts_with("scope-")
                             || fnm.starts_with("coldclient-")
                             || fnm.starts_with("gspid-")
                             || fnm.starts_with("handler-ctx-")
@@ -706,6 +730,7 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
                             || inst_re.as_ref().is_some_and(|r| r.is_match(&fnm))
                             || cold_re.as_ref().is_some_and(|r| r.is_match(&fnm))
                             || gspid_re.as_ref().is_some_and(|r| r.is_match(&fnm))
+                            || scope_re.as_ref().is_some_and(|r| r.is_match(&fnm))
                             || fnm.strip_prefix(&format!("handler-ctx-{s}-")).and_then(|r| r.strip_suffix(".json")).is_some_and(|slot| matches!(slot, "1" | "2" | "3" | "4"));
                         if direct
                             || ((fnm == "tile.js" || fnm == "tile_state.json") && !other_live)

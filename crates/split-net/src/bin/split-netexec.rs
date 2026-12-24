@@ -50,39 +50,43 @@ fn run() -> Result<i32, (i32, String)> {
     if args.len() < 4 {
         return Err((
             1,
-            "Kullanim: split-netexec <1|2|3|4> <env_fp> <cmd...>".to_owned(),
+            "Usage: split-netexec <1|2|3|4> <env_fp> <cmd...>".to_owned(),
         ));
     }
 
     let slot = parse_slot(&args[1]).map_err(|m| (2, m))?;
     let env_fp = Path::new(&args[2]);
     if !env_fp.is_absolute() {
-        return Err((1, "env_fp mutlak yol olmalidir".to_owned()));
+        return Err((1, "env_fp must be an absolute path".to_owned()));
     }
     if env_fp.as_os_str().as_bytes().contains(&0) {
-        return Err((1, "env_fp NUL bayti iceremez".to_owned()));
+        return Err((1, "env_fp must not contain NUL bytes".to_owned()));
     }
     if args[3].is_empty() || args[3].as_bytes().contains(&0) {
-        return Err((1, "gecersiz komut adi".to_owned()));
+        return Err((1, "invalid command name".to_owned()));
     }
 
     if !geteuid().is_root() {
-        return Err((2, "root olarak calistirilmalidir".to_owned()));
+        return Err((2, "must be run as root".to_owned()));
     }
 
     let pw = validate_sudo_caller().map_err(|m| (2, m))?;
 
-    // 1) Root iken hedef network namespace'e gir.
+    // 1) Enter target network namespace while still root.
     enter_netns(slot).map_err(|m| (1, m))?;
 
-    // 2) Yetki dusurme sirasi kritik: initgroups -> setgid -> setuid.
+    // 2) Critical privilege drop order: initgroups -> setgid -> setuid.
     drop_privileges(&pw).map_err(|m| (1, m))?;
 
-    // 3) env_fp'yi dusurulmus yetkiyle, O_NOFOLLOW + fstat + boyut siniriyle oku.
+    // 3) Read and immediately unlink caller-owned env_fp under dropped privileges.
     let (env_map, watch_pid) =
         read_env_json(env_fp, pw.uid).map_err(|m| (1, format!("Failed to read env ({}): {m}", env_fp.display())))?;
 
-    // Python os.execvp paritesi: PATH env icinde yoksa yalnizca arama icin DEFAULT_PATH kullan.
+    if let Some(wpid) = watch_pid {
+        verify_watch_pid_owner(wpid, pw.uid).map_err(|m| (1, m))?;
+    }
+
+    // Python os.execvp parity: if PATH is missing from env, use DEFAULT_PATH for lookup only.
     let path_val = env_map
         .get(&OsString::from("PATH"))
         .map(OsString::as_os_str)
@@ -101,30 +105,30 @@ fn parse_slot(raw: &OsStr) -> Result<u8, String> {
         b"2" => Ok(2),
         b"3" => Ok(3),
         b"4" => Ok(4),
-        _ => Err("gecersiz slot (yalnizca 1, 2, 3 veya 4 kabul edilir)".to_owned()),
+        _ => Err("invalid slot (only 1, 2, 3, or 4 is accepted)".to_owned()),
     }
 }
 
 fn parse_strict_u32(s: &str) -> Result<u32, String> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("gecersiz tamsayi: {s:?}"));
+        return Err(format!("invalid unsigned integer: {s:?}"));
     }
     if s.len() > 1 && s.starts_with('0') {
-        return Err(format!("basinda sifir olan tamsayi reddedildi: {s:?}"));
+        return Err(format!("leading zeroes rejected in integer: {s:?}"));
     }
     s.parse::<u32>()
-        .map_err(|_| format!("tamsayi sinir disi: {s:?}"))
+        .map_err(|_| format!("integer out of range: {s:?}"))
 }
 
 fn validate_sudo_caller() -> Result<PasswdEntry, String> {
     let sudo_user = std::env::var_os("SUDO_USER")
         .ok_or_else(|| "Valid SUDO_USER/SUDO_UID required (refusing root).".to_owned())?
         .into_string()
-        .map_err(|_| "SUDO_USER gecerli UTF-8 degil.".to_owned())?;
+        .map_err(|_| "SUDO_USER is not valid UTF-8.".to_owned())?;
     let sudo_uid_s = std::env::var_os("SUDO_UID")
         .ok_or_else(|| "Valid SUDO_USER/SUDO_UID required (refusing root).".to_owned())?
         .into_string()
-        .map_err(|_| "SUDO_UID gecerli UTF-8 degil.".to_owned())?;
+        .map_err(|_| "SUDO_UID is not valid UTF-8.".to_owned())?;
 
     let sudo_user = sudo_user.trim();
     let sudo_uid_s = sudo_uid_s.trim();
@@ -172,11 +176,11 @@ fn initial_pw_buf_len() -> usize {
 
 fn copy_passwd(pw: &libc::passwd) -> Result<PasswdEntry, String> {
     if pw.pw_name.is_null() {
-        return Err("passwd pw_name bos".to_owned());
+        return Err("passwd pw_name is null".to_owned());
     }
     let name = unsafe { CStr::from_ptr(pw.pw_name) }
         .to_str()
-        .map_err(|_| "passwd kullanici adi UTF-8 degil".to_owned())?
+        .map_err(|_| "passwd username is not valid UTF-8".to_owned())?
         .to_owned();
     Ok(PasswdEntry {
         name,
@@ -185,9 +189,9 @@ fn copy_passwd(pw: &libc::passwd) -> Result<PasswdEntry, String> {
     })
 }
 
-// nix#2885 nedeniyle getpwnam_r/getpwuid_r dogrudan donus koduyla cagirilir.
+// Direct getpwnam_r/getpwuid_r return-code handling due to nix#2885.
 fn lookup_passwd_by_name(name: &str) -> Result<Option<PasswdEntry>, String> {
-    let c_name = CString::new(name).map_err(|_| "kullanici adinda NUL bayti var".to_owned())?;
+    let c_name = CString::new(name).map_err(|_| "username contains NUL byte".to_owned())?;
     let mut buf = vec![0u8; initial_pw_buf_len()];
 
     loop {
@@ -213,7 +217,7 @@ fn lookup_passwd_by_name(name: &str) -> Result<Option<PasswdEntry>, String> {
             continue;
         }
         return Err(format!(
-            "getpwnam_r hatasi: {}",
+            "getpwnam_r failed: {}",
             io::Error::from_raw_os_error(rc)
         ));
     }
@@ -245,7 +249,7 @@ fn lookup_passwd_by_uid(uid: u32) -> Result<Option<PasswdEntry>, String> {
             continue;
         }
         return Err(format!(
-            "getpwuid_r hatasi: {}",
+            "getpwuid_r failed: {}",
             io::Error::from_raw_os_error(rc)
         ));
     }
@@ -253,7 +257,7 @@ fn lookup_passwd_by_uid(uid: u32) -> Result<Option<PasswdEntry>, String> {
 
 fn open_nofollow_readonly(path: &Path, extra_flags: libc::c_int) -> Result<OwnedFd, String> {
     let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| format!("yolda NUL bayti var: {}", path.display()))?;
+        .map_err(|_| format!("path contains NUL byte: {}", path.display()))?;
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
@@ -262,7 +266,7 @@ fn open_nofollow_readonly(path: &Path, extra_flags: libc::c_int) -> Result<Owned
     };
     if fd < 0 {
         return Err(format!(
-            "acilamadi ({}): {}",
+            "failed to open ({}): {}",
             path.display(),
             io::Error::last_os_error()
         ));
@@ -273,7 +277,7 @@ fn open_nofollow_readonly(path: &Path, extra_flags: libc::c_int) -> Result<Owned
 fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, String> {
     let mut st: libc::stat = unsafe { mem::zeroed() };
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
-        return Err(format!("fstat hatasi: {}", io::Error::last_os_error()));
+        return Err(format!("fstat failed: {}", io::Error::last_os_error()));
     }
     Ok(st)
 }
@@ -283,33 +287,33 @@ fn enter_netns(slot: u8) -> Result<(), String> {
     let ns_fd = open_nofollow_readonly(&ns_path, 0)?;
     let st = fstat_fd(&ns_fd)?;
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(format!("netns regular file degil: {}", ns_path.display()));
+        return Err(format!("netns is not a regular file: {}", ns_path.display()));
     }
     if st.st_uid != 0 {
-        return Err(format!("netns root sahibi degil: {}", ns_path.display()));
+        return Err(format!("netns is not owned by root: {}", ns_path.display()));
     }
     setns(ns_fd.as_fd(), CloneFlags::CLONE_NEWNET)
-        .map_err(|e| format!("setns(CLONE_NEWNET) hatasi ({}): {e}", ns_path.display()))?;
+        .map_err(|e| format!("setns(CLONE_NEWNET) failed ({}): {e}", ns_path.display()))?;
     Ok(())
 }
 
 fn drop_privileges(pw: &PasswdEntry) -> Result<(), String> {
     let user_cstr = CString::new(pw.name.as_str())
-        .map_err(|_| "kullanici adinda NUL bayti var".to_owned())?;
+        .map_err(|_| "username contains NUL byte".to_owned())?;
     let uid = Uid::from_raw(pw.uid);
     let gid = Gid::from_raw(pw.gid);
 
-    initgroups(&user_cstr, gid).map_err(|e| format!("initgroups hatasi: {e}"))?;
-    setgid(gid).map_err(|e| format!("setgid hatasi: {e}"))?;
-    setuid(uid).map_err(|e| format!("setuid hatasi: {e}"))?;
+    initgroups(&user_cstr, gid).map_err(|e| format!("initgroups failed: {e}"))?;
+    setgid(gid).map_err(|e| format!("setgid failed: {e}"))?;
+    setuid(uid).map_err(|e| format!("setuid failed: {e}"))?;
 
-    let rg = getresgid().map_err(|e| format!("getresgid hatasi: {e}"))?;
-    let ru = getresuid().map_err(|e| format!("getresuid hatasi: {e}"))?;
+    let rg = getresgid().map_err(|e| format!("getresgid failed: {e}"))?;
+    let ru = getresuid().map_err(|e| format!("getresuid failed: {e}"))?;
     if rg.real != gid || rg.effective != gid || rg.saved != gid {
-        return Err("GID dusurme dogrulanamadi".to_owned());
+        return Err("GID drop verification failed".to_owned());
     }
     if ru.real != uid || ru.effective != uid || ru.saved != uid {
-        return Err("UID dusurme dogrulanamadi".to_owned());
+        return Err("UID drop verification failed".to_owned());
     }
     Ok(())
 }
@@ -324,19 +328,86 @@ fn read_env_json(
         return Err("env file must be a regular file owned by caller".to_owned());
     }
     if st.st_size < 0 || (st.st_size as u64) > MAX_ENV_BYTES {
+        let _ = std::fs::remove_file(path);
         return Err(format!("env file exceeds size limit: {} bytes", st.st_size));
     }
 
     let file = File::from(fd);
     let mut buf = Vec::with_capacity(st.st_size as usize);
-    file.take(MAX_ENV_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
+    let read_res = file.take(MAX_ENV_BYTES + 1).read_to_end(&mut buf);
+    // Remove caller-owned 0600 temp env file immediately after reading (whether parse succeeds or fails).
+    let _ = std::fs::remove_file(path);
+    read_res.map_err(|e| e.to_string())?;
     if (buf.len() as u64) > MAX_ENV_BYTES {
         return Err("env file exceeded size limit while reading".to_owned());
     }
 
     parse_env_object(&buf)
+}
+
+fn parse_proc_status_uids(status: &str) -> Option<(u32, u32)> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_ascii_whitespace();
+            let ruid = cols.next()?.parse::<u32>().ok()?;
+            let euid = cols.next()?.parse::<u32>().ok()?;
+            return Some((ruid, euid));
+        }
+    }
+    None
+}
+
+fn verify_watch_pid_owner(watch_pid: i32, expected_uid: u32) -> Result<(), String> {
+    let status_path = format!("/proc/{watch_pid}/status");
+    let raw = std::fs::read_to_string(&status_path)
+        .map_err(|e| format!("failed to inspect SPLIT_WATCH_PID={watch_pid}: {e}"))?;
+    let (ruid, euid) = parse_proc_status_uids(&raw)
+        .ok_or_else(|| format!("missing Uid in /proc/{watch_pid}/status"))?;
+    if ruid != expected_uid || euid != expected_uid {
+        return Err(format!(
+            "SPLIT_WATCH_PID={watch_pid} owner mismatch (ruid={ruid}, euid={euid}, expected={expected_uid})"
+        ));
+    }
+    Ok(())
+}
+
+/// Async-signal-safe CLOEXEC enforcement on inherited FDs >= 3 before exec.
+unsafe fn close_inherited_fds_cloexec() {
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    let rc = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) };
+    if rc == 0 {
+        return;
+    }
+    let dir_c = c"/proc/self/fd";
+    let dir = unsafe { libc::opendir(dir_c.as_ptr()) };
+    if dir.is_null() {
+        return;
+    }
+    let dir_fd = unsafe { libc::dirfd(dir) };
+    loop {
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() {
+            break;
+        }
+        let name_ptr = unsafe { (*ent).d_name.as_ptr() };
+        let name_bytes = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
+        let mut fd_num: i32 = 0;
+        let mut valid = !name_bytes.is_empty();
+        for &b in name_bytes {
+            if !b.is_ascii_digit() {
+                valid = false;
+                break;
+            }
+            fd_num = fd_num.saturating_mul(10).saturating_add((b - b'0') as i32);
+        }
+        if valid && fd_num >= 3 && fd_num != dir_fd {
+            let flags = unsafe { libc::fcntl(fd_num, libc::F_GETFD) };
+            if flags >= 0 {
+                let _ = unsafe { libc::fcntl(fd_num, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            }
+        }
+    }
+    unsafe { libc::closedir(dir) };
 }
 
 fn parse_watch_pid_value(val: &Value) -> Result<Option<i32>, String> {
@@ -352,18 +423,18 @@ fn parse_watch_pid_value(val: &Value) -> Result<Option<i32>, String> {
         Value::Number(n) => {
             let raw = n
                 .as_u64()
-                .ok_or_else(|| "SPLIT_WATCH_PID negatif veya tam sayi degil".to_owned())?;
-            u32::try_from(raw).map_err(|_| "SPLIT_WATCH_PID sinir disi".to_owned())?
+                .ok_or_else(|| "SPLIT_WATCH_PID must be a non-negative integer".to_owned())?;
+            u32::try_from(raw).map_err(|_| "SPLIT_WATCH_PID out of u32 range".to_owned())?
         }
-        _ => return Err("SPLIT_WATCH_PID string veya tamsayi olmalidir".to_owned()),
+        _ => return Err("SPLIT_WATCH_PID must be a string or integer".to_owned()),
     };
     if pid_u32 == 0 {
         return Ok(None);
     }
     let pid_i32 =
-        i32::try_from(pid_u32).map_err(|_| "SPLIT_WATCH_PID i32 sinir disi".to_owned())?;
+        i32::try_from(pid_u32).map_err(|_| "SPLIT_WATCH_PID out of i32 range".to_owned())?;
     if pid_i32 <= 1 {
-        return Err(format!("gecersiz SPLIT_WATCH_PID: {pid_i32}"));
+        return Err(format!("invalid SPLIT_WATCH_PID: {pid_i32}"));
     }
     Ok(Some(pid_i32))
 }
@@ -378,7 +449,7 @@ fn parse_env_object(bytes: &[u8]) -> Result<(BTreeMap<OsString, OsString>, Optio
     let mut watch_pid = None;
     for (k, v) in obj {
         if k.is_empty() || k.contains('=') || k.contains('\0') {
-            return Err(format!("gecersiz env anahtari: {k:?}"));
+            return Err(format!("invalid env key: {k:?}"));
         }
         if k == "SPLIT_WATCH_PID" {
             watch_pid = parse_watch_pid_value(v)?;
@@ -386,9 +457,9 @@ fn parse_env_object(bytes: &[u8]) -> Result<(BTreeMap<OsString, OsString>, Optio
         }
         let s = v
             .as_str()
-            .ok_or_else(|| format!("env degeri string olmalidir: {k}"))?;
+            .ok_or_else(|| format!("env value must be string: {k}"))?;
         if s.contains('\0') {
-            return Err(format!("env degeri NUL bayti iceriyor: {k}"));
+            return Err(format!("env value contains NUL byte: {k}"));
         }
         env.insert(OsString::from(k), OsString::from(s));
     }
@@ -398,14 +469,14 @@ fn parse_env_object(bytes: &[u8]) -> Result<(BTreeMap<OsString, OsString>, Optio
 fn resolve_in_path(cmd: &OsStr, path_env: &OsStr) -> Result<PathBuf, String> {
     let cmd_bytes = cmd.as_bytes();
     if cmd_bytes.is_empty() || cmd_bytes.contains(&0) {
-        return Err("gecersiz komut".to_owned());
+        return Err("invalid command".to_owned());
     }
     if cmd_bytes.contains(&b'/') {
         return Ok(PathBuf::from(cmd));
     }
 
     for dir in path_env.as_bytes().split(|&b| b == b':') {
-        // Bos PATH bilesenini ('.') guvenlik nedeniyle atla.
+        // Skip empty PATH entry ('.') for security.
         if dir.is_empty() {
             continue;
         }
@@ -418,7 +489,7 @@ fn resolve_in_path(cmd: &OsStr, path_env: &OsStr) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "komut PATH icinde bulunamadi: {}",
+        "command not found in PATH: {}",
         cmd.to_string_lossy()
     ))
 }
@@ -429,11 +500,11 @@ fn exec_direct(
     env: &BTreeMap<OsString, OsString>,
 ) -> Result<i32, String> {
     let c_prog = CString::new(resolved.as_os_str().as_bytes())
-        .map_err(|_| "komut yolunda NUL bayti var".to_owned())?;
+        .map_err(|_| "command path contains NUL byte".to_owned())?;
     let mut c_args = Vec::with_capacity(args.len());
     for a in args {
         c_args.push(
-            CString::new(a.as_bytes()).map_err(|_| "komut argumaninda NUL bayti var".to_owned())?,
+            CString::new(a.as_bytes()).map_err(|_| "command argument contains NUL byte".to_owned())?,
         );
     }
     let mut c_env = Vec::with_capacity(env.len());
@@ -442,17 +513,18 @@ fn exec_direct(
         entry.extend_from_slice(k.as_bytes());
         entry.push(b'=');
         entry.extend_from_slice(v.as_bytes());
-        c_env.push(CString::new(entry).map_err(|_| "env girdisinde NUL bayti var".to_owned())?);
+        c_env.push(CString::new(entry).map_err(|_| "env entry contains NUL byte".to_owned())?);
     }
 
-    // Rust std baslangicta SIGPIPE'i SIG_IGN yapar; exec edilen programa SIG_DFL devret.
+    // Restore SIG_DFL for SIGPIPE/SIGCHLD and mark extra FDs CLOEXEC before exec.
     unsafe {
         let _ = signal(Signal::SIGPIPE, SigHandler::SigDfl);
         let _ = signal(Signal::SIGCHLD, SigHandler::SigDfl);
+        close_inherited_fds_cloexec();
     }
 
     let err = execve(&c_prog, &c_args, &c_env).unwrap_err();
-    Err(format!("execve hatasi ({}): {err}", resolved.display()))
+    Err(format!("execve failed ({}): {err}", resolved.display()))
 }
 
 fn pidfd_open(pid: i32) -> Result<OwnedFd, Errno> {
@@ -527,14 +599,14 @@ fn pgrp_has_live_member(pgid: i32) -> bool {
 
 fn terminate_pgrp_and_reap(child_pid: i32, child_pidfd: &OwnedFd) -> Result<(), String> {
     if child_pid <= 1 {
-        return Err(format!("gecersiz child pid: {child_pid}"));
+        return Err(format!("invalid child pid: {child_pid}"));
     }
     let pgrp = Pid::from_raw(child_pid);
 
     if let Err(e) = killpg(pgrp, Signal::SIGTERM)
         && e != Errno::ESRCH
     {
-        return Err(format!("killpg(SIGTERM) hatasi: {e}"));
+        return Err(format!("killpg(SIGTERM) failed: {e}"));
     }
 
     let deadline = Instant::now() + SHUTDOWN_GRACE;
@@ -553,13 +625,11 @@ fn terminate_pgrp_and_reap(child_pid: i32, child_pidfd: &OwnedFd) -> Result<(), 
                 }
             }
             Err(Errno::EINTR) => continue,
-            Err(e) => return Err(format!("shutdown poll hatasi: {e}")),
+            Err(e) => return Err(format!("shutdown poll failed: {e}")),
         }
     }
 
-    // Zombi henuz reap edilmedigi icin PGID bu noktada geri donusturulemez.
     if child_exited {
-        // kill(-pgid, 0) zombi lideri canli sayar; yalnizca zombi olmayan uyeleri bekle.
         while pgrp_has_live_member(child_pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -570,7 +640,17 @@ fn terminate_pgrp_and_reap(child_pid: i32, child_pidfd: &OwnedFd) -> Result<(), 
         let _ = killpg(pgrp, Signal::SIGKILL);
     }
 
-    let _ = waitpid_retry(pgrp).map_err(|e| format!("waitpid hatasi: {e}"))?;
+    let _ = waitpid_retry(pgrp).map_err(|e| format!("waitpid failed: {e}"))?;
+    // Drain any remaining children belonging to the process group.
+    let neg_pgrp = Pid::from_raw(-child_pid);
+    loop {
+        match waitpid(neg_pgrp, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) | Err(Errno::ECHILD) => break,
+            Err(Errno::EINTR) => continue,
+            Err(_) => break,
+            Ok(_) => continue,
+        }
+    }
     Ok(())
 }
 
@@ -580,17 +660,16 @@ fn run_supervised(
     env: &BTreeMap<OsString, OsString>,
     watch_pid: i32,
 ) -> Result<i32, String> {
-    // pidfd_open zombi garantisi icin SIGCHLD varsayilan davranista kalmalidir.
+    // SIGCHLD must stay SIG_DFL for pidfd_open exit readiness.
     unsafe {
         signal(Signal::SIGCHLD, SigHandler::SigDfl)
-            .map_err(|e| format!("SIGCHLD sifirlama hatasi: {e}"))?;
+            .map_err(|e| format!("SIGCHLD reset failed: {e}"))?;
     }
 
-    // Cocugu baslatmadan once watch_pidfd ac: izlenen surec zaten oluyse baslatma.
     let watch_pidfd = match pidfd_open(watch_pid) {
         Ok(fd) => fd,
-        Err(Errno::ESRCH) => return Err(format!("SPLIT_WATCH_PID={watch_pid} zaten sonlanmis")),
-        Err(e) => return Err(format!("pidfd_open({watch_pid}) hatasi: {e}")),
+        Err(Errno::ESRCH) => return Err(format!("SPLIT_WATCH_PID={watch_pid} already exited")),
+        Err(e) => return Err(format!("pidfd_open({watch_pid}) failed: {e}")),
     };
 
     let mut mask = SigSet::empty();
@@ -598,11 +677,11 @@ fn run_supervised(
     mask.add(Signal::SIGINT);
     let orig_mask = mask
         .thread_swap_mask(SigmaskHow::SIG_BLOCK)
-        .map_err(|e| format!("sigprocmask hatasi: {e}"))?;
+        .map_err(|e| format!("sigprocmask failed: {e}"))?;
     let orig_raw: libc::sigset_t = *orig_mask.as_ref();
 
     let sig_fd = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
-        .map_err(|e| format!("signalfd hatasi: {e}"))?;
+        .map_err(|e| format!("signalfd failed: {e}"))?;
 
     let mut cmd = Command::new(resolved);
     cmd.arg0(&args[0]);
@@ -612,9 +691,10 @@ fn run_supervised(
     cmd.env_clear();
     cmd.envs(env.iter());
 
-    // SAFETY: Closure icinde yalnizca async-signal-safe sigprocmask, signal ve setsid cagrilir.
+    // SAFETY: Only async-signal-safe syscalls are invoked in pre_exec.
     unsafe {
         cmd.pre_exec(move || {
+            close_inherited_fds_cloexec();
             if libc::sigprocmask(libc::SIG_SETMASK, &orig_raw, ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -633,11 +713,11 @@ fn run_supervised(
 
     let child = cmd
         .spawn()
-        .map_err(|e| format!("komut baslatilamadi ({}): {e}", resolved.display()))?;
+        .map_err(|e| format!("failed to spawn ({}): {e}", resolved.display()))?;
     let child_pid =
-        i32::try_from(child.id()).map_err(|_| "child pid i32 sinir disi".to_owned())?;
+        i32::try_from(child.id()).map_err(|_| "child pid out of i32 range".to_owned())?;
     if child_pid <= 1 {
-        return Err(format!("gecersiz child pid: {child_pid}"));
+        return Err(format!("invalid child pid: {child_pid}"));
     }
 
     let child_pidfd = match pidfd_open(child_pid) {
@@ -645,7 +725,7 @@ fn run_supervised(
         Err(e) => {
             let _ = killpg(Pid::from_raw(child_pid), Signal::SIGKILL);
             let _ = waitpid_retry(Pid::from_raw(child_pid));
-            return Err(format!("child pidfd_open({child_pid}) hatasi: {e}"));
+            return Err(format!("child pidfd_open({child_pid}) failed: {e}"));
         }
     };
 
@@ -661,7 +741,7 @@ fn run_supervised(
             Err(Errno::EINTR) => continue,
             Err(e) => {
                 let _ = terminate_pgrp_and_reap(child_pid, &child_pidfd);
-                return Err(format!("poll hatasi: {e}"));
+                return Err(format!("poll failed: {e}"));
             }
         }
 
@@ -671,7 +751,7 @@ fn run_supervised(
 
         if child_rev.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) {
             let status = waitpid_retry(Pid::from_raw(child_pid))
-                .map_err(|e| format!("waitpid hatasi: {e}"))?;
+                .map_err(|e| format!("waitpid failed: {e}"))?;
             return Ok(status_to_exit_code(status));
         }
 
@@ -740,6 +820,13 @@ mod tests {
         assert!(parse_env_object(br#"{"NONSTR":123}"#).is_err());
         assert!(parse_env_object(br#"{"SPLIT_WATCH_PID":"1"}"#).is_err());
         assert!(parse_env_object(br#"{"SPLIT_WATCH_PID":"0123"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_proc_status_uid_line() {
+        let sample = "Name:\tgamescope\nUmask:\t0022\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_proc_status_uids(sample), Some((1000, 1000)));
+        assert_eq!(parse_proc_status_uids("Name:\tinit\n"), None);
     }
 
     #[test]

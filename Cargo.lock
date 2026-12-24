@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "split-backdrop"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
  "nix 0.32.0",
  "smithay-client-toolkit",
@@ -3051,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "split-cli"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
  "serde_json",
  "split-core",
@@ -3060,18 +3060,20 @@ dependencies = [
 
 [[package]]
 name = "split-core"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
  "crc32fast",
  "evdev",
  "flate2",
  "goblin",
+ "libc",
  "nix 0.32.0",
  "proptest",
  "quick-xml 0.42.0",
  "regex",
  "reqwest",
  "rusqlite",
+ "rustix",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -3087,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "split-gui"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -3104,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "split-net"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
  "libc",
  "nix 0.32.0",
@@ -3114,8 +3116,10 @@ dependencies = [
 
 [[package]]
 name = "split-net-shim"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
+ "libc",
+ "rustix",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -3123,25 +3127,26 @@ dependencies = [
 
 [[package]]
 name = "split-padfwd"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "split-rtc"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
  "serde",
  "serde_json",
  "split-core",
  "subtle",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
 name = "split-scan"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
  "goblin",
  "serde",
@@ -3152,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "split-tui"
-version = "3.4.7"
+version = "3.4.8"
 dependencies = [
  "crossterm",
  "ratatui",

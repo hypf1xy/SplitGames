@@ -1,8 +1,8 @@
 //! Multicall CLI binary (`splitgames`): dispatches by argv[0] basename or subcommand.
 
 use split_core::{
-    add, audio, backup, chord, deps, emu_cfg, handler, modpack, recipe, register, remote, remove,
-    run, steam_shortcut, stop, tile, upgrade, virtual_pad, wrap,
+    add, audio, backup, chord, deps, emu_cfg, handler, modpack, ns, recipe, register, remote,
+    remove, run, steam_shortcut, stop, tile, upgrade, virtual_pad, wrap,
 };
 use std::process::ExitCode;
 
@@ -10,7 +10,7 @@ fn print_usage() {
     println!(
         "SplitGames CLI (multicall binary) v{}\n\
          Usage:\n\
-           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|stream|remote|backup|pad|scan> [args...]\n\
+           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|doctor|stream|remote|backup|pad|scan> [args...]\n\
          Or invoke via symlink named split-<tool>.",
         env!("CARGO_PKG_VERSION")
     );
@@ -89,6 +89,7 @@ fn main() -> ExitCode {
         "split-modpack" => modpack::cli_main(&rest),
         "split-recipe" => recipe::cli_main(&rest),
         "split-deps" => deps::cli_main(&rest),
+        "split-doctor" => run::doctor_cli_main(&rest),
         "split-stream" => remote::stream_cli_main(&rest),
         "split-remote" => remote::remote_cli_main(&rest),
         "split-backup" => backup::cli_main(&rest),
@@ -111,11 +112,13 @@ fn main() -> ExitCode {
             Some("modpack" | "split-modpack") => modpack::cli_main(&rest[1..]),
             Some("recipe" | "split-recipe") => recipe::cli_main(&rest[1..]),
             Some("deps" | "split-deps") => deps::cli_main(&rest[1..]),
+            Some("doctor" | "split-doctor") => run::doctor_cli_main(&rest[1..]),
             Some("stream" | "split-stream") => remote::stream_cli_main(&rest[1..]),
             Some("remote" | "split-remote") => remote::remote_cli_main(&rest[1..]),
             Some("backup" | "split-backup") => backup::cli_main(&rest[1..]),
             Some("pad" | "split-pad") => virtual_pad::cli_main(&rest[1..]),
             Some("scan" | "split-scan") => scan_cli_main(&rest[1..]),
+            Some("__ns-helper") => ns::inner::cli_main(&rest[1..]),
             Some("-h" | "--help" | "help") => {
                 print_usage();
                 0
