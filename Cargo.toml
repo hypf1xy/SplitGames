@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.4.8"
+version = "3.4.9"
 edition = "2024"
 license = "MIT"
 
@@ -57,3 +57,9 @@ evdev = "0.13.2"
 
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 split-core = { path = "crates/split-core" }
+
+[profile.release-lto]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

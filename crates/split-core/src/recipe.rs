@@ -197,6 +197,23 @@ fn import_recipe(hdir: &Path, src: &Path, slug: &str, keep_hooks: bool) -> Resul
     } else {
         None
     };
+    // Preserve existing handlers/<slug>/ assets when importing a metadata-only recipe ZIP.
+    let has_assets = fs::read_dir(&root)
+        .ok()
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let nm = e.file_name().to_string_lossy().to_ascii_lowercase();
+                !matches!(nm.as_str(), "recipe.json" | "handler.json" | "game_template.json")
+            })
+        })
+        .unwrap_or(false);
+    if !has_assets {
+        if let Some(txt) = sanitized_json {
+            write_atomic(&out_json, txt.as_bytes(), 0o644).map_err(|e| e.to_string())?;
+        }
+        println!("[split-recipe] Imported metadata-only recipe -> {}", out_json.display());
+        return Ok(());
+    }
     let assets_dst = hdir.join(slug);
     let mut had_existing_dir = false;
     if let Ok(meta) = fs::symlink_metadata(&assets_dst) {
@@ -287,6 +304,9 @@ fn export_recipe(base: &Path, hdir: &Path, slug: &str, out_zip: &Path) -> Result
                 "host_binds",
                 "host_ro_binds",
                 "profiles",
+                "args",
+                "audio_master",
+                "audio_sinks",
             ] {
                 gd.remove(priv_k);
             }

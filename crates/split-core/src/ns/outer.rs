@@ -12,7 +12,7 @@ use super::pidfd::PidFD;
 use super::proto::{MountSpec, RpcError, RpcMessage, RpcSocket};
 use crate::sysutil::{list_proc_pids, which};
 use rustix::fd::{AsRawFd, BorrowedFd, OwnedFd};
-use rustix::fs::{Mode, OFlags, openat};
+use rustix::fs::{Mode, OFlags, SealFlags, fcntl_add_seals, memfd_create, MemfdFlags, openat};
 use rustix::process::Signal;
 use std::fs::{self, File};
 use std::io::Write;
@@ -71,6 +71,7 @@ fn find_ns_helper_binary() -> Result<(PathBuf, Vec<String>), String> {
     Err("could not locate splitgames binary for __ns-helper".to_owned())
 }
 
+#[allow(dead_code)]
 fn clear_cloexec(fd: BorrowedFd<'_>) -> Result<(), String> {
     let raw = fd.as_raw_fd();
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
@@ -114,22 +115,43 @@ impl RemoteNamespace {
 
         let cfg_bytes = serde_json::to_vec(&cfg_owned_copy)
             .map_err(|e| format!("serialize InnerLaunchConfig failed: {e}"))?;
-        let mut cfg_file = tempfile::Builder::new()
-            .prefix("sg_nscfg_")
-            .tempfile()
-            .map_err(|e| format!("create inner config tempfile failed: {e}"))?;
-        cfg_file
-            .write_all(&cfg_bytes)
-            .map_err(|e| format!("write inner config tempfile failed: {e}"))?;
-        use std::io::Seek;
-        cfg_file
-            .as_file_mut()
-            .seek(std::io::SeekFrom::Start(0))
-            .map_err(|e| format!("seek inner config tempfile failed: {e}"))?;
+        let cfg_owned: OwnedFd = match memfd_create(
+            c"sg_nscfg",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        ) {
+            Ok(mfd) => {
+                let mut mf = File::from(mfd);
+                mf.write_all(&cfg_bytes)
+                    .map_err(|e| format!("write inner config memfd failed: {e}"))?;
+                use std::io::Seek;
+                mf.seek(std::io::SeekFrom::Start(0))
+                    .map_err(|e| format!("seek inner config memfd failed: {e}"))?;
+                let owned: OwnedFd = mf.into();
+                let _ = fcntl_add_seals(
+                    &owned,
+                    SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
+                );
+                owned
+            }
+            Err(_) => {
+                let mut cfg_file = tempfile::Builder::new()
+                    .prefix("sg_nscfg_")
+                    .tempfile()
+                    .map_err(|e| format!("create inner config tempfile failed: {e}"))?;
+                cfg_file
+                    .write_all(&cfg_bytes)
+                    .map_err(|e| format!("write inner config tempfile failed: {e}"))?;
+                use std::io::Seek;
+                cfg_file
+                    .as_file_mut()
+                    .seek(std::io::SeekFrom::Start(0))
+                    .map_err(|e| format!("seek inner config tempfile failed: {e}"))?;
+                cfg_file.into_file().into()
+            }
+        };
 
         let inner_rpc_owned = inner_rpc.into_owned_fd();
         let inner_rpc_raw = inner_rpc_owned.as_raw_fd();
-        let cfg_owned: OwnedFd = cfg_file.into_file().into();
         let cfg_raw = cfg_owned.as_raw_fd();
 
         let mut cmd = Command::new(&bin);
@@ -144,14 +166,13 @@ impl RemoteNamespace {
             cmd.pre_exec(move || {
                 // Keep only rpc & cfg descriptors open across execve.
                 let f1 = libc::fcntl(inner_rpc_raw, libc::F_GETFD);
-                if f1 >= 0 {
-                    let _ = libc::fcntl(inner_rpc_raw, libc::F_SETFD, f1 & !libc::FD_CLOEXEC);
+                if f1 < 0 || libc::fcntl(inner_rpc_raw, libc::F_SETFD, f1 & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
                 let f2 = libc::fcntl(cfg_raw, libc::F_GETFD);
-                if f2 >= 0 {
-                    let _ = libc::fcntl(cfg_raw, libc::F_SETFD, f2 & !libc::FD_CLOEXEC);
+                if f2 < 0 || libc::fcntl(cfg_raw, libc::F_SETFD, f2 & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                let _ = clear_cloexec;
                 Ok(())
             });
         }
@@ -178,6 +199,16 @@ impl RemoteNamespace {
                 Err(format!("namespace helper launch failed ({code}): {message}"))
             }
             RpcMessage::Started { pid, userns_fd, .. } => {
+                struct ChildGuard<'a>(&'a mut Child, bool);
+                impl Drop for ChildGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.1 {
+                            let _ = self.0.kill();
+                            let _ = self.0.wait();
+                        }
+                    }
+                }
+                let mut guard = ChildGuard(&mut helper_child, false);
                 let ns_owned = fds
                     .into_iter()
                     .nth(userns_fd)
@@ -188,6 +219,8 @@ impl RemoteNamespace {
                     .map_err(|e| format!("fstat userns_fd failed: {e}"))?;
                 let userns_id = (meta.dev(), meta.ino());
                 let inner_pidfd = PidFD::open(pid).ok();
+                guard.1 = true;
+                drop(guard);
                 Ok(Self {
                     rpc: outer_rpc,
                     helper_child,
@@ -258,6 +291,7 @@ impl RemoteNamespace {
     }
 
     pub fn bind_device(&self, dev_path: &Path) -> Result<(), String> {
+        super::inner::validate_live_dev_path(dev_path)?;
         let dev_fd = openat(
             rustix::fs::CWD,
             dev_path,
@@ -265,6 +299,11 @@ impl RemoteNamespace {
             Mode::empty(),
         )
         .map_err(|e| format!("open {} failed: {e}", dev_path.display()))?;
+        let st = rustix::fs::fstat(&dev_fd)
+            .map_err(|e| format!("fstat {} failed: {e}", dev_path.display()))?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
+            return Err(format!("refusing non-char device node: {}", dev_path.display()));
+        }
         use rustix::fd::AsFd;
         self.rpc
             .send(
@@ -327,13 +366,29 @@ impl RemoteNamespace {
             };
         }
 
-        if let Some(ref pfd) = self.helper_pidfd
-            && !matches!(pfd.poll_exit(i32::try_from(bounded + 300).unwrap_or(6300)), Ok(true))
-        {
-            if let Some(ref child_pfd) = self.inner_pidfd {
-                let _ = child_pfd.send_signal(Signal::KILL);
+        if let Some(ref pfd) = self.helper_pidfd {
+            if !matches!(pfd.poll_exit(i32::try_from(bounded + 300).unwrap_or(6300)), Ok(true)) {
+                if let Some(ref child_pfd) = self.inner_pidfd {
+                    let _ = child_pfd.send_signal(Signal::KILL);
+                }
+                let _ = pfd.send_signal(Signal::KILL);
             }
-            let _ = pfd.send_signal(Signal::KILL);
+        } else {
+            let dl = std::time::Instant::now() + std::time::Duration::from_millis(bounded + 300);
+            let mut exited = false;
+            while std::time::Instant::now() < dl {
+                if matches!(self.helper_child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !exited {
+                if let Some(ref child_pfd) = self.inner_pidfd {
+                    let _ = child_pfd.send_signal(Signal::KILL);
+                }
+                let _ = self.helper_child.kill();
+            }
         }
         self.wait()
     }

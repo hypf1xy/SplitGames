@@ -139,30 +139,33 @@ case "$CMD" in
       ip -n "split-p$i" route replace 224.0.0.0/4 dev "sp$i" 2>/dev/null || true
       ip netns exec "split-p$i" sysctl -q -w net.ipv4.conf.lo.route_localnet=1
       ip netns exec "split-p$i" sysctl -q -w net.ipv4.conf.all.route_localnet=1
-      if command -v iptables >/dev/null 2>&1; then
-        for k in 1 2 3 4; do
-          if ! ip netns exec "split-p$i" iptables -A INPUT -i lo -d "127.0.0.1$k" -j DROP 2>/dev/null; then
-            echo "UYARI: split-p$i iptables lo 127.0.0.1$k DROP eklenemedi." >&2
-          fi
-        done
+      if ! command -v iptables >/dev/null 2>&1; then
+        echo "HATA: iptables bulunamadi; guvenli izolasyon kurulamadi." >&2
+        exit 1
       fi
+      for k in 1 2 3 4; do
+        if ! ip netns exec "split-p$i" iptables -A INPUT -i lo -d "127.0.0.1$k" -j DROP 2>/dev/null; then
+          echo "HATA: split-p$i iptables lo 127.0.0.1$k DROP eklenemedi." >&2
+          exit 1
+        fi
+      done
     done
 
-    if command -v iptables >/dev/null 2>&1; then
-      iptables -N SPLIT_ISO_IN 2>/dev/null || iptables -F SPLIT_ISO_IN
-      iptables -A SPLIT_ISO_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-      iptables -A SPLIT_ISO_IN -j DROP
-      while iptables -D INPUT -i br-split -j SPLIT_ISO_IN 2>/dev/null; do :; done
-      iptables -I INPUT 1 -i br-split -j SPLIT_ISO_IN
-
-      iptables -N SPLIT_ISO_FWD 2>/dev/null || iptables -F SPLIT_ISO_FWD
-      iptables -A SPLIT_ISO_FWD -o br-split -j ACCEPT
-      iptables -A SPLIT_ISO_FWD -j DROP
-      while iptables -D FORWARD -i br-split -j SPLIT_ISO_FWD 2>/dev/null; do :; done
-      iptables -I FORWARD 1 -i br-split -j SPLIT_ISO_FWD
-    else
-      echo "UYARI: iptables bulunamadi; br-split host/dis-ag izolasyonu atlandi." >&2
+    if ! command -v iptables >/dev/null 2>&1; then
+      echo "HATA: iptables bulunamadi; br-split host/dis-ag izolasyonu kurulamadi." >&2
+      exit 1
     fi
+    iptables -N SPLIT_ISO_IN 2>/dev/null || iptables -F SPLIT_ISO_IN
+    iptables -A SPLIT_ISO_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    iptables -A SPLIT_ISO_IN -j DROP
+    while iptables -D INPUT -i br-split -j SPLIT_ISO_IN 2>/dev/null; do :; done
+    iptables -I INPUT 1 -i br-split -j SPLIT_ISO_IN
+
+    iptables -N SPLIT_ISO_FWD 2>/dev/null || iptables -F SPLIT_ISO_FWD
+    iptables -A SPLIT_ISO_FWD -o br-split -j ACCEPT
+    iptables -A SPLIT_ISO_FWD -j DROP
+    while iptables -D FORWARD -i br-split -j SPLIT_ISO_FWD 2>/dev/null; do :; done
+    iptables -I FORWARD 1 -i br-split -j SPLIT_ISO_FWD
 
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
       if ! ufw status 2>/dev/null | grep -q "ALLOW FWD.*on br-split"; then

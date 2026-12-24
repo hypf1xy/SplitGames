@@ -57,6 +57,7 @@ MULTICALL_LINKS=(
   split-modpack
   split-recipe
   split-deps
+  split-doctor
   split-stream
   split-remote
   split-backup

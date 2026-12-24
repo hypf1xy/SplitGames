@@ -1,6 +1,6 @@
 # Maintainer: hypf1xy
 pkgname=splitgames-git
-pkgver=3.4.8.r0.g0000000
+pkgver=3.4.9.r0.g0000000
 pkgrel=1
 pkgdesc="Split-screen game launcher for Linux Wayland (Rust + CXX-Qt / Qt Quick + TUI)"
 arch=('x86_64')
@@ -19,6 +19,7 @@ makedepends=(
   'cargo'
   'cmake'
   'git'
+  'lld'
   'pkgconf'
 )
 optdepends=(
@@ -62,8 +63,12 @@ check() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   cargo test --frozen -p split-core --lib
-  cargo test --frozen -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-gui
-  QT_QPA_PLATFORM=offscreen ./target/release/split-gui --smoke
+  cargo test --frozen -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-backdrop -p split-tui -p split-gui
+  local rt
+  rt="$(mktemp -d)"
+  chmod 700 "$rt"
+  XDG_RUNTIME_DIR="$rt" QT_QPA_PLATFORM=offscreen ./target/release/split-gui --smoke
+  rm -rf "$rt"
 }
 
 package() {
@@ -78,7 +83,7 @@ package() {
     split-run split-wrap split-tile split-stop split-audio split-chord \
     split-add split-register split-remove split-upgrade split-handler \
     split-handler.py split-steam-shortcut split-emu-cfg split-modpack \
-    split-recipe split-deps split-stream split-remote split-backup split-pad split-scan; do
+    split-recipe split-deps split-doctor split-stream split-remote split-backup split-pad split-scan; do
     ln -s splitgames "$pkgdir/usr/bin/$link"
   done
 
@@ -100,8 +105,12 @@ package() {
   install -Dm644 system/etc/sudoers.d/split-net.example \
     "$pkgdir/usr/share/doc/splitgames/split-net.sudoers.example"
   if [ -d system/etc/systemd/system ]; then
-    install -Dm644 system/etc/systemd/system/* \
+    install -Dm644 system/etc/systemd/system/*.service \
       -t "$pkgdir/usr/share/doc/splitgames/systemd/"
+    if [ -d system/etc/systemd/system/split-lan-relay.service.d ]; then
+      install -Dm644 system/etc/systemd/system/split-lan-relay.service.d/*.conf \
+        -t "$pkgdir/usr/share/doc/splitgames/systemd/split-lan-relay.service.d/"
+    fi
   fi
   install -Dm644 README.md "$pkgdir/usr/share/doc/splitgames/README.md"
   install -Dm644 SECURITY.md "$pkgdir/usr/share/doc/splitgames/SECURITY.md"

@@ -1994,9 +1994,10 @@ pub fn cli_main(args: &[String]) -> i32 {
                 .cloned()
                 .unwrap_or_default();
             let mut ex = g_str(&gsec, "exe", "");
-            let mut hw = g_bool(&gsec, "working_dir", false);
+            let wd = g_str(&gsec, "working_dir", "");
+            let mut hw = !wd.trim().is_empty();
             let mut gr = if hw {
-                PathBuf::from(g_str(&gsec, "working_dir", ""))
+                PathBuf::from(wd.trim())
             } else {
                 Path::new(&ex).parent().unwrap_or(Path::new("")).to_path_buf()
             };

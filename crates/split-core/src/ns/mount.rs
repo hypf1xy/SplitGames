@@ -199,6 +199,7 @@ pub fn probe_dir_supports_kernel_overlay(dir: &Path) -> Result<bool, String> {
 }
 
 fn ensure_0700_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -206,6 +207,12 @@ fn ensure_0700_dir(path: &Path) -> Result<(), String> {
         return Err(format!("Refusing symlink overlay dir: {}", path.display()));
     }
     fs::create_dir_all(path).map_err(|e| format!("create_dir_all({}): {e}", path.display()))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("stat({}): {e}", path.display()))?;
+    let uid = unsafe { libc::getuid() };
+    if !meta.file_type().is_dir() || meta.uid() != uid {
+        return Err(format!("Refusing non-owned or non-dir overlay path: {}", path.display()));
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod 0700({}): {e}", path.display()))?;
     Ok(())
@@ -339,7 +346,7 @@ pub fn mount_smart_overlay(
         );
     }
 
-    let fuse_out = Command::new("fuse-overlayfs")
+    let mut fuse_child = Command::new("fuse-overlayfs")
         .args([
             "-f",
             "-o",
@@ -354,25 +361,59 @@ pub fn mount_smart_overlay(
         .arg(&intermediate)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn fuse-overlayfs failed: {e}"))?;
-    cleanup.push(CleanupAction::TerminateChild(fuse_out));
 
-    // Wait briefly for FUSE mountpoint dev change before binding.
-    let before_dev = statfs(&intermediate).map(|s| s.f_type).ok();
+    // Wait briefly for FUSE mountpoint st_dev change and verify FUSE_SUPER_MAGIC.
+    use std::os::unix::fs::MetadataExt;
+    let before_dev = fs::metadata(&intermediate).map(|m| m.dev()).ok();
+    let mut mounted = false;
     for _ in 0..40 {
-        if let Ok(st) = statfs(&intermediate)
-            && Some(st.f_type) != before_dev
+        if let Ok(Some(st)) = fuse_child.try_wait() {
+            let mut err_txt = String::new();
+            if let Some(mut se) = fuse_child.stderr.take() {
+                use std::io::Read;
+                let _ = se.read_to_string(&mut err_txt);
+            }
+            return Err(format!(
+                "fuse-overlayfs exited early ({st}): {}",
+                err_txt.trim()
+            ));
+        }
+        if let Ok(m) = fs::metadata(&intermediate)
+            && Some(m.dev()) != before_dev
+            && let Ok(sfs) = statfs(&intermediate)
+            && sfs.f_type == FUSE_SUPER_MAGIC
         {
+            mounted = true;
             break;
         }
         thread::sleep(Duration::from_millis(25));
     }
+    if !mounted {
+        let _ = fuse_child.kill();
+        let _ = fuse_child.wait();
+        let mut err_txt = String::new();
+        if let Some(mut se) = fuse_child.stderr.take() {
+            use std::io::Read;
+            let _ = se.read_to_string(&mut err_txt);
+        }
+        return Err(format!(
+            "fuse-overlayfs did not mount onto {} in time: {}",
+            intermediate.display(),
+            err_txt.trim()
+        ));
+    }
+    cleanup.push(CleanupAction::TerminateChild(fuse_child));
 
     cleanup.push_unmount(intermediate.clone());
     mount_bind(&intermediate, target)
         .map_err(|e| format!("bind fuse-overlayfs->{} failed: {e}", target.display()))?;
+    let _ = mount_change(
+        target,
+        MountPropagationFlags::SILENT | MountPropagationFlags::PRIVATE,
+    );
     cleanup.push_unmount(target.to_path_buf());
     Ok(OverlayMountOutcome {
         driver: OverlayDriver::FuseOverlayfs,

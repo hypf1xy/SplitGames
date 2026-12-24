@@ -2391,6 +2391,8 @@ impl qobject::SplitApp {
             Ok(()) => {
                 let _ = std::process::Command::new("kbuildsycoca6")
                     .arg("--noincremental")
+                    .env_clear()
+                    .envs(split_core::status::clean_env())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status();
@@ -2627,13 +2629,42 @@ impl qobject::SplitApp {
             .unwrap_or_default();
         let check_env_key = |k: &str| -> bool {
             const BLOCKED_PREFIXES: &[&str] = &[
-                "LD_", "PYTHON", "BASH_", "PERL", "RUBY", "NODE_OPTIONS",
-                "JAVA_TOOL_OPTIONS", "SPLIT_GAMESCOPE_BIN", "SPLIT_BWRAP_BIN", "SPLIT_NETEXEC",
+                "LD_",
+                "PYTHON",
+                "BASH_",
+                "PERL",
+                "RUBY",
+                "NODE_OPTIONS",
+                "JAVA_TOOL_OPTIONS",
+                "SPLIT_",
+                "QT_",
+                "GTK_",
+                "VK_",
+                "PROTON",
+                "WINE",
+                "__EGL_",
             ];
             const BLOCKED_KEYS: &[&str] = &[
-                "PATH", "ENV", "IFS", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-                "XDG_RUNTIME_DIR", "SHELL", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
-                "GCONV_PATH", "ZDOTDIR", "SPLIT_BIN_DIR", "SPLIT_GOLDBERG_DIR",
+                "PATH",
+                "ENV",
+                "IFS",
+                "HOME",
+                "TMPDIR",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_RUNTIME_DIR",
+                "SHELL",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XAUTHORITY",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "MANGOHUD_CONFIGFILE",
+                "APPIMAGE_EXTRACT_AND_RUN",
+                "OPENSSL_CONF",
+                "DOTNET_STARTUP_HOOKS",
+                "GLIBC_TUNABLES",
+                "GCONV_PATH",
+                "ZDOTDIR",
             ];
             !k.is_empty()
                 && !k.starts_with(|c: char| c.is_ascii_digit())

@@ -222,9 +222,26 @@ fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
 }
 
 fn session_alive(cfg: &Config) -> bool {
-    fs::read_to_string(&cfg.session_file)
-        .map(|s| s.trim() == cfg.sid)
-        .unwrap_or(false)
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(meta) = fs::symlink_metadata(&cfg.session_file) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 256 {
+        return false;
+    }
+    let Ok(mut f) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
+        .open(&cfg.session_file)
+    else {
+        return false;
+    };
+    let mut s = String::new();
+    if f.read_to_string(&mut s).is_err() {
+        return false;
+    }
+    s.trim() == cfg.sid
 }
 
 fn signal_ready_fd(ready_fd: &mut Option<i32>) {

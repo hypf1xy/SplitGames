@@ -220,12 +220,12 @@ if errors:
 print(f"OK: Audited {len(targets)} ELF/plugin file(s); zero missing or leaked Qt6/KF6/Kirigami/ICU libs.")
 AUDIT
 
-# 6) 22 multicall symlink
+# 6) 23 multicall symlink
 MULTICALL_LINKS=(
   split-run split-wrap split-tile split-stop split-audio split-chord
   split-add split-register split-remove split-upgrade split-handler
   split-handler.py split-steam-shortcut split-emu-cfg split-modpack
-  split-recipe split-deps split-stream split-remote split-backup split-pad split-scan
+  split-recipe split-deps split-doctor split-stream split-remote split-backup split-pad split-scan
 )
 for link in "${MULTICALL_LINKS[@]}"; do
   ln -sfn splitgames "$APPDIR/usr/bin/$link"

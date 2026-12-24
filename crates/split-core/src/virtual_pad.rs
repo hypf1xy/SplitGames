@@ -426,9 +426,26 @@ fn open_matching_physical(
     own_nodes: &[PathBuf],
 ) -> Option<(PathBuf, Device, HardwareFingerprint)> {
     if let Some(ev_path) = target_event {
-        if let Ok(dev) = Device::open(ev_path) {
-            let fp = HardwareFingerprint::from_device(&dev);
-            return Some((ev_path.to_path_buf(), dev, fp));
+        let ev_s = ev_path.to_string_lossy();
+        if crate::validate::valid_evdev_path(&ev_s)
+            && !fs::symlink_metadata(ev_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+        {
+            let canon = fs::canonicalize(ev_path).unwrap_or_else(|_| ev_path.to_path_buf());
+            if !own_nodes.contains(&canon)
+                && let Ok(dev) = Device::open(ev_path)
+            {
+                let fp = HardwareFingerprint::from_device(&dev);
+                if is_real_gamepad(&fp.metadata) {
+                    return Some((ev_path.to_path_buf(), dev, fp));
+                }
+                eprintln!(
+                    "[split-pad] WARN: refusing non-gamepad device {}: {}",
+                    ev_path.display(),
+                    fp.metadata.name
+                );
+            }
         }
         // Only fall back to fingerprint matching after initial attach was lost.
         preferred_fp?;

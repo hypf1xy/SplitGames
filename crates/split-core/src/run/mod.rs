@@ -101,9 +101,13 @@ fn configure_shader_cache(
         target_list.push(mesa_s);
     }
     if ro_secondary {
+        // Real Mesa RO fossilize cache variables (replaces nonexistent MESA_SHADER_CACHE_READ_ONLY_FOSSILIZE_DB).
         env_d
-            .entry("MESA_SHADER_CACHE_READ_ONLY_FOSSILIZE_DB")
+            .entry("MESA_DISK_CACHE_SINGLE_FILE")
             .or_insert_with(|| Value::String("1".into()));
+        env_d
+            .entry("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS")
+            .or_insert_with(|| Value::String("steamapp_pipeline_cache".into()));
     }
     if !ctx.native {
         let dxvk_s = dxvk_dir.to_string_lossy().into_owned();
@@ -115,6 +119,92 @@ fn configure_shader_cache(
             target_list.push(dxvk_s);
         }
     }
+}
+
+fn compute_smt_aware_cpulist(players: usize, slot_idx: usize, ncpu: usize) -> Option<String> {
+    if players == 0 || slot_idx >= players || ncpu < players * 2 {
+        return None;
+    }
+    // Group logical CPUs by (L3 cache id, canonical sibling group) so SMT siblings stay together
+    // and different players get distinct physical cores whenever topology is readable.
+    let mut groups: std::collections::BTreeMap<(usize, Vec<usize>), Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut seen_any_topo = false;
+    for cpu in 0..ncpu {
+        let sib_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        let l3_path = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3/id");
+        let siblings = fs::read_to_string(&sib_path)
+            .ok()
+            .map(|s| parse_cpu_list(s.trim()))
+            .filter(|v| !v.is_empty());
+        let l3 = fs::read_to_string(&l3_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if let Some(mut sibs) = siblings {
+            seen_any_topo = true;
+            sibs.sort_unstable();
+            sibs.dedup();
+            groups.entry((l3, sibs)).or_default().push(cpu);
+        } else {
+            groups.entry((0, vec![cpu])).or_default().push(cpu);
+        }
+    }
+    if !seen_any_topo || groups.len() < players {
+        let chunk = ncpu / players;
+        let c0 = slot_idx * chunk;
+        let c1 = if slot_idx == players - 1 {
+            ncpu - 1
+        } else {
+            c0 + chunk - 1
+        };
+        return Some(format!("{c0}-{c1}"));
+    }
+    let core_groups: Vec<Vec<usize>> = groups.into_values().collect();
+    let gcount = core_groups.len();
+    let chunk = gcount / players;
+    let g0 = slot_idx * chunk;
+    let g1 = if slot_idx == players - 1 {
+        gcount
+    } else {
+        g0 + chunk
+    };
+    let mut cpus: Vec<usize> = core_groups[g0..g1]
+        .iter()
+        .flat_map(|g| g.iter().copied())
+        .collect();
+    cpus.sort_unstable();
+    cpus.dedup();
+    if cpus.is_empty() {
+        None
+    } else {
+        Some(
+            cpus.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+    }
+}
+
+fn parse_cpu_list(raw: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>())
+                && lo <= hi
+            {
+                out.extend(lo..=hi);
+            }
+        } else if let Ok(v) = p.parse::<usize>() {
+            out.push(v);
+        }
+    }
+    out
 }
 
 fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
@@ -934,7 +1024,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                     };
                     env_d.insert("GAMEID".into(), Value::String(gid));
                 }
-                if use_netns {
+                if use_netns || slot > 1 {
                     env_d.insert("UMU_RUNTIME_UPDATE".into(), Value::String("0".into()));
                     env_d
                         .entry("UMU_HTTP_TIMEOUT")
@@ -1397,15 +1487,9 @@ pub fn cli_main(args: &[String]) -> i32 {
             if cfg_str(&cfg, "cpu_affinity") == "auto"
                 && ncpu >= players * 2
                 && which("taskset").is_some()
+                && let Some(cpulist) = compute_smt_aware_cpulist(players, i, ncpu)
             {
-                let chunk = ncpu / players;
-                let c0 = i * chunk;
-                let c1 = if i == players - 1 {
-                    ncpu - 1
-                } else {
-                    c0 + chunk - 1
-                };
-                res_pref.extend(["taskset".into(), "-c".into(), format!("{c0}-{c1}")]);
+                res_pref.extend(["taskset".into(), "-c".into(), cpulist]);
             }
             if let Some(nice_v) = cfg.get("nice").and_then(Value::as_i64)
                 && (1..=19).contains(&nice_v)
@@ -1640,8 +1724,6 @@ pub fn cli_main(args: &[String]) -> i32 {
         let _ = tile::cli_main(&build_tile_args(&gs_pids));
     }
 
-    drop(flock_guard);
-
     let b_div = cfg_i64(&cfg, "divider_px", 0);
     if (cfg_bool(&cfg, "black_backdrop", false) || b_div > 0) && use_gs && backdrop_bin.is_file() {
         use std::os::fd::AsRawFd;
@@ -1750,6 +1832,7 @@ pub fn cli_main(args: &[String]) -> i32 {
     }
 
     if wait_mode {
+        drop(flock_guard);
         TERM_REQUESTED.store(false, Ordering::SeqCst);
         let sa = SigAction::new(
             SigHandler::Handler(handle_wait_sig),
@@ -1794,7 +1877,13 @@ pub fn cli_main(args: &[String]) -> i32 {
                 .stdout(Stdio::from(rf))
                 .stderr(Stdio::from(rf_err));
             let _ = spawn_detached(&mut rcmd);
+        } else {
+            eprintln!(
+                "  [WARN] Cannot open reaper log {}; --reaper was NOT started.",
+                rlog_fp.display()
+            );
         }
+        drop(flock_guard);
         println!(
             "[split-run] Ready! KWin, mounts, and processes will clean up automatically on exit. (Logs: {}/{slug}.*.log)",
             sdir.display()
@@ -1901,9 +1990,14 @@ mod tests {
         assert_eq!(h_ro2.len(), 2);
         assert!(h_rw2.is_empty());
         assert_eq!(
-            env2.get("MESA_SHADER_CACHE_READ_ONLY_FOSSILIZE_DB")
+            env2.get("MESA_DISK_CACHE_SINGLE_FILE")
                 .and_then(Value::as_str),
             Some("1")
+        );
+        assert_eq!(
+            env2.get("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS")
+                .and_then(Value::as_str),
+            Some("steamapp_pipeline_cache")
         );
 
         let mut dis_cfg = Map::new();

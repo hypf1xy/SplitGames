@@ -184,17 +184,26 @@ pub fn ensure_mountpoint_in_root(
         match openat(
             parent_fd.as_fd(),
             file_name,
-            OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::WRONLY
+                | OFlags::NONBLOCK
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC,
             Mode::from_bits_truncate(0o600),
         ) {
             Ok(_) => Ok(()),
             Err(rustix::io::Errno::EXIST) => {
-                let _ = openat(
+                let fd = openat(
                     parent_fd.as_fd(),
                     file_name,
                     OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 )?;
+                let st = rustix::fs::fstat(fd.as_fd()).map_err(io::Error::from)?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
                 Ok(())
             }
             Err(e) => Err(io::Error::from(e)),

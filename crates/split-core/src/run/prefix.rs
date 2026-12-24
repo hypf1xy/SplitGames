@@ -69,6 +69,8 @@ fn write_ini_atomic(path: &Path, text: &str) -> Result<(), String> {
         .read(true)
         .write(true)
         .truncate(false)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .mode(0o600)
         .open(&lk)
         .map_err(|e| e.to_string())?;
     let _guard = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, e)| e.to_string())?;
@@ -83,13 +85,49 @@ pub(super) fn sync_user_ini(path: &Path, pname: &str, steamid: u64) -> Result<()
         );
         return write_ini_atomic(path, &body);
     }
+    if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!("Refusing symlink INI: {}", path.display()));
+    }
     let raw = match fs::read(path) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map_err(|e| format!("Refusing to overwrite non-UTF-8 {}: {e}", path.display()))?,
+        Ok(bytes) => {
+            if bytes.len() > 2 * 1024 * 1024 {
+                return Err(format!("Refusing oversized INI ({} bytes): {}", bytes.len(), path.display()));
+            }
+            String::from_utf8(bytes)
+                .map_err(|e| format!("Refusing to overwrite non-UTF-8 {}: {e}", path.display()))?
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
     };
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    // First pass: preserve any active valid account_steamid even if a commented line appears above it.
+    let mut existing_valid_id: Option<String> = None;
+    {
+        let mut scan_sec = String::new();
+        for ln in text.lines() {
+            let st = ln.trim();
+            if st.starts_with('[') && st.ends_with(']') {
+                scan_sec = st.to_ascii_lowercase();
+                continue;
+            }
+            if scan_sec == "[user::general]"
+                && !st.starts_with('#')
+                && !st.starts_with(';')
+                && let Some((k, v)) = st.split_once('=')
+                && k.trim().eq_ignore_ascii_case("account_steamid")
+            {
+                let cv = v.trim();
+                if is_valid_sid64_str(cv) {
+                    existing_valid_id = Some(cv.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    let target_id = existing_valid_id.unwrap_or_else(|| steamid.to_string());
     let mut out: Vec<String> = Vec::new();
     let mut sec = String::new();
     let mut saw_gen = false;
@@ -104,7 +142,7 @@ pub(super) fn sync_user_ini(path: &Path, pname: &str, steamid: u64) -> Result<()
                     set_nm = true;
                 }
                 if !set_id {
-                    out.push(format!("account_steamid={steamid}"));
+                    out.push(format!("account_steamid={target_id}"));
                     set_id = true;
                 }
             }
@@ -120,7 +158,7 @@ pub(super) fn sync_user_ini(path: &Path, pname: &str, steamid: u64) -> Result<()
                 .trim_start_matches(['#', ';'])
                 .trim()
                 .to_ascii_lowercase()
-                .replace(' ', "");
+                .replace([' ', '\t'], "");
             if low_c.starts_with("account_name=") {
                 if !set_nm {
                     out.push(format!("account_name={pname}"));
@@ -130,21 +168,7 @@ pub(super) fn sync_user_ini(path: &Path, pname: &str, steamid: u64) -> Result<()
             }
             if low_c.starts_with("account_steamid=") {
                 if !set_id {
-                    let mut keep_id = String::new();
-                    if !st.starts_with('#')
-                        && !st.starts_with(';')
-                        && let Some((_, v)) = st.split_once('=')
-                    {
-                        let cv = v.trim();
-                        if is_valid_sid64_str(cv) {
-                            keep_id = cv.to_string();
-                        }
-                    }
-                    if keep_id.is_empty() {
-                        out.push(format!("account_steamid={steamid}"));
-                    } else {
-                        out.push(format!("account_steamid={keep_id}"));
-                    }
+                    out.push(format!("account_steamid={target_id}"));
                     set_id = true;
                 }
                 continue;
@@ -157,7 +181,7 @@ pub(super) fn sync_user_ini(path: &Path, pname: &str, steamid: u64) -> Result<()
             out.push(format!("account_name={pname}"));
         }
         if !set_id {
-            out.push(format!("account_steamid={steamid}"));
+            out.push(format!("account_steamid={target_id}"));
         }
     }
     if !saw_gen {

@@ -211,10 +211,21 @@ fn token_matches_ct(got: &str, want: &str) -> bool {
 
 fn handle_preview_client(mut stream: TcpStream, token: &str, fps: u32) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut req_buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut req_buf) else {
-        return;
-    };
+    let mut n = 0usize;
+    while n < req_buf.len() {
+        match stream.read(&mut req_buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => {
+                n += k;
+                if req_buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
     if n == 0 {
         return;
     }
@@ -237,7 +248,7 @@ fn handle_preview_client(mut stream: TcpStream, token: &str, fps: u32) {
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
-    if path.starts_with("/stream") {
+    if path.split('?').next() == Some("/stream") {
         let src_mode = std::env::var("SPLIT_REMOTE_SOURCE").unwrap_or_else(|_| "auto".to_string());
         let pw_target =
             std::env::var("SPLIT_REMOTE_TARGET").unwrap_or_else(|_| "gamescope".to_string());
@@ -726,17 +737,29 @@ fn spawn_preview_capture(
     pw_target: &str,
     fps: u32,
 ) -> std::io::Result<std::process::Child> {
-    let use_pw = match src_mode.to_ascii_lowercase().as_str() {
+    let mode_low = src_mode.to_ascii_lowercase();
+    let use_pw = match mode_low.as_str() {
         "pipewire" => true,
         "x11" => false,
         _ => has_pipewire_capture() && pipewire_target_present(pw_target),
     };
-    if use_pw && let Ok(args) = build_pipewire_mjpeg_args(pw_target, fps) {
-        return Command::new("gst-launch-1.0")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+    if use_pw {
+        match build_pipewire_mjpeg_args(pw_target, fps) {
+            Ok(args) => {
+                return Command::new("gst-launch-1.0")
+                    .args(args)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            Err(e) if mode_low == "pipewire" => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("pipewire capture requested but unavailable: {e}"),
+                ));
+            }
+            Err(_) => {}
+        }
     }
     let disp = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
     Command::new("ffmpeg")

@@ -94,23 +94,29 @@ impl PidFD {
 
     /// Returns `Ok(true)` if the process has exited (`POLLIN` signaled on `pidfd`).
     pub fn poll_exit(&self, timeout_ms: i32) -> io::Result<bool> {
-        let ts = if timeout_ms < 0 {
+        let deadline = if timeout_ms < 0 {
             None
         } else {
             let ms = u64::try_from(timeout_ms).unwrap_or(0);
-            Some(Timespec {
-                tv_sec: (ms / 1000) as i64,
-                tv_nsec: ((ms % 1000) * 1_000_000) as i64,
-            })
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
         };
         loop {
+            let ts = deadline.map(|dl| {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                Timespec {
+                    tv_sec: rem.as_secs() as i64,
+                    tv_nsec: rem.subsec_nanos() as i64,
+                }
+            });
             let mut pfds = [PollFd::new(&self.fd, PollFlags::IN)];
             match poll(&mut pfds, ts.as_ref()) {
                 Ok(0) => return Ok(false),
                 Ok(_) => {
-                    return Ok(pfds[0]
-                        .revents()
-                        .contains(PollFlags::IN));
+                    let rev = pfds[0].revents();
+                    if rev.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    return Ok(rev.intersects(PollFlags::IN | PollFlags::HUP));
                 }
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(e) => return Err(io::Error::from(e)),
@@ -121,30 +127,40 @@ impl PidFD {
     /// Queries the child exit status safely across kernels:
     /// 1. Attempts `ioctl(PIDFD_GET_INFO)` (`Linux >= 6.15` exposes `PIDFD_INFO_EXIT`).
     /// 2. Explicitly checks `mask & PIDFD_INFO_EXIT != 0` so pre-6.15 kernels cannot fake exit 0.
-    /// 3. Falls back to nonblocking `waitid(P_PIDFD, ...)` when `PIDFD_GET_INFO` is unsupported or lacks exit info.
+    /// 3. Falls back to nonblocking `waitid(P_PIDFD, ..., WEXITED | WNOHANG | WNOWAIT)` when
+    ///    `PIDFD_GET_INFO` is unsupported, returns `ESRCH` (`CVE-2026-99839` race), or lacks exit info.
     pub fn try_exit_code(&self) -> io::Result<Option<i32>> {
-        let mut info = PidfdInfo {
-            mask: PIDFD_INFO_EXIT,
-            ..PidfdInfo::default()
+        let query_info = || -> io::Result<Option<i32>> {
+            let mut info = PidfdInfo {
+                mask: PIDFD_INFO_EXIT,
+                ..PidfdInfo::default()
+            };
+            let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), PIDFD_GET_INFO_IOCTL as _, &mut info) };
+            if rc == 0 {
+                if (info.mask & PIDFD_INFO_EXIT) != 0 {
+                    return Ok(Some(decode_wait_status(info.exit_code)));
+                }
+                Ok(None)
+            } else {
+                let err = io::Error::last_os_error();
+                let raw_err = err.raw_os_error().unwrap_or(0);
+                if matches!(
+                    raw_err,
+                    libc::ENOTTY | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS | libc::ESRCH
+                ) || raw_err == 0
+                {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
         };
-        let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), PIDFD_GET_INFO_IOCTL as _, &mut info) };
-        if rc == 0 {
-            if (info.mask & PIDFD_INFO_EXIT) != 0 {
-                return Ok(Some(decode_wait_status(info.exit_code)));
-            }
-        } else {
-            let err = io::Error::last_os_error();
-            let raw_err = err.raw_os_error().unwrap_or(0);
-            if !matches!(
-                raw_err,
-                libc::ENOTTY | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS
-            ) && raw_err != 0
-            {
-                return Err(err);
-            }
+
+        if let Some(code) = query_info()? {
+            return Ok(Some(code));
         }
 
-        // Fallback: waitid(P_PIDFD, raw_fd, WEXITED | WNOHANG)
+        // Fallback: waitid(P_PIDFD, raw_fd, WEXITED | WNOHANG | WNOWAIT) so child.wait() still works.
         let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
         loop {
             let wrc = unsafe {
@@ -152,7 +168,7 @@ impl PidFD {
                     libc::P_PIDFD,
                     self.fd.as_raw_fd() as libc::id_t,
                     &mut siginfo,
-                    libc::WEXITED | libc::WNOHANG,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
                 )
             };
             if wrc == 0 {
@@ -170,7 +186,10 @@ impl PidFD {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::ECHILD) => return Ok(None),
+                Some(libc::ECHILD) => {
+                    // Retry PIDFD_GET_INFO once in case the child was concurrently reaped (CVE-2026-99839).
+                    return query_info();
+                }
                 Some(libc::EAGAIN) => return Ok(None),
                 _ => return Err(err),
             }

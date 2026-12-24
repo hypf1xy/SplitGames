@@ -615,6 +615,22 @@ fn is_safe_host_bind_path(raw: &str, real_rt: &Path) -> bool {
     true
 }
 
+fn pad_bustype(pad: &PadInfo) -> Option<String> {
+    let bn = Path::new(&pad.event).file_name()?.to_str()?;
+    let p = PathBuf::from("/sys/class/input").join(bn).join("device/id/bustype");
+    let bt = read_trimmed_lower(&p);
+    (!bt.is_empty()).then_some(bt)
+}
+
+fn pad_is_bluetooth(pad: &PadInfo) -> bool {
+    if let Some(bt) = pad_bustype(pad)
+        && bt == "0005"
+    {
+        return true;
+    }
+    pad.phys.starts_with("bth") || pad.phys.contains("bluetooth")
+}
+
 fn apply_sony_proton_profile(
     inst: &Map<String, Value>,
     selected_pad: Option<&PadInfo>,
@@ -629,16 +645,12 @@ fn apply_sony_proton_profile(
         .and_then(Value::as_bool)
         .unwrap_or_else(|| {
             is_sony
-                && selected_pad.is_some_and(|p| {
-                    p.direct_hidraw && !p.phys.starts_with("bth") && !p.phys.contains("bluetooth")
-                })
+                && selected_pad.is_some_and(|p| p.direct_hidraw && !pad_is_bluetooth(p))
         });
     if want_win_names {
         env.insert("PROTON_SONY_WINDOWS_DEVICE_NAMES".into(), "1".into());
     }
-    if inst_bool(inst, "sony_bt_steady_reports", false)
-        || (is_sony && selected_pad.is_some_and(|p| p.phys.starts_with("bth")))
-    {
+    if inst_bool(inst, "sony_bt_steady_reports", false) {
         env.insert("PROTON_SONY_BT_STEADY_REPORTS".into(), "1".into());
     }
 }
@@ -843,9 +855,9 @@ fn parse_bwrap_to_native_config(
                 let src = bwrap_args.get(i + 1)?.as_str();
                 let dst = bwrap_args.get(i + 2)?.as_str();
                 i += 3;
-                let rt_s = rt_dir.to_string_lossy();
+                let rt_path = rt_dir.clone();
                 let is_rt_root = src != dst
-                    && (Path::new(dst) == rt_dir
+                    && (Path::new(dst) == rt_path
                         || dst
                             .strip_prefix("/run/user/")
                             .is_some_and(|rest| !rest.is_empty() && !rest.contains('/')));
@@ -855,7 +867,7 @@ fn parse_bwrap_to_native_config(
                     rt_dir = PathBuf::from(dst);
                     isolate_runtime_dir = true;
                     runtime_dir_bind = Some(PathBuf::from(src));
-                } else if src == dst && dst.starts_with(rt_s.as_ref()) {
+                } else if src == dst && Path::new(dst).starts_with(&rt_path) {
                     allowed_runtime_sockets.push(PathBuf::from(dst));
                 } else {
                     extra_mounts.push(MountSpec::Bind {
@@ -1130,15 +1142,21 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
                 env.insert(k.into(), json_val_to_str(v));
             }
         }
-        if let Some(cf) = env.get("MANGOHUD_CONFIGFILE") {
-            let p = PathBuf::from(cf);
-            if p.is_absolute()
+        if let Some(cf) = env.get("MANGOHUD_CONFIGFILE").cloned() {
+            let p = PathBuf::from(&cf);
+            let is_safe = p.is_absolute()
                 && !cf.contains('\0')
                 && !cf.contains('\n')
                 && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
-                && p.is_file()
-            {
+                && fs::symlink_metadata(&p)
+                    .map(|m| m.is_file() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+                && (p.starts_with(&sdir) || is_safe_runtime_bind(&runtime_root(), &p));
+            if is_safe {
                 mh_config_path = Some(p);
+            } else {
+                eprintln!("[split-wrap] WARN: ignoring unsafe MANGOHUD_CONFIGFILE: {cf}");
+                env.remove("MANGOHUD_CONFIGFILE");
             }
         }
     } else {
@@ -1156,7 +1174,10 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             "app"
         };
         let mh_base = sdir.join(format!("mh-{mh_lbl}-{slot}"));
-        let _ = ensure_dir_0700(&sdir);
+        if let Err(e) = ensure_dir_0700(&sdir) {
+            eprintln!("[split-wrap] ERROR: unsafe runtime dir {}: {e}", sdir.display());
+            return 1;
+        }
         match crate::mangohud::write_config(&mh_base, &mh_cfg) {
             Ok(plan) => {
                 plan.apply_to_env(&mut env);
@@ -1525,19 +1546,17 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             if !gb_ld.is_dir() {
                 gb_ld = gb_root.join("releaselinux/regular");
             }
-            if gb_ld.is_dir() {
-                let steam_base = if !linux_home.is_empty() && lh_path.is_dir() {
-                    lh_path.to_path_buf()
-                } else {
-                    real_home.clone()
-                };
+            if gb_ld.is_dir() && !linux_home.is_empty() && lh_path.is_dir() {
                 for dsub in ["sdk32", "sdk64"] {
-                    let _ = fs::create_dir_all(steam_base.join(".steam").join(dsub));
+                    let _ = fs::create_dir_all(lh_path.join(".steam").join(dsub));
                 }
-                let _ = fs::write(
-                    steam_base.join(".steam/steam.pid"),
-                    format!("{}\n", std::process::id()),
+                let _ = write_atomic(
+                    &lh_path.join(".steam/steam.pid"),
+                    format!("{}\n", std::process::id()).as_bytes(),
+                    0o600,
                 );
+            }
+            if gb_ld.is_dir() {
                 for (arch_s, sdk_s) in [("x86", "sdk32"), ("x64", "sdk64")] {
                     let sc_src = gb_ld.join(arch_s).join("steamclient.so");
                     if sc_src.is_file() {
@@ -1775,14 +1794,17 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         inner_cmd = wrap_cmd_with_ld_preload(&env_bin, &ld_preload_val, inner_cmd);
     }
 
-    if inst_bool(inst, "isolate_dbus", false)
-        && let Some(dbus_bin) = which("dbus-run-session")
-    {
+    if inst_bool(inst, "isolate_dbus", false) {
         env.remove("DBUS_SESSION_BUS_ADDRESS");
         env.remove("DBUS_SESSION_BUS_PID");
-        let mut wrapped = vec![dbus_bin.to_string_lossy().into_owned(), "--".into()];
-        wrapped.extend(inner_cmd);
-        inner_cmd = wrapped;
+        env.remove("SYSTEMD_EXEC_PID");
+        env.remove("INVOCATION_ID");
+        env.remove("MANAGERPID");
+        if let Some(dbus_bin) = which("dbus-run-session") {
+            let mut wrapped = vec![dbus_bin.to_string_lossy().into_owned(), "--".into()];
+            wrapped.extend(inner_cmd);
+            inner_cmd = wrapped;
+        }
     }
 
     let backend_cfg = inst_str(inst, "sandbox_backend");
@@ -1800,8 +1822,12 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
     if let Some(note) = fallback_note {
         eprintln!("[split-wrap] INFO: {note}");
     }
-    let bwrap_caps = probe_bwrap_capabilities("bwrap");
     let ovl_dest = inst_str(inst, "overlay_dest");
+    let bwrap_caps = if resolved_backend == crate::ns::ResolvedBackendKind::Bwrap || !ovl_dest.is_empty() {
+        probe_bwrap_capabilities("bwrap")
+    } else {
+        BwrapCapabilities::default()
+    };
     if !ovl_dest.is_empty() {
         let lowers: Vec<PathBuf> = inst_str_list(inst, "overlay_lowers")
             .into_iter()
@@ -1915,8 +1941,11 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
     }
 
     if inst_bool(inst, "netns", false) {
-        let _ = ensure_dir_0700(&sdir);
-        let env_name = if !gslug.is_empty() {
+        if let Err(e) = ensure_dir_0700(&sdir) {
+            eprintln!("[split-wrap] ERROR: unsafe runtime dir {}: {e}", sdir.display());
+            return 1;
+        }
+        let env_name = if valid_slug(&gslug) {
             format!("env-{gslug}-{slot}.json")
         } else {
             format!("env-{slot}.json")
@@ -2137,7 +2166,7 @@ pub fn cli_main(args: &[String]) -> i32 {
         .find(|p| is_executable_file(p));
 
         // Explicitly prefer /usr/bin/gamescope to bypass ~/.local/bin/gamescope PartyDeck wrapper.
-        let gs_bin = if !env_gs.is_empty() && Path::new(env_gs).is_file() {
+        let gs_bin = if !env_gs.is_empty() && is_executable_file(Path::new(env_gs)) {
             env_gs.to_string()
         } else if want_kbm && let Some(kp) = kbm_gs {
             kp.to_string_lossy().into_owned()
@@ -2159,6 +2188,11 @@ pub fn cli_main(args: &[String]) -> i32 {
             "-H".into(),
             oh.to_string(),
         ];
+        // Fallback FPS cap via gamescope `-r` when MangoHud is not active/installed.
+        let fps_limit = inst_i64(&inst, "fps_limit", 0);
+        if fps_limit > 0 && !env.contains_key("MANGOHUD_CONFIGFILE") && which("mangohud").is_none() {
+            gs.extend(["-r".into(), fps_limit.to_string()]);
+        }
         if let Some(backend) = resolve_gamescope_backend_arg(&inst, &env, caps) {
             gs.extend(["--backend".into(), backend]);
         }
@@ -2166,7 +2200,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             gs.push("-b".into());
         }
         let scaler = inst_str(&inst, "scaler");
-        if !scaler.is_empty() {
+        if matches!(scaler.as_str(), "auto" | "integer" | "fit" | "fill" | "stretch") {
             gs.extend(["-S".into(), scaler]);
         } else if inst_bool(&inst, "stretch", false) {
             gs.extend(["-S".into(), "stretch".into()]);
@@ -2389,11 +2423,19 @@ mod tests {
         };
         let mut bt_env = HashMap::new();
         apply_sony_proton_profile(&inst, Some(&bt_ds), &mut bt_env);
+        assert!(!bt_env.contains_key("PROTON_SONY_BT_STEADY_REPORTS"));
+        assert!(!bt_env.contains_key("PROTON_SONY_WINDOWS_DEVICE_NAMES"));
+
+        let mut bt_opt_in = Map::new();
+        bt_opt_in.insert("sony_bt_steady_reports".into(), Value::Bool(true));
+        let mut bt_env_explicit = HashMap::new();
+        apply_sony_proton_profile(&bt_opt_in, Some(&bt_ds), &mut bt_env_explicit);
         assert_eq!(
-            bt_env.get("PROTON_SONY_BT_STEADY_REPORTS").map(String::as_str),
+            bt_env_explicit
+                .get("PROTON_SONY_BT_STEADY_REPORTS")
+                .map(String::as_str),
             Some("1")
         );
-        assert!(!bt_env.contains_key("PROTON_SONY_WINDOWS_DEVICE_NAMES"));
     }
 
     #[test]

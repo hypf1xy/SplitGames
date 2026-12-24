@@ -194,9 +194,22 @@ fn parse_dep_opts(args: &[String], allow_pos_file: bool) -> Result<BTreeMap<Stri
     Ok(opts)
 }
 
+fn archive_suffix_from_url(url: &str) -> &'static str {
+    let path_part = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    for ext in [
+        ".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar",
+        ".zip", ".7z",
+    ] {
+        if path_part.ends_with(ext) {
+            return ext;
+        }
+    }
+    ".tar.gz"
+}
+
+#[cfg(test)]
 fn is_zip_url(url: &str) -> bool {
-    let path_part = url.split(['?', '#']).next().unwrap_or(url);
-    path_part.to_ascii_lowercase().ends_with(".zip")
+    archive_suffix_from_url(url) == ".zip"
 }
 
 pub fn cli_main(args: &[String]) -> i32 {
@@ -233,11 +246,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let suf = if is_zip_url(url) {
-                ".zip"
-            } else {
-                ".tar.gz"
-            };
+            let suf = archive_suffix_from_url(url);
             let Ok(mut tf) = tempfile::Builder::new()
                 .prefix("sg_dl_")
                 .suffix(suf)

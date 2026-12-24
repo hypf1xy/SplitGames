@@ -55,8 +55,13 @@ const SUBDEVICE_MARKERS: &[&str] = &[
     "trackpad",
     "accelerometer",
     "gyroscope",
-    " imu",
 ];
+
+fn has_word(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
@@ -72,7 +77,7 @@ pub fn classify_device(meta: &DeviceMetadata) -> DeviceClass {
 
     let lower = trimmed.to_ascii_lowercase();
 
-    if contains_any(&lower, SUBDEVICE_MARKERS) {
+    if contains_any(&lower, SUBDEVICE_MARKERS) || has_word(&lower, "imu") {
         return DeviceClass::Rejected(RejectReason::SubDeviceInterface);
     }
     if contains_any(&lower, KEYBOARD_CONTROL_MARKERS) || meta.has_alpha_keys {

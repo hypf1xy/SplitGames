@@ -34,7 +34,7 @@ pub fn validate_profiles(profiles: &[String]) -> Result<Vec<String>, ValidationE
             || raw == ".."
             || raw.starts_with('-')
             || raw.contains(['/', '\\', '\0'])
-            || raw.chars().any(char::is_whitespace)
+            || raw.chars().any(|c| c.is_whitespace() || c.is_control())
         {
             return Err(ValidationError::InvalidProfile(raw.clone()));
         }

@@ -41,12 +41,15 @@ pub enum LandlockOutcome {
 #[must_use]
 pub fn parse_landlock_mode(raw: Option<&str>) -> LandlockMode {
     match raw.map(str::trim) {
-        None | Some("") => LandlockMode::Disabled,
+        None | Some("") | Some("0") => LandlockMode::Disabled,
         Some(v) if v.eq_ignore_ascii_case("signal") => LandlockMode::SignalOnly,
         Some(v) if v == "1" || v.eq_ignore_ascii_case("strict") || v.eq_ignore_ascii_case("all") => {
             LandlockMode::Strict
         }
-        Some(_) => LandlockMode::Disabled,
+        Some(other) => {
+            eprintln!("[split-ns] WARN: unknown SPLIT_LANDLOCK={other:?}; disabling Landlock");
+            LandlockMode::Disabled
+        }
     }
 }
 
@@ -108,11 +111,15 @@ pub fn apply_best_effort() -> LandlockOutcome {
         );
     }
     let fd_raw = ruleset_fd as libc::c_int;
+    // SAFETY: ruleset_fd was just returned by landlock_create_ruleset as a fresh owned fd.
+    let _fd_guard = unsafe {
+        use std::os::fd::FromRawFd;
+        std::os::fd::OwnedFd::from_raw_fd(fd_raw)
+    };
 
     let nnp_rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     if nnp_rc != 0 {
         let code = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM);
-        unsafe { libc::close(fd_raw) };
         return LandlockOutcome::FailedNonFatal(code);
     }
 
@@ -122,7 +129,6 @@ pub fn apply_best_effort() -> LandlockOutcome {
     } else {
         None
     };
-    unsafe { libc::close(fd_raw) };
 
     match err_code {
         None => LandlockOutcome::Applied { abi, scoped },

@@ -57,6 +57,10 @@ const SKIP_SCRIPTS: &[&str] = &[
     "split-recipe",
     "split-emu-cfg",
     "split-remote",
+    "split-doctor",
+    "split-backup",
+    "split-pad",
+    "split-scan",
 ];
 
 const PHASE1_SKIP: &[&str] = &[
@@ -106,11 +110,23 @@ fn find_pids(slug: Option<&str>, mnt_prefixes: &[String], include_wineserver: bo
                 continue;
             }
         }
-        if parts
-            .iter()
-            .take(4)
-            .any(|a| SKIP_SCRIPTS.contains(&path_basename(a).to_ascii_lowercase().as_str()))
+        // Track native backend `__ns-helper` processes via userns-{slug}-{slot}.json below,
+        // otherwise skip general splitgames helper scripts.
+        let is_ns_helper = parts.iter().take(3).any(|a| a == "__ns-helper" || a == "--ns-helper");
+        if !is_ns_helper
+            && parts
+                .iter()
+                .take(4)
+                .any(|a| SKIP_SCRIPTS.contains(&path_basename(a).to_ascii_lowercase().as_str()))
         {
+            continue;
+        }
+        if let Some(s) = slug
+            && is_ns_helper
+            && let Some(uid) = crate::run::session::pid_userns_id(pid)
+            && crate::run::session::tracked_userns_ids(&split_run_dir(), s).contains(&uid)
+        {
+            targets.push(pid);
             continue;
         }
         if !include_wineserver
@@ -274,7 +290,7 @@ fn read_bounded_no_symlink(fp: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(fp)
         .ok()?;
     let mut buf = Vec::new();

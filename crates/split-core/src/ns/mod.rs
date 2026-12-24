@@ -185,14 +185,29 @@ impl NativeUnshareBackend {
             masked_null_paths.push(PathBuf::from(SYSTEMD_PRIVATE_SOCKET));
         }
         // Session bus & systemd user sockets are always isolated/masked inside runtime_dir.
-        masked_null_paths.push(cfg.runtime_dir.join("bus"));
-        masked_null_paths.push(cfg.runtime_dir.join("systemd/private"));
+        let rt_path = PathBuf::from(&validated.runtime_dir);
+        masked_null_paths.push(rt_path.join("bus"));
+        masked_null_paths.push(rt_path.join("systemd/private"));
 
         if cfg.mask_uinput {
             masked_null_paths.push(PathBuf::from(UINPUT_DEV));
         }
         for hidden_hidraw in &validated.masked_hidraw {
             masked_null_paths.push(PathBuf::from(hidden_hidraw));
+        }
+        for node in &cfg.assigned_input_nodes {
+            let s = node.to_string_lossy();
+            let valid = (s.starts_with("/dev/input/event") || s.starts_with("/dev/input/js"))
+                && !s.contains('\0')
+                && !node
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+            if !valid {
+                return Err(SandboxError::InvalidPath {
+                    field: "assigned_input_nodes",
+                    path: s.into_owned(),
+                });
+            }
         }
 
         let x11_socket = cfg

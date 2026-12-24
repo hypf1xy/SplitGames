@@ -408,8 +408,8 @@ impl GameListModelRust {
                 .iter()
                 .enumerate()
                 .filter(|(_, g)| {
-                    g.name.to_ascii_lowercase().contains(q)
-                        || g.slug.to_ascii_lowercase().contains(q)
+                    g.name.to_lowercase().contains(q)
+                        || g.slug.to_lowercase().contains(q)
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -478,8 +478,8 @@ impl qobject::GameListModel {
             next.iter()
                 .enumerate()
                 .filter(|(_, g)| {
-                    g.name.to_ascii_lowercase().contains(filter.as_str())
-                        || g.slug.to_ascii_lowercase().contains(filter.as_str())
+                    g.name.to_lowercase().contains(filter.as_str())
+                        || g.slug.to_lowercase().contains(filter.as_str())
                 })
                 .map(|(i, _)| i)
                 .collect()
@@ -535,7 +535,7 @@ impl qobject::GameListModel {
     }
 
     pub fn set_filter(mut self: Pin<&mut Self>, query: &QString) {
-        let q = query.to_string().trim().to_ascii_lowercase();
+        let q = query.to_string().trim().to_lowercase();
         if self.rust().filter_lower == q {
             return;
         }

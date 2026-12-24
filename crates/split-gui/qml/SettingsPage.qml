@@ -118,6 +118,7 @@ Item {
         spWinW.value = Math.min(7680, Math.max(1020, parseInt(d.width ?? 1280) || 1280))
         spWinH.value = Math.min(4320, Math.max(660, parseInt(d.height ?? 820) || 820))
         chosenTheme = mapLegacyTheme(d.ui_theme)
+        Theme.themeId = chosenTheme
         edRecipeUrl.text = String(d.recipe_index_url || "")
         edEmerg.text = String(d.emergency_shortcut || "Meta+Shift+Escape")
         cbHideLaunch.checked = !!d.hide_on_launch

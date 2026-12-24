@@ -164,16 +164,36 @@ pub fn clean_env() -> BTreeMap<String, String> {
     const DROP_KEYS: &[&str] = &[
         "SPLIT_SESSION",
         "SPLIT_GAME",
+        "SPLIT_SANDBOX_BACKEND",
+        "SPLIT_LANDLOCK",
+        "SPLIT_GAMESCOPE_BIN",
+        "SPLIT_NS_HELPER",
         "MANGOHUD",
         "MANGOHUD_CONFIG",
+        "MANGOHUD_CONFIGFILE",
         "MANGOHUD_DLSYM",
         "ENABLE_VKBASALT",
         "ENABLE_GAMESCOPE_WSI",
         "LD_PRELOAD",
+        "LD_AUDIT",
+        "BASH_ENV",
+        "ENV",
+        "GCONV_PATH",
         "QT_QPA_PLATFORM",
         "QT_STYLE_OVERRIDE",
+        "QT_PLUGIN_PATH",
+        "QT_QPA_PLATFORM_PLUGIN_PATH",
+        "QML_IMPORT_PATH",
+        "QML2_IMPORT_PATH",
     ];
     let mut map: BTreeMap<String, String> = env::vars().collect();
+    if let Some(orig_lp) = map.remove("SPLIT_ORIG_LD_LIBRARY_PATH") {
+        if orig_lp.is_empty() {
+            map.remove("LD_LIBRARY_PATH");
+        } else {
+            map.insert("LD_LIBRARY_PATH".to_string(), orig_lp);
+        }
+    }
     if let Some(lp) = map.get("LD_LIBRARY_PATH").cloned() {
         let kept: Vec<&str> = lp
             .split(':')

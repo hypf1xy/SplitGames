@@ -165,11 +165,11 @@ impl RpcSocket {
         }
 
         let mut offset = 0usize;
-        let mut ancillary_pending = Some(ancillary);
+        let mut send_ancillary = !fds.is_empty();
         while offset < frame.len() {
             let iov = [IoSlice::new(&frame[offset..])];
-            let res = if let Some(mut anc) = ancillary_pending.take() {
-                sendmsg(&self.fd, &iov, &mut anc, SendFlags::NOSIGNAL)
+            let res = if send_ancillary {
+                sendmsg(&self.fd, &iov, &mut ancillary, SendFlags::NOSIGNAL)
             } else {
                 let mut empty_space = [];
                 let mut empty_anc = SendAncillaryBuffer::new(&mut empty_space);
@@ -177,7 +177,10 @@ impl RpcSocket {
             };
             match res {
                 Ok(0) => return Err(RpcError::Eof),
-                Ok(n) => offset += n,
+                Ok(n) => {
+                    send_ancillary = false;
+                    offset += n;
+                }
                 Err(Errno::INTR) => continue,
                 Err(Errno::AGAIN) => return Err(RpcError::Timeout),
                 Err(e) => return Err(RpcError::Io(io::Error::from(e))),
@@ -191,7 +194,10 @@ impl RpcSocket {
         let mut fds = Vec::new();
         self.read_exact_with_cmsg(&mut hdr, &mut fds)?;
         let len = u32::from_be_bytes(hdr) as usize;
-        if len == 0 || len > MAX_RPC_MESSAGE_BYTES {
+        if len == 0 {
+            return Err(RpcError::Json("empty RPC frame".to_owned()));
+        }
+        if len > MAX_RPC_MESSAGE_BYTES {
             return Err(RpcError::MessageTooLarge { len });
         }
         let mut body = vec![0u8; len];
@@ -218,6 +224,11 @@ impl RpcSocket {
                 RecvFlags::CMSG_CLOEXEC,
             ) {
                 Ok(res) => {
+                    if res.flags.contains(rustix::net::ReturnFlags::CTRUNC) {
+                        return Err(RpcError::TooManyFds {
+                            count: MAX_SCM_FDS + 1,
+                        });
+                    }
                     for msg in ancillary.drain() {
                         if let RecvAncillaryMessage::ScmRights(iter) = msg {
                             for fd in iter {
@@ -253,68 +264,71 @@ pub fn decode_rpc_json(raw: &[u8]) -> Result<RpcMessage, RpcError> {
     serde_json::from_str::<RpcMessage>(s).map_err(|e| RpcError::Json(e.to_string()))
 }
 
-fn reject_duplicate_json_keys(raw: &str) -> Result<(), RpcError> {
-    let mut stack: Vec<(char, HashSet<String>)> = Vec::new();
-    let mut chars = raw.char_indices().peekable();
-    let mut expect_key = false;
+struct NoDupValue;
 
-    while let Some((_idx, ch)) = chars.next() {
-        match ch {
-            '"' => {
-                let mut key = String::new();
-                let mut escaped = false;
-                for (_, c2) in chars.by_ref() {
-                    if escaped {
-                        key.push(c2);
-                        escaped = false;
-                    } else if c2 == '\\' {
-                        escaped = true;
-                    } else if c2 == '"' {
-                        break;
-                    } else {
-                        key.push(c2);
+impl<'de> serde::de::Deserialize<'de> for NoDupValue {
+    fn deserialize<D: serde::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NoDupVisitor;
+        impl<'de> serde::de::Visitor<'de> for NoDupVisitor {
+            type Value = NoDupValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NoDupValue)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NoDupValue)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NoDupValue)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NoDupValue)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NoDupValue)
+            }
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(NoDupValue)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NoDupValue)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<NoDupValue>()?.is_some() {}
+                Ok(NoDupValue)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("DUPKEY:{key}")));
                     }
+                    let _ = map.next_value::<NoDupValue>()?;
                 }
-                if expect_key {
-                    if let Some((_, keys)) = stack.last_mut()
-                        && !keys.insert(key.clone())
-                    {
-                        return Err(RpcError::DuplicateJsonKey(key));
-                    }
-                    expect_key = false;
-                }
+                Ok(NoDupValue)
             }
-            '{' => {
-                stack.push(('{', HashSet::new()));
-                expect_key = true;
-            }
-            '}' => {
-                let _ = stack.pop();
-                expect_key = false;
-            }
-            '[' => {
-                stack.push(('[', HashSet::new()));
-                expect_key = false;
-            }
-            ']' => {
-                let _ = stack.pop();
-                expect_key = false;
-            }
-            ',' => {
-                expect_key = stack.last().is_some_and(|(kind, _)| *kind == '{');
-            }
-            ':' => {
-                expect_key = false;
-            }
-            _ if ch.is_whitespace() => {}
-            _ => {
-                if expect_key {
-                    expect_key = false;
-                }
+        }
+        deserializer.deserialize_any(NoDupVisitor)
+    }
+}
+
+fn reject_duplicate_json_keys(raw: &str) -> Result<(), RpcError> {
+    match serde_json::from_str::<NoDupValue>(raw) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let msg = e.to_string();
+            if let Some(rest) = msg.strip_prefix("DUPKEY:") {
+                let key = rest.split(" at line ").next().unwrap_or(rest).to_owned();
+                Err(RpcError::DuplicateJsonKey(key))
+            } else {
+                Err(RpcError::Json(msg))
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -352,6 +366,12 @@ mod tests {
         let dup = br#"{"Shutdown":{"grace_ms":100,"grace_ms":200}}"#;
         assert!(matches!(
             decode_rpc_json(dup),
+            Err(RpcError::DuplicateJsonKey(ref k)) if k == "grace_ms"
+        ));
+
+        let dup_unicode = br#"{"Shutdown":{"grace_ms":100,"\u0067race_ms":200}}"#;
+        assert!(matches!(
+            decode_rpc_json(dup_unicode),
             Err(RpcError::DuplicateJsonKey(ref k)) if k == "grace_ms"
         ));
     }

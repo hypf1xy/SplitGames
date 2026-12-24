@@ -14,7 +14,7 @@ pub struct ScopeLimits {
 }
 
 pub fn scope_unit_name(slug: &str, slot: usize, pid: u32) -> String {
-    let safe_slug: String = slug
+    let mut safe_slug: String = slug
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -24,17 +24,26 @@ pub fn scope_unit_name(slug: &str, slot: usize, pid: u32) -> String {
             }
         })
         .collect();
+    while safe_slug.contains("..") {
+        safe_slug = safe_slug.replace("..", "_");
+    }
+    let suffix = format!("-p{slot}-{pid}.scope");
+    let max_slug_len = 200usize.saturating_sub("splitgames-".len() + suffix.len());
+    if safe_slug.len() > max_slug_len {
+        safe_slug.truncate(max_slug_len);
+    }
     let base = if safe_slug.is_empty() {
         "game"
     } else {
         safe_slug.as_str()
     };
-    format!("splitgames-{base}-p{slot}-{pid}.scope")
+    format!("splitgames-{base}{suffix}")
 }
 
 pub fn valid_scope_unit_name(unit: &str) -> bool {
     !unit.is_empty()
         && unit.len() <= 200
+        && !unit.contains("..")
         && unit.starts_with("splitgames-")
         && unit.ends_with(".scope")
         && unit
@@ -166,8 +175,9 @@ mod tests {
         assert!(valid_scope_unit_name(&u));
 
         let bad = scope_unit_name("../bad slug", 1, 99);
-        assert_eq!(bad, "splitgames-.._bad_slug-p1-99.scope");
+        assert_eq!(bad, "splitgames-__bad_slug-p1-99.scope");
         assert!(valid_scope_unit_name(&bad));
+        assert!(!valid_scope_unit_name("splitgames-a..b-p1-99.scope"));
         assert!(!valid_scope_unit_name("user@1000.service"));
         assert!(!valid_scope_unit_name("splitgames-a/b.scope"));
     }

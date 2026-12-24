@@ -9,7 +9,8 @@ use crate::register::register_game;
 use crate::sha256::sha256_hex;
 use crate::sysutil::{
     active_mounts_under, base_dir, copy_dir_recursive_symlinks, home_dir, list_proc_pids,
-    normalize_lexical, read_proc_environ, resolve_goldberg_root, valid_slug, write_atomic,
+    normalize_lexical, read_proc_environ, resolve_goldberg_root, run_with_timeout, valid_slug,
+    write_atomic,
 };
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -188,13 +189,16 @@ fn upgrade_appimage_game(home: &Path, base: &Path, slug: &str, src_ai: &Path) ->
     fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
 
     let ts = unix_timestamp();
-    let stage = parent_dir.join(format!(".ai_stage_{ts}"));
+    let stage_guard = tempfile::Builder::new()
+        .prefix(".ai_stage_")
+        .tempdir_in(parent_dir)
+        .map_err(|e| e.to_string())?;
+    let stage = stage_guard.path().to_path_buf();
     let bak = parent_dir.join(format!(
-        "{}.bak.{ts}",
-        target_dir.file_name().unwrap_or_default().to_string_lossy()
+        "{}.bak.{ts}.{}",
+        target_dir.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
     ));
-    let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
 
     let res = (|| -> Result<(), String> {
         let mut ai_exec = normalize_lexical(&std::env::current_dir().unwrap_or_default().join(src_ai));
@@ -204,12 +208,21 @@ fn upgrade_appimage_game(home: &Path, base: &Path, slug: &str, src_ai: &Path) ->
             let mode = fs::metadata(&ai_exec).map_err(|e| e.to_string())?.permissions().mode() | 0o700;
             fs::set_permissions(&ai_exec, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
         }
-        let ex = Command::new(&ai_exec)
+        let mut ex_cmd = Command::new(&ai_exec);
+        ex_cmd
             .arg("--appimage-extract")
             .current_dir(&stage)
-            .stdout(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("ERROR: Failed to run AppImage: {e}"))?;
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        if let Some(path_v) = std::env::var_os("PATH") {
+            ex_cmd.env("PATH", path_v);
+        }
+        if let Some(home_v) = std::env::var_os("HOME") {
+            ex_cmd.env("HOME", home_v);
+        }
+        let ex = run_with_timeout(&mut ex_cmd, std::time::Duration::from_secs(180))
+            .ok_or_else(|| "ERROR: Failed to extract AppImage (timed out or spawn error)".to_string())?;
         let sq = stage.join("squashfs-root");
         if !ex.status.success() || !sq.join("AppRun").is_file() {
             return Err(format!(
@@ -251,7 +264,7 @@ fn upgrade_appimage_game(home: &Path, base: &Path, slug: &str, src_ai: &Path) ->
         println!("[split-upgrade] AppImage updated -> {}/AppRun", target_dir.display());
         Ok(())
     })();
-    let _ = fs::remove_dir_all(&stage);
+    drop(stage_guard);
     res
 }
 
@@ -269,12 +282,16 @@ pub fn upgrade_goldberg_source(gb_root: &Path, src: &Path) -> Result<(), String>
         .parent()
         .ok_or_else(|| "Invalid goldberg directory".to_string())?;
     fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
-    let ts = unix_timestamp();
-    let stage = parent_dir.join(format!(".gb_stage_{ts}"));
-    let new_tmp = parent_dir.join(format!(".gb_new_{ts}"));
-    let _ = fs::remove_dir_all(&stage);
-    let _ = fs::remove_dir_all(&new_tmp);
-    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    let stage_guard = tempfile::Builder::new()
+        .prefix(".gb_stage_")
+        .tempdir_in(parent_dir)
+        .map_err(|e| e.to_string())?;
+    let new_tmp_guard = tempfile::Builder::new()
+        .prefix(".gb_new_")
+        .tempdir_in(parent_dir)
+        .map_err(|e| e.to_string())?;
+    let stage = stage_guard.path().to_path_buf();
+    let new_tmp = new_tmp_guard.path().to_path_buf();
 
     let res = (|| -> Result<(), String> {
         let mut root = if src.is_dir() {
@@ -398,8 +415,10 @@ pub fn upgrade_goldberg_source(gb_root: &Path, src: &Path) -> Result<(), String>
         }
 
         let bak = parent_dir.join(format!(
-            "{}.bak.{ts}",
-            gb_root.file_name().unwrap_or_default().to_string_lossy()
+            "{}.bak.{}.{}",
+            gb_root.file_name().unwrap_or_default().to_string_lossy(),
+            unix_timestamp(),
+            std::process::id()
         ));
         let mut moved_bak = false;
         if gb_root.is_dir() {

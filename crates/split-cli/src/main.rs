@@ -134,5 +134,6 @@ fn main() -> ExitCode {
         },
     };
 
-    ExitCode::from(code.clamp(0, 255) as u8)
+    let exit = if code < 0 { 1 } else { code.min(255) as u8 };
+    ExitCode::from(exit)
 }

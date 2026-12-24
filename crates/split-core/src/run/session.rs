@@ -66,7 +66,7 @@ pub(super) fn accumulate_process_counts(
     // Deliberately exclude `wineserver` from `w_cnt`: Wine's server daemon often lingers
     // several seconds after the game and wrappers have exited, which would otherwise mask
     // launch failures or delay reaper teardown.
-    if comm != "wineserver" {
+    if !matches!(comm, "wineserver" | "wineserver64") {
         counts.w_cnt += 1;
     }
     if comm == "umu-run" || parts.iter().take(3).any(|a| path_basename(a) == "umu-run") {
@@ -92,7 +92,10 @@ pub(super) fn accumulate_process_counts(
         }
         return;
     }
-    let p0 = parts[0].replace('\\', "/");
+    let Some(p0_raw) = parts.first() else {
+        return;
+    };
+    let p0 = p0_raw.replace('\\', "/");
     let arg0 = path_basename(&p0);
     let tok_hit = p0.split_whitespace().any(|tk| path_basename(tk) == target);
     if arg0 == target
@@ -105,7 +108,7 @@ pub(super) fn accumulate_process_counts(
     }
 }
 
-pub(super) fn tracked_userns_ids(sdir: &Path, slug: &str) -> Vec<(u64, u64)> {
+pub(crate) fn tracked_userns_ids(sdir: &Path, slug: &str) -> Vec<(u64, u64)> {
     let prefix = format!("userns-{slug}-");
     let Ok(rd) = fs::read_dir(sdir) else {
         return Vec::new();
@@ -113,7 +116,10 @@ pub(super) fn tracked_userns_ids(sdir: &Path, slug: &str) -> Vec<(u64, u64)> {
     let mut ids = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&prefix) || !name.ends_with(".json") {
+        let Some(rest) = name.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".json")) else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let Ok(raw) = fs::read_to_string(entry.path()) else {
@@ -132,7 +138,7 @@ pub(super) fn tracked_userns_ids(sdir: &Path, slug: &str) -> Vec<(u64, u64)> {
     ids
 }
 
-pub(super) fn pid_userns_id(pid: i32) -> Option<(u64, u64)> {
+pub(crate) fn pid_userns_id(pid: i32) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::metadata(format!("/proc/{pid}/ns/user")).ok()?;
     Some((meta.dev(), meta.ino()))

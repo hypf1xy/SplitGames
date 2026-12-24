@@ -59,7 +59,9 @@ fn collect_backup_files(paths: &SplitPaths) -> Vec<(String, PathBuf)> {
         for entry in rd.flatten() {
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".json") && !name.starts_with('.') {
+            if let Some(stem) = name.strip_suffix(".json")
+                && crate::validate::valid_slug(stem)
+            {
                 push_if_file(&mut items, format!("split-screen/games/{name}"), p);
             }
         }
@@ -69,7 +71,9 @@ fn collect_backup_files(paths: &SplitPaths) -> Vec<(String, PathBuf)> {
         for entry in rd.flatten() {
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".json") && !name.starts_with('.') {
+            if let Some(stem) = name.strip_suffix(".json")
+                && crate::validate::valid_slug(stem)
+            {
                 push_if_file(&mut items, format!("split-screen/handlers/{name}"), p);
             }
         }
@@ -82,7 +86,7 @@ fn collect_backup_files(paths: &SplitPaths) -> Vec<(String, PathBuf)> {
                 continue;
             }
             let pname = entry.file_name().to_string_lossy().into_owned();
-            if pname.is_empty() || pname.starts_with('.') || pname.contains('/') {
+            if !is_valid_backup_segment(&pname) {
                 continue;
             }
             let pdir = entry.path();

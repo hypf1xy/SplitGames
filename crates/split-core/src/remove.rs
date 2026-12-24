@@ -98,6 +98,12 @@ pub fn cli_main(args: &[String]) -> i32 {
         return 1;
     }
     let opts = &args[1..];
+    for opt in opts {
+        if !matches!(opt.as_str(), "--delete-saves" | "--keep-saves" | "--yes") {
+            println!("ERROR: Unknown flag: {opt}");
+            return 1;
+        }
+    }
     let delete_saves =
         opts.iter().any(|a| a == "--delete-saves") && !opts.iter().any(|a| a == "--keep-saves");
     let assume_yes = opts.iter().any(|a| a == "--yes");

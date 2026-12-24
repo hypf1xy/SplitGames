@@ -13,7 +13,7 @@ name = "split-lan-relay"
 path = "src/bin/split-lan-relay.rs"
 
 [dependencies]
-libc = "0.2.191"
+libc.workspace = true
 nix = { version = "0.32.0", default-features = false, features = [
     "event",
     "fs",

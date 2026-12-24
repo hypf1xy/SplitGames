@@ -37,6 +37,7 @@ pub struct SystemDoctorReport {
     pub cgroup_v2: bool,
     pub gamescope_version: Option<String>,
     pub libei_ok: bool,
+    pub ntsync: bool,
 }
 
 pub(crate) fn parse_semver_triplet(raw: &str) -> Option<(u32, u32, u32)> {
@@ -305,14 +306,17 @@ fn probe_libei_ok(gamescope_bin: Option<&Path>) -> bool {
     if common_libs.iter().any(|p| Path::new(p).exists()) {
         return true;
     }
-    gamescope_bin.is_some_and(|bin| {
-        run_version_cmd(bin, &["--help"]).is_some_and(|_| true)
-            && Command::new("ldd")
-                .arg(bin)
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).contains("libei"))
-                .unwrap_or(false)
-    })
+    let Some(bin) = gamescope_bin else {
+        return false;
+    };
+    // Parse ELF DT_NEEDED directly via goblin instead of spawning `ldd`.
+    let Ok(bytes) = fs::read(bin) else {
+        return false;
+    };
+    match goblin::elf::Elf::parse(&bytes) {
+        Ok(elf) => elf.libraries.iter().any(|lib| lib.contains("libei")),
+        Err(_) => false,
+    }
 }
 
 #[must_use]
@@ -383,6 +387,7 @@ pub fn collect_system_report() -> SystemDoctorReport {
         cgroup_v2: Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
         gamescope_version,
         libei_ok,
+        ntsync: Path::new("/dev/ntsync").exists(),
     }
 }
 
@@ -430,10 +435,16 @@ pub fn cli_main(args: &[String]) -> i32 {
             report.systemd_version, report.cgroup_v2
         );
         println!(
-            "gamescope: {} | libei_ok: {}",
+            "gamescope: {} | libei_ok: {} | ntsync: {}",
             report.gamescope_version.as_deref().unwrap_or("missing"),
-            report.libei_ok
+            report.libei_ok,
+            report.ntsync
         );
+        if report.bwrap_is_setuid == Some(true) {
+            println!(
+                "WARN: bwrap is setuid-root (CVE-2026-41163 risk on older 0.11.x); prefer unprivileged userns / native backend."
+            );
+        }
     }
     0
 }

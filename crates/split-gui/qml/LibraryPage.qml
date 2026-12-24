@@ -77,6 +77,11 @@ Item {
         if (!forceReload && sg === lastSlug) { refreshSelectedMeta(sg); return }
         lastSlug = sg
         selMon = 0
+        selDbus = "Default"
+        selWl = "Default"
+        selDev = "Default"
+        selWm = "auto"
+        selDebug = false
         selPlayers = lib.gameModel.playersAt(row) || 2
         selVert = lib.gameModel.vertical2pAt(row)
         selForceSplit = lib.gameModel.singleMonitorSplitAt(row)

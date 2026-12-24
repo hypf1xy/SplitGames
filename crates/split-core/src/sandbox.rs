@@ -180,7 +180,13 @@ pub(crate) fn validate_slot_config(cfg: &SlotSandboxConfig) -> Result<ValidatedS
         let rel = sock
             .strip_prefix(&cfg.runtime_dir)
             .map_err(|_| SandboxError::ForbiddenRuntimeSocket(sock_s.clone()))?;
-        if rel.as_os_str().is_empty() || rel == Path::new("bus") || rel.starts_with("systemd") {
+        if rel.as_os_str().is_empty()
+            || rel == Path::new("bus")
+            || rel.starts_with("systemd")
+            || rel.starts_with("at-spi")
+            || rel.starts_with("gnupg")
+            || rel.starts_with("gpg-agent")
+        {
             return Err(SandboxError::ForbiddenRuntimeSocket(sock_s));
         }
         if seen_rt_socks.insert(sock_s.clone()) {
@@ -241,6 +247,17 @@ pub(crate) fn validate_slot_config(cfg: &SlotSandboxConfig) -> Result<ValidatedS
     let mut pv_ro_extra_binds = Vec::new();
     let mut maybe_ro_bind_pv = |path: &Path, field: &'static str| -> Result<String, SandboxError> {
         let s = validate_pv_ro_path(path, field)?;
+        if let Ok(rel) = path.strip_prefix(&cfg.runtime_dir)
+            && (rel == Path::new("bus")
+                || rel.starts_with("systemd")
+                || rel.starts_with("at-spi")
+                || rel.starts_with("gnupg"))
+        {
+            return Err(SandboxError::ForbiddenRuntimeSocket(s));
+        }
+        if s == SYSTEM_DBUS_SOCKET || s == SYSTEMD_PRIVATE_SOCKET {
+            return Err(SandboxError::ForbiddenRuntimeSocket(s));
+        }
         append_colon_unique(&mut env, "PRESSURE_VESSEL_FILESYSTEMS_RO", &s);
         if (s.starts_with("/tmp/") || path.starts_with(&cfg.runtime_dir))
             && ro_bind_seen.insert(s.clone())
@@ -289,13 +306,13 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
     ];
 
     if let Some(fd) = cfg.sync_fd {
-        if fd < 0 {
+        if fd < 3 {
             return Err(SandboxError::InvalidFd(fd));
         }
         bwrap_args.extend(["--sync-fd".to_owned(), fd.to_string()]);
     }
     if let Some(fd) = cfg.info_fd {
-        if fd < 0 {
+        if fd < 3 || cfg.sync_fd == Some(fd) {
             return Err(SandboxError::InvalidFd(fd));
         }
         bwrap_args.extend(["--info-fd".to_owned(), fd.to_string()]);

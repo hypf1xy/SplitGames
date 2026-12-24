@@ -81,7 +81,6 @@ pub struct IpcGuard {
 impl Drop for IpcGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = UnixStream::connect(&self.path);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -122,29 +121,55 @@ pub fn spawn_server(sock: PathBuf, qt_thread: CxxQtThread<qobject::SplitApp>) ->
         let _ = fs::remove_file(&sock);
     }
     let listener = UnixListener::bind(&sock).ok()?;
-    let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+    if fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).is_err() {
+        let _ = fs::remove_file(&sock);
+        return None;
+    }
+    listener.set_nonblocking(true).ok()?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
 
     let handle = thread::spawn(move || {
-        for conn in listener.incoming() {
+        use std::os::unix::io::AsRawFd;
+        while !stop_bg.load(Ordering::Acquire) {
+            let mut pfd = nix::libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: nix::libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single pollfd on live listener socket.
+            let prc = unsafe { nix::libc::poll(&mut pfd, 1, 150) };
+            if prc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if prc == 0 {
+                continue;
+            }
             if stop_bg.load(Ordering::Acquire) {
                 break;
             }
-            if let Ok(mut s) = conn {
-                if !peer_uid_matches(&s, my_uid) {
-                    continue;
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    if !peer_uid_matches(&s, my_uid) {
+                        continue;
+                    }
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                    let mut buf = [0u8; 32];
+                    let _ = s.read(&mut buf);
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = qt_thread.queue(|mut q| {
+                        q.as_mut().ipc_show_requested();
+                    });
                 }
-                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
-                let mut buf = [0u8; 32];
-                let _ = s.read(&mut buf);
-                if stop_bg.load(Ordering::Acquire) {
-                    break;
-                }
-                let _ = qt_thread.queue(|mut q| {
-                    q.as_mut().ipc_show_requested();
-                });
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
             }
         }
     });

@@ -95,6 +95,7 @@ struct RelayState {
     err_last: HashMap<TxErrKey, Instant>,
     rx_buf: Vec<u8>,
     rewrite_buf: Vec<u8>,
+    eos_rewrite_buf: Vec<u8>,
     tx_pkt_buf: Vec<u8>,
 }
 
@@ -106,6 +107,7 @@ impl RelayState {
             err_last: HashMap::new(),
             rx_buf: vec![0u8; MAX_FRAME_LEN],
             rewrite_buf: Vec::with_capacity(4096),
+            eos_rewrite_buf: Vec::with_capacity(4096),
             tx_pkt_buf: Vec::with_capacity(4096),
         }
     }
@@ -376,16 +378,38 @@ fn run() -> Result<(), String> {
 }
 
 fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty()
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("gecersiz soket yolu: {}", path.display()));
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         let _ = std::fs::create_dir_all(parent);
+        if let Ok(meta) = std::fs::symlink_metadata(parent)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(format!("guvensiz soket ust dizini: {}", parent.display()));
+        }
     }
-    let _ = std::fs::remove_file(path);
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err(format!(
+                "soket disi mevcut dosya silinmeyecek: {}",
+                path.display()
+            ));
+        }
+        let _ = std::fs::remove_file(path);
+    }
 
-    let bytes = path.as_os_str().as_bytes();
     let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
-    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+    if bytes.len() >= addr.sun_path.len() {
         return Err(format!("gecersiz soket yolu uzunlugu: {}", path.display()));
     }
     addr.sun_family = libc::AF_UNIX as u16;
@@ -422,10 +446,15 @@ fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
         return Err(format!("AF_UNIX listen({}) hatasi: {}", path.display(), io::Error::last_os_error()));
     }
 
-    // Service runs under UMask=0077; allow unprivileged readers (`split-gui`/`splitgames status`)
-    // to connect to this write-only stats endpoint without needing sudo or journal access.
-    if let Ok(c_path) = CString::new(bytes) {
-        let _ = unsafe { libc::chmod(c_path.as_ptr(), 0o666) };
+    // Service runs under UMask=0077; allow group/local readers (`split-gui`/`splitgames status`)
+    // to connect to this read-only stats endpoint without needing sudo or journal access.
+    let c_path = CString::new(bytes).map_err(|e| format!("soket yolu NUL iceriyor: {e}"))?;
+    if unsafe { libc::chmod(c_path.as_ptr(), 0o660) } != 0 {
+        return Err(format!(
+            "AF_UNIX chmod({}) hatasi: {}",
+            path.display(),
+            io::Error::last_os_error()
+        ));
     }
     Ok(fd)
 }
@@ -842,10 +871,10 @@ fn drain_slot(src_idx: usize, slots: &[SlotEndpoint], active: &[bool], state: &m
                 // Python paritesi: hem EOS broadcast hem unicast hedefi 127.0.0.1 olarak raws[t]'ye yazilir.
                 let new_src = eos_peer_ip(src_slot);
                 let ip_id = state.next_ip_id();
-                let mut rewritten = Vec::new();
+                state.eos_rewrite_buf.clear();
                 let final_payload =
-                    if rewrite_eos_candidates(&state.rewrite_buf, src_slot, &mut rewritten) {
-                        rewritten.as_slice()
+                    if rewrite_eos_candidates(&state.rewrite_buf, src_slot, &mut state.eos_rewrite_buf) {
+                        state.eos_rewrite_buf.as_slice()
                     } else {
                         state.rewrite_buf.as_slice()
                     };
@@ -858,6 +887,8 @@ fn drain_slot(src_idx: usize, slots: &[SlotEndpoint], active: &[bool], state: &m
                     final_payload,
                     &mut state.tx_pkt_buf,
                 ) {
+                    let stat_idx = (src_slot - 1) as usize;
+                    state.stats[stat_idx].err = state.stats[stat_idx].err.saturating_add(1);
                     continue;
                 }
 

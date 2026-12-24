@@ -1,7 +1,9 @@
 use super::*;
 
 fn load_default_proton() -> String {
-    let cfg_p = home_dir().join(".config/split-gui/ui.json");
+    let cfg_p = crate::paths::SplitPaths::from_env()
+        .map(|p| p.ui_json())
+        .unwrap_or_else(|_| home_dir().join(".config/split-gui/ui.json"));
     if cfg_p.is_file() {
         match fs::read_to_string(&cfg_p) {
             Ok(txt) => match serde_json::from_str::<Value>(&txt) {
@@ -272,6 +274,14 @@ pub(super) fn resolve_proton(cfg: &Map<String, Value>) -> Option<PathBuf> {
 
 pub(super) fn sanitized_base_env() -> HashMap<String, String> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
+    // Restore original host LD_LIBRARY_PATH when launched from an AppImage wrapper.
+    if let Some(orig_lp) = env.remove("SPLIT_ORIG_LD_LIBRARY_PATH") {
+        if orig_lp.is_empty() {
+            env.remove("LD_LIBRARY_PATH");
+        } else {
+            env.insert("LD_LIBRARY_PATH".into(), orig_lp);
+        }
+    }
     if let Some(lp) = env.get("LD_LIBRARY_PATH").cloned() {
         let kept: Vec<&str> = lp
             .split(':')
@@ -291,14 +301,38 @@ pub(super) fn sanitized_base_env() -> HashMap<String, String> {
         "BASH_ENV",
         "ENV",
         "GCONV_PATH",
+        "QT_PLUGIN_PATH",
+        "QT_QPA_PLATFORM_PLUGIN_PATH",
+        "QML_IMPORT_PATH",
+        "QML2_IMPORT_PATH",
         "MANGOHUD",
         "MANGOHUD_CONFIG",
+        "MANGOHUD_CONFIGFILE",
         "MANGOHUD_DLSYM",
         "ENABLE_VKBASALT",
         "ENABLE_GAMESCOPE_WSI",
         "MESA_LOADER_DRIVER_OVERRIDE",
         "GALLIUM_DRIVER",
         "GAMEID",
+        "APPIMAGE_EXTRACT_AND_RUN",
+        "OPENSSL_CONF",
+        "DOTNET_STARTUP_HOOKS",
+        "GLIBC_TUNABLES",
+        "SPLIT_SESSION",
+        "SPLIT_GAME",
+        "SPLIT_SANDBOX_BACKEND",
+        "SPLIT_LANDLOCK",
+        "SPLIT_GAMESCOPE_BIN",
+        "SPLIT_NS_HELPER",
+        "SPLIT_DEBUG",
+        "SPLIT_WM",
+        "SPLIT_GOLDBERG_DIR",
+        "SPLIT_BIN_DIR",
+        "SPLIT_UNSHARE_IPC",
+        "SPLIT_ISOLATE_DEV",
+        "SPLIT_INPUT_WHITELIST",
+        "SPLIT_WATCH_PID",
+        "SPLIT_RELAY_STATUS_SOCK",
     ] {
         env.remove(k);
     }

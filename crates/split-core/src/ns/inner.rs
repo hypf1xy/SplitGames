@@ -245,19 +245,28 @@ fn apply_mount_spec(
             } else {
                 src.clone()
             };
-            mount_bind(&src_actual, &target)
-                .map_err(|e| format!("mount_bind({} -> {}): {e}", src_actual.display(), target.display()))?;
+            if dev_fd_override.is_some() {
+                mount_bind(&src_actual, &target)
+            } else {
+                mount_bind_recursive(&src_actual, &target)
+            }
+            .map_err(|e| format!("mount_bind({} -> {}): {e}", src_actual.display(), target.display()))?;
             if *read_only {
-                let _ = mount_setattr_flags(
+                mount_setattr_flags(
                     &target,
-                    0x0000_0001 | 0x0000_0004, // MOUNT_ATTR_RDONLY | MOUNT_ATTR_NODEV
+                    0x0000_0001 | 0x0000_0002 | 0x0000_0004, // MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV
                     0,
-                    false,
+                    dev_fd_override.is_none(),
                 )
                 .or_else(|_| {
-                    mount_remount(&target, MountFlags::RDONLY | MountFlags::BIND, "")
-                        .map_err(std::io::Error::from)
-                });
+                    mount_remount(
+                        &target,
+                        MountFlags::RDONLY | MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV,
+                        "",
+                    )
+                    .map_err(std::io::Error::from)
+                })
+                .map_err(|e| format!("remount read-only({}): {e}", target.display()))?;
             }
             cleanup.push_unmount(target);
             Ok(())
@@ -272,7 +281,12 @@ fn apply_mount_spec(
             } else {
                 src.clone()
             };
-            mount_bind(&src_actual, &target).map_err(|e| {
+            if dev_fd_override.is_some() {
+                mount_bind(&src_actual, &target)
+            } else {
+                mount_bind_recursive(&src_actual, &target)
+            }
+            .map_err(|e| {
                 format!(
                     "dev mount_bind({} -> {}): {e}",
                     src_actual.display(),
@@ -295,8 +309,18 @@ fn apply_mount_spec(
                     let _ = mount_smart_overlay(lowers, None, None, &target, stage_root, cleanup)?;
                 }
                 MountOverlayType::Host(upper) | MountOverlayType::Container(upper) => {
-                    let work = stage_root.join("ovl-work-persistent");
-                    let _ = fs::create_dir_all(&work);
+                    // OverlayFS requires workdir on the same filesystem as upperdir to avoid EXDEV.
+                    let work_parent = upper
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(stage_root);
+                    let work_tmp = tempfile::Builder::new()
+                        .prefix(".sg-ovl-work-")
+                        .tempdir_in(work_parent)
+                        .map_err(|e| format!("create overlay workdir in {}: {e}", work_parent.display()))?;
+                    let work = work_tmp.keep();
+                    let _ = fs::set_permissions(&work, fs::Permissions::from_mode(0o700));
+                    cleanup.push(super::mount::CleanupAction::RemoveDir(work.clone()));
                     let _ = mount_smart_overlay(
                         lowers,
                         Some(upper.as_path()),
@@ -370,10 +394,10 @@ fn setup_container_rootfs(
             None,
         )?;
         let dev_root = resolve_container_mount_target(&newroot_inner, Path::new("/dev"))?;
-        for base_dev in ["null", "zero", "full", "random", "urandom", "tty", "ptmx"] {
+        for base_dev in ["null", "zero", "full", "random", "urandom", "tty"] {
             let src = PathBuf::from("/dev").join(base_dev);
             if src.exists() {
-                let _ = apply_mount_spec(
+                apply_mount_spec(
                     nr_fd.as_fd(),
                     &newroot_inner,
                     &cfg.stage_root,
@@ -383,23 +407,29 @@ fn setup_container_rootfs(
                     },
                     cleanup,
                     None,
-                );
+                )?;
             }
         }
-        let dev_pts = PathBuf::from("/dev/pts");
-        if dev_pts.exists() {
-            let _ = apply_mount_spec(
-                nr_fd.as_fd(),
-                &newroot_inner,
-                &cfg.stage_root,
-                &MountSpec::DevBind {
-                    src: dev_pts.clone(),
-                    dst: dev_pts,
-                },
-                cleanup,
-                None,
-            );
+        // Mount a fresh devpts instance rather than exposing host PTYs.
+        let dev_pts_target = dev_root.join("pts");
+        fs::create_dir_all(&dev_pts_target)
+            .map_err(|e| format!("create /dev/pts failed: {e}"))?;
+        let devpts_opts = std::ffi::CString::new("newinstance,ptmxmode=0666,mode=0620")
+            .map_err(|e| format!("devpts opts: {e}"))?;
+        if let Err(e) = mount(
+            "devpts",
+            &dev_pts_target,
+            "devpts",
+            MountFlags::NOSUID | MountFlags::NOEXEC,
+            Some(devpts_opts.as_c_str()),
+        ) {
+            return Err(format!("mount fresh devpts failed: {e}"));
         }
+        cleanup.push_unmount(dev_pts_target);
+        let ptmx_link = dev_root.join("ptmx");
+        let _ = fs::remove_file(&ptmx_link);
+        std::os::unix::fs::symlink("pts/ptmx", &ptmx_link)
+            .map_err(|e| format!("symlink /dev/ptmx -> pts/ptmx failed: {e}"))?;
         let _ = fs::create_dir_all(dev_root.join("shm"));
         for (link_name, target) in [
             ("fd", "/proc/self/fd"),
@@ -554,7 +584,7 @@ fn setup_container_rootfs(
 
     for mask_p in &cfg.masked_null_paths {
         if mask_p.exists() || mask_p.starts_with(&cfg.runtime_dir) || mask_p.starts_with("/run/") {
-            let _ = apply_mount_spec(
+            let res = apply_mount_spec(
                 nr_fd.as_fd(),
                 &newroot_inner,
                 &cfg.stage_root,
@@ -566,6 +596,11 @@ fn setup_container_rootfs(
                 cleanup,
                 None,
             );
+            if let Err(e) = res
+                && mask_p.exists()
+            {
+                return Err(format!("mandatory mask failed for {}: {e}", mask_p.display()));
+            }
         }
     }
 
@@ -593,7 +628,8 @@ fn setup_container_rootfs(
     std::env::set_current_dir(&newroot_inner)
         .map_err(|e| format!("chdir({}) failed: {e}", newroot_inner.display()))?;
     pivot_root(".", ".").map_err(|e| format!("pivot_root(., .) failed: {e}"))?;
-    let _ = rustix::process::fchdir(&old_root_fd);
+    rustix::process::fchdir(&old_root_fd)
+        .map_err(|e| format!("fchdir(old_root) after pivot_root failed: {e}"))?;
     let _ = mount_change(
         ".",
         MountPropagationFlags::REC
@@ -607,7 +643,7 @@ fn setup_container_rootfs(
     Ok(())
 }
 
-fn validate_live_dev_path(p: &Path) -> Result<(), String> {
+pub(super) fn validate_live_dev_path(p: &Path) -> Result<(), String> {
     let s = p.to_string_lossy();
     if s.is_empty()
         || s.contains('\0')
@@ -616,10 +652,16 @@ fn validate_live_dev_path(p: &Path) -> Result<(), String> {
     {
         return Err(format!("invalid device path: {s}"));
     }
-    if !(s.starts_with("/dev/input/event")
-        || s.starts_with("/dev/input/js")
-        || s.starts_with("/dev/hidraw"))
-    {
+    let ok = if let Some(rest) = s.strip_prefix("/dev/input/event") {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    } else if let Some(rest) = s.strip_prefix("/dev/input/js") {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    } else if let Some(rest) = s.strip_prefix("/dev/hidraw") {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    };
+    if !ok {
         return Err(format!("forbidden live device path: {s}"));
     }
     Ok(())
@@ -650,9 +692,20 @@ fn spawn_inner_child(
 
     unsafe {
         cmd.pre_exec(|| {
+            let _ = libc::setsid();
             let _ = set_parent_process_death_signal(Some(Signal::KILL));
-            // Drop ambient root caps before exec'ing untrusted game code; child inherits normal user rights.
+            // Drop ambient and inheritable caps before exec'ing untrusted game code.
             let _ = libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+            let mut hdr = CapUserHeader {
+                version: LINUX_CAPABILITY_VERSION_3,
+                pid: 0,
+            };
+            let mut data = [CapUserData::default(); 2];
+            if libc::syscall(libc::SYS_capget, &mut hdr, data.as_mut_ptr()) == 0 {
+                data[0].inheritable = 0;
+                data[1].inheritable = 0;
+                let _ = libc::syscall(libc::SYS_capset, &hdr, data.as_ptr());
+            }
             let _ = landlock::apply_best_effort();
             Ok(())
         });
@@ -670,13 +723,24 @@ pub fn run_helper_from_fds(rpc_fd: OwnedFd, cfg_fd: OwnedFd) -> i32 {
             return 1;
         }
     };
+    const MAX_INNER_CFG_BYTES: u64 = 1024 * 1024;
     let mut cfg_file = File::from(cfg_fd);
     let mut cfg_buf = Vec::new();
-    if let Err(e) = cfg_file.read_to_end(&mut cfg_buf) {
+    if let Err(e) = cfg_file.by_ref().take(MAX_INNER_CFG_BYTES + 1).read_to_end(&mut cfg_buf) {
         let _ = rpc.send(
             &RpcMessage::LaunchFailed {
                 code: 1,
                 message: format!("failed to read inner launch config: {e}"),
+            },
+            &[],
+        );
+        return 1;
+    }
+    if cfg_buf.len() as u64 > MAX_INNER_CFG_BYTES {
+        let _ = rpc.send(
+            &RpcMessage::LaunchFailed {
+                code: 1,
+                message: "inner launch config exceeded 1 MiB limit".to_owned(),
             },
             &[],
         );
@@ -881,8 +945,15 @@ pub fn run_helper_from_fds(rpc_fd: OwnedFd, cfg_fd: OwnedFd) -> i32 {
             break;
         }
         if rpc_open
-            && pfds.get(1).is_some_and(|p| p.revents().intersects(PollFlags::IN | PollFlags::HUP))
+            && pfds.get(1).is_some_and(|p| {
+                p.revents()
+                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+            })
         {
+            if pfds[1].revents().intersects(PollFlags::ERR | PollFlags::NVAL) {
+                rpc_open = false;
+                continue;
+            }
             match rpc.recv() {
                 Ok((RpcMessage::Ping, _)) => {
                     let _ = rpc.send(&RpcMessage::Pong, &[]);
@@ -910,6 +981,17 @@ pub fn run_helper_from_fds(rpc_fd: OwnedFd, cfg_fd: OwnedFd) -> i32 {
                 }
                 Ok((RpcMessage::BindDevice { dev_path }, fds)) => {
                     let res = validate_live_dev_path(&dev_path).and_then(|()| {
+                        let Some(fd) = fds.first() else {
+                            return Err("BindDevice requires an SCM_RIGHTS device fd".to_owned());
+                        };
+                        let st = rustix::fs::fstat(fd.as_fd())
+                            .map_err(|e| format!("fstat device fd failed: {e}"))?;
+                        if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
+                            return Err(format!(
+                                "refusing non-char device fd for {}",
+                                dev_path.display()
+                            ));
+                        }
                         apply_mount_spec(
                             root_fd.as_fd(),
                             root_path,
@@ -919,7 +1001,7 @@ pub fn run_helper_from_fds(rpc_fd: OwnedFd, cfg_fd: OwnedFd) -> i32 {
                                 dst: dev_path,
                             },
                             &mut cleanup,
-                            fds.first().map(|f| f.as_fd()),
+                            Some(fd.as_fd()),
                         )
                     });
                     let ack = match res {
@@ -936,9 +1018,18 @@ pub fn run_helper_from_fds(rpc_fd: OwnedFd, cfg_fd: OwnedFd) -> i32 {
                 }
                 Ok((RpcMessage::UnbindDevice { dev_path }, _)) => {
                     let res = validate_live_dev_path(&dev_path).and_then(|()| {
-                        let _ = unmount(&dev_path, UnmountFlags::DETACH);
+                        if let Err(e) = unmount(&dev_path, UnmountFlags::DETACH)
+                            && e != rustix::io::Errno::INVAL
+                            && e != rustix::io::Errno::NOENT
+                        {
+                            return Err(format!("unmount {} failed: {e}", dev_path.display()));
+                        }
                         if cfg.input_whitelist && dev_path.starts_with("/dev/input/") {
-                            let _ = fs::remove_file(&dev_path);
+                            if let Err(e) = fs::remove_file(&dev_path)
+                                && e.kind() != std::io::ErrorKind::NotFound
+                            {
+                                return Err(format!("remove {} failed: {e}", dev_path.display()));
+                            }
                             Ok(())
                         } else {
                             apply_mount_spec(
@@ -969,6 +1060,8 @@ pub fn run_helper_from_fds(rpc_fd: OwnedFd, cfg_fd: OwnedFd) -> i32 {
                 }
                 Ok((RpcMessage::Shutdown { grace_ms }, _)) => {
                     let grace = Duration::from_millis(grace_ms.clamp(200, 15_000));
+                    let pgid = -(child.id() as libc::pid_t);
+                    unsafe { libc::kill(pgid, libc::SIGTERM) };
                     let _ = child_pidfd.send_signal(Signal::TERM);
                     let dl = Instant::now() + grace;
                     let mut dead = false;
@@ -979,7 +1072,9 @@ pub fn run_helper_from_fds(rpc_fd: OwnedFd, cfg_fd: OwnedFd) -> i32 {
                         }
                     }
                     if !dead {
+                        unsafe { libc::kill(pgid, libc::SIGKILL) };
                         let _ = child_pidfd.send_signal(Signal::KILL);
+                        let _ = child_pidfd.poll_exit(500);
                     }
                     if let Ok(Some(code)) = child_pidfd.try_exit_code() {
                         exit_code = code;

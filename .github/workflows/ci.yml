@@ -39,8 +39,8 @@ jobs:
         run: cargo test --locked -p split-core --lib
       - name: Test split-net
         run: cargo test --locked -p split-net
-      - name: Test split-scan, split-net-shim, split-padfwd, split-rtc
-        run: cargo test --locked -p split-scan -p split-net-shim -p split-padfwd -p split-rtc
+      - name: Test split-scan, split-net-shim, split-padfwd, split-rtc, split-backdrop, split-tui
+        run: cargo test --locked -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-backdrop -p split-tui
 
   shellcheck:
     if: github.event_name != 'schedule'

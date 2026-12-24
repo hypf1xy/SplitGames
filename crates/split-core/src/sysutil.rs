@@ -38,31 +38,44 @@ pub(crate) fn home_dir() -> PathBuf {
 }
 
 pub(crate) fn base_dir() -> PathBuf {
-    home_dir().join(".local/share/split-screen")
+    crate::paths::SplitPaths::from_env()
+        .map(|p| p.split_root())
+        .unwrap_or_else(|_| home_dir().join(".local/share/split-screen"))
+}
+
+fn is_safe_runtime_dir(p: &Path, uid: u32) -> bool {
+    if !p.is_absolute() {
+        return false;
+    }
+    match fs::symlink_metadata(p) {
+        Ok(meta) => meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid,
+        Err(_) => false,
+    }
 }
 
 pub(crate) fn runtime_root() -> PathBuf {
-    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
-        return PathBuf::from(rt);
-    }
-    PathBuf::from(format!("/run/user/{}", getuid().as_raw()))
-}
-
-pub(crate) fn runtime_root_or_tmp() -> PathBuf {
+    let uid = getuid().as_raw();
     if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+        .filter(|p| is_safe_runtime_dir(p, uid))
     {
         return rt;
     }
+    PathBuf::from(format!("/run/user/{uid}"))
+}
+
+pub(crate) fn runtime_root_or_tmp() -> PathBuf {
     let uid = getuid().as_raw();
-    let run_user = PathBuf::from(format!("/run/user/{uid}"));
-    if let Ok(meta) = fs::symlink_metadata(&run_user)
-        && meta.is_dir()
-        && !meta.file_type().is_symlink()
-        && meta.uid() == uid
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_safe_runtime_dir(p, uid))
     {
+        return rt;
+    }
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    if is_safe_runtime_dir(&run_user, uid) {
         return run_user;
     }
     PathBuf::from(format!("/tmp/split-user-{uid}"))
