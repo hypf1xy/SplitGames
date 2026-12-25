@@ -8,6 +8,7 @@ Item {
     property int picked: -1
     property int hoveredIdx: -1
     property var slotRects: []
+    property var parsedSlots: []
     signal pairSwapRequested(int a, int b)
 
     implicitWidth: 280
@@ -15,6 +16,7 @@ Item {
 
     onSlotsJsonChanged: {
         const arr = parseSlots()
+        parsedSlots = arr
         if (picked >= arr.length) picked = -1
         canvas.requestPaint()
     }
@@ -39,6 +41,7 @@ Item {
         }
     }
     function clearPick() { picked = -1 }
+    Component.onCompleted: parsedSlots = parseSlots()
 
     Canvas {
         id: canvas
@@ -58,7 +61,7 @@ Item {
             ctx.fill()
             ctx.clip()
 
-            const slots = preview.parseSlots()
+            const slots = preview.parsedSlots
             const rects = []
             if (slots.length === 0) {
                 preview.slotRects = rects
@@ -134,7 +137,7 @@ Item {
         onPositionChanged: (m) => { preview.hoveredIdx = hitAt(m.x, m.y) }
         onExited: preview.hoveredIdx = -1
         onClicked: (m) => {
-            const slots = preview.parseSlots()
+            const slots = preview.parsedSlots
             if (slots.length < 2) return
             const hit = hitAt(m.x, m.y)
             if (hit < 0) return
@@ -149,7 +152,7 @@ Item {
         anchorTarget: preview
         visible: ma.containsMouse
         text: {
-            const slots = preview.parseSlots()
+            const slots = preview.parsedSlots
             if (preview.hoveredIdx >= 0 && preview.hoveredIdx < slots.length) {
                 const s = slots[preview.hoveredIdx]
                 return "P" + s.slot + " · " + (s.profile || "") + " · " + s.w + "×" + s.h

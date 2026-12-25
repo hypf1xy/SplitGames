@@ -216,7 +216,7 @@ Item {
         id: sidDialog; property string profName: ""; title: "SteamID64 — " + profName
         modal: true; anchors.centerIn: parent; implicitWidth: 420; width: Math.min(420, padsPage.width - 40)
         standardButtons: Basic.Dialog.Ok | Basic.Dialog.Cancel
-        onAccepted: { const err = padsPage.backend.setProfileSteamId(profName, sidInput.text); if (err && err.length > 0) { sidErrLbl.text = err; sidDialog.open() } }
+        onAccepted: { const err = padsPage.backend.setProfileSteamId(profName, sidInput.text); if (err && err.length > 0) { sidErrLbl.text = err; Qt.callLater(function() { sidDialog.open() }) } }
         contentItem: ColumnLayout {
             spacing: 8
             Text { text: I18n.tr("17 digits starting with 7656119:", "7656119 ile başlayan 17 haneli numara:"); color: Theme.textMuted; font.pixelSize: Theme.fontSm; wrapMode: Text.WordWrap; Layout.fillWidth: true }

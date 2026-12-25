@@ -68,7 +68,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
-            Basic.ScrollBar.vertical.policy: Basic.ScrollBar.AsNeeded; Basic.ScrollBar.horizontal.policy: Basic.ScrollBar.AlwaysOff
+            Basic.ScrollBar.vertical.policy: Basic.ScrollBar.AsNeeded; Basic.ScrollBar.horizontal.policy: Basic.ScrollBar.AsNeeded
                 Binding { target: logScroll.contentItem; property: "boundsBehavior"; value: Flickable.StopAtBounds; when: logScroll.contentItem !== null && logScroll.contentItem.hasOwnProperty("boundsBehavior") }
 
             Basic.TextArea {

@@ -199,7 +199,6 @@ pub fn probe_dir_supports_kernel_overlay(dir: &Path) -> Result<bool, String> {
 }
 
 fn ensure_0700_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
     if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -207,14 +206,22 @@ fn ensure_0700_dir(path: &Path) -> Result<(), String> {
         return Err(format!("Refusing symlink overlay dir: {}", path.display()));
     }
     fs::create_dir_all(path).map_err(|e| format!("create_dir_all({}): {e}", path.display()))?;
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("stat({}): {e}", path.display()))?;
+    let dir_fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open({}): {e}", path.display()))?;
+    let st = rustix::fs::fstat(&dir_fd).map_err(|e| format!("fstat({}): {e}", path.display()))?;
     let uid = unsafe { libc::getuid() };
-    if !meta.file_type().is_dir() || meta.uid() != uid {
-        return Err(format!("Refusing non-owned or non-dir overlay path: {}", path.display()));
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
+        return Err(format!(
+            "Refusing non-owned or non-dir overlay path: {}",
+            path.display()
+        ));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("chmod 0700({}): {e}", path.display()))?;
+    rustix::fs::fchmod(&dir_fd, Mode::from_raw_mode(0o700))
+        .map_err(|e| format!("fchmod 0700({}): {e}", path.display()))?;
     Ok(())
 }
 

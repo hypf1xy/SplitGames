@@ -49,7 +49,13 @@ Item {
         if (!fp) return
         if (mode === "direct_file") { edTarget.text = fp; mgr.selRunner = "" }
         else if (mode === "add_proton") cbAddProton.editText = fp
-        else if (mode === "appimage") { const c = ["split-upgrade", mgr.selMgrSlugs[0], "--appimage", fp]; if (cbUpgNoCtx.checked) c.push("--no-context"); mgr.rootWin.openGuiLog(); mgr.backend.runToolAction("Upgrade AppImage", c) }
+        else if (mode === "appimage") {
+            if (!mgr.selMgrSlugs.length) return
+            const c = ["split-upgrade", mgr.selMgrSlugs[0], "--appimage", fp]
+            if (cbUpgNoCtx.checked) c.push("--no-context")
+            mgr.rootWin.openGuiLog()
+            mgr.backend.runToolAction("Upgrade AppImage", c)
+        }
         else if (mode === "gb_archive" || mode === "gb_dir") { const c = ["split-upgrade", "--goldberg", fp, "--all"]; if (cbUpgForce.checked) c.push("--force"); if (cbUpgNoCtx.checked) c.push("--no-context"); mgr.rootWin.openGuiLog(); mgr.backend.runToolAction("Upgrade Goldberg", c) }
         else if (mode === "import_recipe") { mgr.pendingPathOrSlug = fp; impSlugInput.text = mgr.toolSlug(); impRecipeDlg.open() }
         else if (mode === "export_recipe") { if (mgr.toolSlug()) { mgr.rootWin.openGuiLog(); mgr.backend.runToolAction("Export recipe", ["split-recipe", "--export", mgr.toolSlug(), fp]) } }

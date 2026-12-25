@@ -129,13 +129,33 @@ fn run_ephemeral_ns_probe<F: FnOnce() -> i32>(f: F) -> bool {
 }
 
 fn write_all_raw(path_c: &CStr, data: &[u8]) -> bool {
-    let fd = unsafe { libc::open(path_c.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
+    use std::os::fd::FromRawFd;
+    let raw = unsafe { libc::open(path_c.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if raw < 0 {
         return false;
     }
-    let written = unsafe { libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len()) };
-    unsafe { libc::close(fd) };
-    written == data.len() as isize
+    let _fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = unsafe {
+            libc::write(
+                raw,
+                data[off..].as_ptr().cast::<libc::c_void>(),
+                data.len() - off,
+            )
+        };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
 }
 
 pub(crate) fn probe_userns() -> bool {

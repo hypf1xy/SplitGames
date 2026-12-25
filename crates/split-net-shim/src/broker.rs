@@ -5,13 +5,11 @@
 
 use crate::protocol::{FrameIoError, FrameReader, MsgType, ReadStatus, RelayFrame, write_frame};
 use rustix::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, fchmod, fstat, openat, statat, unlinkat};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, chmodat, fchmod, fstat, openat, statat, unlinkat};
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::net::Shutdown;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -411,9 +409,6 @@ fn bind_unix_socket_via_dirfd(dir_fd: &OwnedFd, file_name: &Path) -> io::Result<
     {
         return Ok(listener);
     }
-    let dir_c = CString::new(file_name.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in socket name"))?;
-    let _ = dir_c;
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "procfs dirfd bind unavailable",
@@ -485,18 +480,14 @@ impl UserspaceRelayBroker {
                     socket_path.display().to_string(),
                 ));
             }
-            let _ = fchmod(
-                openat(
-                    dir_fd.as_fd(),
-                    file_name,
-                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| BrokerError::Io(io::Error::from(e)))?,
+            // Pin chmod to the validated parent dirfd (avoids O_PATH fchmod EBADF and parent TOCTOU).
+            chmodat(
+                dir_fd.as_fd(),
+                file_name,
                 Mode::from_raw_mode(0o600),
-            );
-            // Fallback chmod via dir-scoped `/proc/self/fd` or path since Linux O_PATH fchmod may return EBADF.
-            let _ = fs::set_permissions(socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+                AtFlags::empty(),
+            )
+            .map_err(|e| BrokerError::Io(io::Error::from(e)))?;
         } else {
             fs::set_permissions(
                 socket_path,

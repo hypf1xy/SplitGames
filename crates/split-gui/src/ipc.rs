@@ -67,9 +67,7 @@ pub fn try_notify_existing(sock: &Path) -> bool {
     if !peer_uid_matches(&stream, my_uid) {
         return false;
     }
-    let _ = stream.write_all(b"show");
-    let _ = stream.flush();
-    true
+    stream.write_all(b"show").is_ok() && stream.flush().is_ok()
 }
 
 pub struct IpcGuard {

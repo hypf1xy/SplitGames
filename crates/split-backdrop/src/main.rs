@@ -215,9 +215,12 @@ delegate_registry!(BackdropApp);
 delegate_dispatch2!(BackdropApp);
 
 fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
-    let r = u8::from_str_radix(&hex[1..3], 16).unwrap_or(0);
-    let g = u8::from_str_radix(&hex[3..5], 16).unwrap_or(0);
-    let b = u8::from_str_radix(&hex[5..7], 16).unwrap_or(0);
+    if !hex.starts_with('#') || hex.len() != 7 || !hex.is_ascii() {
+        return (0, 0, 0);
+    }
+    let r = hex.get(1..3).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(0);
+    let g = hex.get(3..5).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(0);
+    let b = hex.get(5..7).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(0);
     (r, g, b)
 }
 
@@ -450,6 +453,15 @@ mod tests {
         assert!(wayland_poll_should_exit(PollFlags::POLLERR));
         assert!(!wayland_poll_should_exit(PollFlags::POLLIN));
         assert!(!wayland_poll_should_exit(PollFlags::POLLIN | PollFlags::POLLHUP));
+    }
+
+    #[test]
+    fn parse_hex_rgb_handles_valid_and_malformed_inputs() {
+        assert_eq!(parse_hex_rgb("#0a1b2c"), (0x0a, 0x1b, 0x2c));
+        assert_eq!(parse_hex_rgb(""), (0, 0, 0));
+        assert_eq!(parse_hex_rgb("#123"), (0, 0, 0));
+        assert_eq!(parse_hex_rgb("#éééé"), (0, 0, 0));
+        assert_eq!(parse_hex_rgb("0011223"), (0, 0, 0));
     }
 
     #[test]

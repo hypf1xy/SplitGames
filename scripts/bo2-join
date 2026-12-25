@@ -33,7 +33,13 @@ def tap(fd, code, hold=0.025, gap=0.025):
     time.sleep(gap)
 
 time.sleep(0.10)
-fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+try:
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+except OSError as e:
+    sys.exit(
+        f"Failed to open /dev/uinput ({e}). "
+        "Ensure uinput module is loaded and your user has write access (e.g. input/uinput group or udev rule)."
+    )
 try:
     fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
     for kc in KEYS.values():

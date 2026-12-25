@@ -24,6 +24,15 @@ Never invent filenames, APIs, test results, or token counts. Never claim a check
 - One narrow task per session: One commit per successful step (ask first). Do not update `README.md`, `docs/BLUEPRINT_STATUS.md`, or `docs/ROADMAP.md` during routine `fix`/`feat` tasks unless asked; batch doc syncs before releases.
 - No secrets or personal data: Redact tokens, credentials, real usernames, and personal home paths from logs and patches.
 
+## Subagents and model routing (free tier)
+- Chief (main agent) runs on `gemini-helium`. Orchestrate, edit files, synthesize findings, and run final verification—do not dump/scan whole modules yourself when delegating is cheaper.
+- **Never spawn subagents with `Model: inherit`** on the free tier (it drains the chief's `gemini-helium` quota). Use:
+  - `split-auditor` (`model: flash`) for single-crate/module audits (proxy fallback order: `gemini-4-hydrogen` -> `gemini-3.8-flash` -> `gemini-3.6-flash` -> `gemini-3.5-flash-lite`).
+  - `split-scanner` (`model: flash_lite`) for symbol lookup, inventory, and log filtering.
+- Read-only parallel, single writer: only the main agent edits files. Run at most 1–2 subagents concurrently on free tier; never allow nested subagents.
+- Require concise `file:line` evidence from subagents (do not re-read files they already audited unless editing or verifying a critical bug).
+- On `429` / `RESOURCE_EXHAUSTED`, do not blindly retry or `kill` errored subagents; inspect their transcript/log, preserve completed findings, and resume only remaining work.
+
 ## Workspace and file map (verify paths before editing)
 `Cargo.toml` is the source of truth (10 workspace crates):
 - `crates/split-core/src/`: Pure Rust core (no Qt).

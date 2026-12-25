@@ -58,12 +58,13 @@ fn find_steam_roots() -> Vec<PathBuf> {
     for c in cands {
         add(c, &mut roots, &mut seen);
     }
-    let path_re = Regex::new(r#""path"\s+"([^"]+)""#).unwrap();
+    static PATH_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r#""path"\s+"([^"]+)""#).unwrap());
     let initial = roots.clone();
     for r in initial {
         let vdf = r.join("steamapps/libraryfolders.vdf");
         if let Ok(txt) = fs::read_to_string(&vdf) {
-            for caps in path_re.captures_iter(&txt) {
+            for caps in PATH_RE.captures_iter(&txt) {
                 let mp = caps[1].replace("\\\\", "\\");
                 add(PathBuf::from(mp), &mut roots, &mut seen);
             }

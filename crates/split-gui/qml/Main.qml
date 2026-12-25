@@ -800,7 +800,7 @@ Window {
         width: Math.min(380, root.width - 40)
         standardButtons: Basic.Dialog.Yes | Basic.Dialog.No
         onAccepted: {
-            if (root.pageIndex === 1) editorPage.loadGame(editorPage.slug)
+            if (root.pageIndex === 1 && editorPage.slug) editorPage.loadGame(editorPage.slug)
             else if (root.pageIndex === 5) settingsPage.loadFromJson(appBackend.uiCfgJson)
             root.applyPageSwitch(root.pendingPageIndex)
         }

@@ -141,11 +141,15 @@ case "$CMD" in
       ip netns exec "split-p$i" sysctl -q -w net.ipv4.conf.all.route_localnet=1
       if ! command -v iptables >/dev/null 2>&1; then
         echo "HATA: iptables bulunamadi; guvenli izolasyon kurulamadi." >&2
+        trap - ERR
+        cleanup
         exit 1
       fi
       for k in 1 2 3 4; do
         if ! ip netns exec "split-p$i" iptables -A INPUT -i lo -d "127.0.0.1$k" -j DROP 2>/dev/null; then
           echo "HATA: split-p$i iptables lo 127.0.0.1$k DROP eklenemedi." >&2
+          trap - ERR
+          cleanup
           exit 1
         fi
       done
@@ -153,6 +157,8 @@ case "$CMD" in
 
     if ! command -v iptables >/dev/null 2>&1; then
       echo "HATA: iptables bulunamadi; br-split host/dis-ag izolasyonu kurulamadi." >&2
+      trap - ERR
+      cleanup
       exit 1
     fi
     iptables -N SPLIT_ISO_IN 2>/dev/null || iptables -F SPLIT_ISO_IN
