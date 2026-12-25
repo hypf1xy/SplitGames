@@ -9,3 +9,5 @@
 compile_commands.json
 CMakeUserPresets.json
 **/.qmlls.ini
+AGENTS.override.md
+CLAUDE.local.md

@@ -53,7 +53,7 @@ jobs:
       - name: ShellCheck scripts
         run: |
           command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck)
-          shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag install.sh scripts/build-appimage.sh scripts/split-update
+          shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag install.sh scripts/build-appimage.sh scripts/split-update scripts/check.sh
 
   gui:
     if: github.event_name != 'schedule'
