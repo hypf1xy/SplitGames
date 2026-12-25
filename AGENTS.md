@@ -3,7 +3,7 @@
 Linux Wayland split-screen game launcher (1–4 players, single install).
 Branch: `main` (never rewrite/delete `legacy-python` or tags `v1.0.0..v2.0.1`).
 Version: read `Cargo.toml` (`[workspace.package]`), never hardcode it.
-Stack: Rust 2024 (resolver 3), CXX-Qt 0.10 + QML (`QtQuick.Controls.Basic`/`Templates`, custom `Theme`/`I18n`/`Sg*`, no Kirigami), `smithay-client-toolkit`, `ratatui`, `zbus = "=6.6.0"`, `nix`/`rustix`.
+Stack: Rust 2024 (resolver 3), CXX-Qt 0.10 + QML (`QtQuick.Controls.Basic`/`Templates`, custom `Theme`/`I18n`/`Sg*`, no Kirigami), `smithay-client-toolkit`, `ratatui`, `zbus 6.8`, `nix`/`rustix`.
 Target: Linux Wayland (KWin 6, Hyprland, niri; tested on CachyOS + KDE Plasma).
 
 ## Commands

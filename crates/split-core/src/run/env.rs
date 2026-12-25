@@ -208,16 +208,19 @@ pub(super) fn resolve_proton(cfg: &Map<String, Value>) -> Option<PathBuf> {
         .unwrap_or_else(load_default_proton);
 
     if proton_name.is_empty() {
-        let re = Regex::new(
-            r#"(?m)^wine:\s*\n(?:[ \t]+.*\n)*?[ \t]+version:\s*['"]?([^'"\n#]+)['"]?"#,
-        )
-        .unwrap();
+        static LUTRIS_WINE_VERSION_RE: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| {
+                Regex::new(
+                    r#"(?m)^wine:\s*\n(?:[ \t]+.*\n)*?[ \t]+version:\s*['"]?([^'"\n#]+)['"]?"#,
+                )
+                .expect("lutris wine version regex")
+            });
         for wy in [
             home_dir().join(".config/lutris/runners/wine.yml"),
             home_dir().join(".local/share/lutris/runners/wine.yml"),
         ] {
             if let Ok(txt) = fs::read_to_string(&wy)
-                && let Some(caps) = re.captures(&txt)
+                && let Some(caps) = LUTRIS_WINE_VERSION_RE.captures(&txt)
             {
                 proton_name = caps[1].trim().to_string();
                 break;

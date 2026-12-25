@@ -1,4 +1,4 @@
-//! Window tiling backend (`split-tile`): KWin via zbus 6.6.0 (`zbus::block_on`), Hyprland, Niri.
+//! Window tiling backend (`split-tile`): KWin via zbus 6 (`zbus::block_on`), Hyprland, Niri.
 
 use crate::sysutil::{
     ensure_dir_0700, parse_kscreen_monitors, run_with_timeout, split_run_dir, which, write_atomic,
@@ -979,7 +979,7 @@ pub fn cli_main(args: &[String]) -> i32 {
         return 1;
     }
     let js_path_str = js_path.to_string_lossy().into_owned();
-    // Single persistent D-Bus session connection via zbus 6.6.0 `block_on`
+    // Single persistent D-Bus session connection via zbus 6 `block_on`
     let res = zbus::block_on(async {
         let conn = Connection::session().await.map_err(|e| e.to_string())?;
         if do_hide {

@@ -208,9 +208,10 @@ fn import_recipe(hdir: &Path, src: &Path, slug: &str, keep_hooks: bool) -> Resul
         })
         .unwrap_or(false);
     if !has_assets {
-        if let Some(txt) = sanitized_json {
-            write_atomic(&out_json, txt.as_bytes(), 0o644).map_err(|e| e.to_string())?;
-        }
+        let Some(txt) = sanitized_json else {
+            return Err("Recipe archive contains no recipe.json, handler.json, or assets.".into());
+        };
+        write_atomic(&out_json, txt.as_bytes(), 0o644).map_err(|e| e.to_string())?;
         println!("[split-recipe] Imported metadata-only recipe -> {}", out_json.display());
         return Ok(());
     }
@@ -530,5 +531,22 @@ mod tests {
         assert!(hdir.join("demo/assets/mod.ini").is_file());
         let saved = fs::read_to_string(hdir.join("demo.json")).unwrap();
         assert!(!saved.contains("pre_hooks"));
+    }
+
+    #[test]
+    fn import_recipe_zip_without_recipe_or_assets_errors() {
+        let td = tempfile::tempdir().unwrap();
+        let zip_p = td.path().join("template_only.zip");
+        let f = fs::File::create(&zip_p).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("game_template.json", opts).unwrap();
+        zw.write_all(br#"{"name":"Demo"}"#).unwrap();
+        zw.finish().unwrap();
+
+        let hdir = td.path().join("handlers");
+        let err = import_recipe(&hdir, &zip_p, "demo", false).unwrap_err();
+        assert!(err.contains("no recipe.json"));
+        assert!(!hdir.join("demo.json").exists());
     }
 }

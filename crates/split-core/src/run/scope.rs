@@ -1,4 +1,4 @@
-//! `systemd --user` transient `.scope` orchestration via `zbus 6.6.0` (`splitgames.md` §3).
+//! `systemd --user` transient `.scope` orchestration via `zbus 6` (`splitgames.md` §3).
 //!
 //! Creates a dedicated `splitgames-<slug>-p<slot>-<pid>.scope` unit for each launched
 //! player slot so resource limits (`CPUWeight`, `MemoryHigh`) and clean cgroup teardown

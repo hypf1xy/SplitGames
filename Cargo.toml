@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.4.12"
+version = "3.4.13"
 edition = "2024"
 license = "MIT"
 
@@ -30,16 +30,16 @@ thiserror = "2.0"
 regex = "1.13.1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 nix = { version = "0.32.0", features = ["fs", "poll", "signal", "process", "user"] }
-zbus = { version = "=6.6.0", default-features = false, features = ["default-rt", "proxy"] }
+zbus = { version = "6.8", default-features = false, features = ["default-rt", "proxy"] }
 goblin = { version = "0.10", default-features = false, features = ["std", "elf32", "elf64", "endian_fd", "pe32", "pe64"] }
-zip = { version = "9.9", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 tar = "0.4.46"
 flate2 = "1.1"
 zstd = "0.14.5"
-quick-xml = "0.42"
+quick-xml = "0.43"
 reqwest = { version = "0.13", features = ["blocking", "json"] }
 libc = "0.2"
-rustix = { version = "1.1.6", features = ["fs", "mount", "process", "net", "event", "thread", "system"] }
+rustix = { version = "1.1.7", features = ["fs", "mount", "process", "net", "event", "thread", "system"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 subtle = "2.6"
 crc32fast = "1.5"

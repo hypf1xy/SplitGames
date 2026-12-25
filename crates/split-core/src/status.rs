@@ -1179,7 +1179,7 @@ pub fn read_log_tail(path: &Path, max_bytes: u64) -> String {
     }
     let text = String::from_utf8_lossy(&buf);
     if truncated {
-        format!("... (son {} KiB) ...\n{text}", max_bytes / 1024)
+        format!("... (last {} KiB) ...\n{text}", max_bytes / 1024)
     } else {
         text.into_owned()
     }
@@ -1514,7 +1514,7 @@ mod tests {
         assert!(read_log_tail(&sym, 16).contains("Refused symlink"));
         let tail = read_log_tail(&real, 6);
         assert!(tail.ends_with("abcdef"));
-        assert!(tail.contains("... (son"));
+        assert!(tail.contains("... (last"));
     }
 
     #[test]

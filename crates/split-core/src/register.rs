@@ -121,6 +121,9 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
         .replace(['\r', '\n', '\0'], " ");
 
     let db_path = home.join(".local/share/lutris/pga.db");
+    if !db_path.is_file() {
+        return Err(format!("Lutris database not found: {}", db_path.display()));
+    }
     let games_dir = home.join(".local/share/lutris/games");
     fs::create_dir_all(&games_dir).map_err(|e| e.to_string())?;
 
