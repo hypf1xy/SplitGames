@@ -47,28 +47,28 @@ Releases from `v3.2.1` onward include `SplitGames-<tag>-x86_64.AppImage`, `split
 
 ```bash
 sha256sum -c SHA256SUMS
-chmod +x SplitGames-v3.4.8-x86_64.AppImage
+chmod +x SplitGames-<tag>-x86_64.AppImage
 ```
 
 The AppImage is built on Ubuntu 26.04 (glibc 2.43) with Qt 6 (`QtQuick.Controls.Basic`, without Kirigami) and a static runtime, so it does not require `libfuse2`. It works on CachyOS, Arch, Fedora, Ubuntu 26.04+, Debian Testing, and current SteamOS. On older distributions with glibc below 2.43, build from source instead.
 
 ```bash
-./SplitGames-v3.4.8-x86_64.AppImage            # Normal window mode (default; F11 or header button toggles Big Picture)
-./SplitGames-v3.4.8-x86_64.AppImage --gamepad  # Big Picture fullscreen + gamepad navigation
-./SplitGames-v3.4.8-x86_64.AppImage --tui      # Terminal UI
-./SplitGames-v3.4.8-x86_64.AppImage --cli split-run <slug>
-./SplitGames-v3.4.8-x86_64.AppImage --extract-net ./splitgames-net
+./SplitGames-<tag>-x86_64.AppImage            # Normal window mode (default; F11 or header button toggles Big Picture)
+./SplitGames-<tag>-x86_64.AppImage --gamepad  # Big Picture fullscreen + gamepad navigation
+./SplitGames-<tag>-x86_64.AppImage --tui      # Terminal UI
+./SplitGames-<tag>-x86_64.AppImage --cli split-run <slug>
+./SplitGames-<tag>-x86_64.AppImage --extract-net ./splitgames-net
 ```
 
 Root helpers cannot run from a user-mounted AppImage. `--extract-net` copies `split-netexec`, `split-lan-relay`, and `system/` into a local directory so you can review and install them with `sudo`. See [Optional: virtual LAN (netns)](#optional-virtual-lan-netns).
 
 ### 2. Prebuilt tarball and `install.sh`
 
-Extract `splitgames-<tag>-linux-x86_64.tar.gz` and run `install.sh` from inside it (or from a cloned repo). It installs user binaries to `~/.local/bin`, creates the 22 multicall symlinks listed in `install.sh`, and installs icons and `.desktop` files. Pass `--with-net` to install `/usr/local/sbin/split-netexec`, `/usr/local/sbin/split-lan-relay`, `/usr/local/sbin/split-net-setup`, and `/usr/local/sbin/split-net-diag` via `sudo` (systemd units in `system/` are installed and enabled separately; `--with-net` prints a restart hint if `split-lan-relay.service` is active). Pass `--build` to force a local release build.
+Extract `splitgames-<tag>-linux-x86_64.tar.gz` and run `install.sh` from inside it (or from a cloned repo). It installs user binaries to `~/.local/bin`, creates the 23 multicall symlinks listed in `install.sh`, and installs icons and `.desktop` files. Pass `--with-net` to install `/usr/local/sbin/split-netexec`, `/usr/local/sbin/split-lan-relay`, `/usr/local/sbin/split-net-setup`, and `/usr/local/sbin/split-net-diag` via `sudo` (systemd units in `system/` are installed and enabled separately; `--with-net` prints a restart hint if `split-lan-relay.service` is active). Pass `--build` to force a local release build.
 
 ```bash
-tar -xzf splitgames-v3.4.8-linux-x86_64.tar.gz
-cd splitgames-v3.4.8-linux-x86_64
+tar -xzf splitgames-<tag>-linux-x86_64.tar.gz
+cd splitgames-<tag>-linux-x86_64
 ./install.sh
 ./install.sh --with-net
 ```
@@ -107,9 +107,9 @@ install -m 755 target/release/split-gui      ~/.local/bin/split-gui-rs
 install -m 755 target/release/split-backdrop ~/.local/bin/split-backdrop
 install -m 755 target/release/split-tui      ~/.local/bin/split-tui
 
-for name in split-add split-audio split-backup split-chord split-deps split-emu-cfg \
-            split-handler split-handler.py split-modpack split-pad split-recipe \
-            split-register split-remote split-remove split-run split-scan \
+for name in split-add split-audio split-backup split-chord split-deps split-doctor \
+            split-emu-cfg split-handler split-handler.py split-modpack split-pad \
+            split-recipe split-register split-remote split-remove split-run split-scan \
             split-steam-shortcut split-stop split-stream split-tile split-upgrade \
             split-wrap; do
   ln -sf ~/.local/bin/splitgames ~/.local/bin/"$name"
@@ -156,7 +156,7 @@ Terminal UI (useful over SSH):
 split-tui
 ```
 
-If you are using the AppImage, prefix CLI calls with `./SplitGames-v3.4.8-x86_64.AppImage --cli` (for example `--cli split-run <slug>`).
+If you are using the AppImage, prefix CLI calls with `./SplitGames-<tag>-x86_64.AppImage --cli` (for example `--cli split-run <slug>`).
 
 ## How it works
 
@@ -262,7 +262,7 @@ Common commands:
 <summary>All commands</summary>
 
 Launcher and management:
-- `split-gui-rs [--smoke] [--gamepad]`: desktop launcher.
+- `split-gui-rs [--smoke] [--gamepad|--fullscreen|--windowed]`: desktop launcher (`F11` toggles Big Picture).
 - `split-tui [--smoke]`: `ratatui` terminal launcher.
 - `splitgames scan <game-dir> [--max-depth N]` (also symlinked as `split-scan` in manual installs): scan a game directory and emit a draft manifest plus validation warnings as JSON.
 - `split-add <lutris-slug|file> [flags]`: configure a Lutris entry or direct file (`.exe`, `.AppImage`, `.sh`, `.yml`).
@@ -389,16 +389,16 @@ All data paths stay compatible with `legacy-python`:
 - `~/.config/split-gui/ui.json`: global GUI defaults, theme, and window state
 - `$XDG_RUNTIME_DIR/split-run/`: active session files, tiling script, and logs
 
-Run the same checks as CI:
+Run the same checks as CI (or run `./scripts/check.sh`, passing `--no-gui` without Qt 6):
 
 ```bash
-cargo clippy -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc --all-targets -- -D warnings
-cargo test -p split-core --lib
-cargo test -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc
-cargo audit
+cargo clippy --locked -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc --all-targets -- -D warnings
+cargo test --locked -p split-core --lib
+cargo test --locked -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-backdrop -p split-tui
+cargo audit --deny unsound
 ```
 
-CI runs on `ubuntu-26.04` with four jobs: `check-and-test` (the 9 non-GUI crates above), `shellcheck` on `system/sbin/`, `gui` (`cargo clippy --locked -p split-gui --all-targets -- -D warnings`, Qt 6 build without Kirigami, `qmllint` on all 26 QML files, and `QT_QPA_PLATFORM=offscreen ./target/debug/split-gui --smoke`), and `audit` (`cargo audit`).
+CI runs on `ubuntu-26.04` with SHA-pinned actions and four jobs: `check-and-test` (the 9 non-GUI crates above), `shellcheck` on `system/sbin/`, `install.sh`, and `scripts/*.sh`, `gui` (`cargo clippy --locked -p split-gui --all-targets -- -D warnings`, Qt 6 build without Kirigami, `cargo test --locked -p split-gui`, `qmllint` on all 26 QML files, and `QT_QPA_PLATFORM=offscreen ./target/debug/split-gui --smoke`), and `audit` (`cargo audit --deny unsound`). Tagged releases also attach Sigstore/SLSA build provenance attestations (`gh attestation verify`).
 
 ## Troubleshooting
 
@@ -431,7 +431,7 @@ The rest of SplitGames runs on these projects:
 - [fuse-overlayfs](https://github.com/containers/fuse-overlayfs) layers per-player writes over a shared game directory.
 - [Lutris](https://github.com/lutris/lutris) supplies runner paths and game library metadata.
 - [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) launches non-Steam Windows games through Proton inside the Steam Linux Runtime.
-- [gbe_fork](https://github.com/Detanup01/gbe_fork) by Detanup01 handle local Steam LAN emulation.
+- [gbe_fork](https://github.com/Detanup01/gbe_fork) by Detanup01 handles local Steam LAN emulation.
 - [CXX-Qt](https://github.com/KDAB/cxx-qt) and [Qt 6](https://www.qt.io/) (`QtQuick.Controls.Basic` and `QtQuick.Templates`) form the desktop UI.
 
 ## License

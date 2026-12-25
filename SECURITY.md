@@ -41,7 +41,9 @@ Config writes use atomic temp file creation and rename. Remote dependency downlo
 
 ## Dependency audits
 
-As of December 22, 2026, `cargo audit 0.23.0` reports zero vulnerabilities across 467 crate dependencies (1683 advisories checked), including `serde_json 1.0.157` (RUSTSEC-2026-0650) and `serde-saphyr 3.1.0`.
+As of December 26, 2026, `cargo audit 0.23.0` reports zero vulnerabilities across 467 crate dependencies (1691 advisories checked), including `serde_json 1.0.157` (RUSTSEC-2026-0650), `serde-saphyr 3.1.0`, `zbus 6.8.0`, `quick-xml 0.43.0`, `zip 9.10.1`, and `rustix 1.1.7`.
+
+GitHub Actions workflows pin third-party actions to full commit SHAs (updated weekly by Dependabot) and attach Sigstore/SLSA build provenance attestations (`actions/attest-build-provenance`) to tagged releases.
 
 `.cargo/audit.toml` temporarily ignores three `unmaintained` advisories: `RUSTSEC-2026-0370` (`zvariant`), `RUSTSEC-2026-0371` (`zbus_names`), and `RUSTSEC-2026-0372` (`zvariant_derive`). Those crates were merged into `zbus 6.0` and are pulled in only by `ksni 0.3.9` (which still uses `zbus 5`). None of the three describe an exploitable vulnerability; remove `.cargo/audit.toml` once `ksni` updates to `zbus 6`.
 

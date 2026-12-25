@@ -9,11 +9,15 @@ Thank you for helping improve SplitGames!
 
 ## Local Setup and Verification
 
-Run these checks before opening a pull request:
+Run these checks before opening a pull request (or run `scripts/check.sh`, passing `--no-gui` without Qt 6):
 
 ```bash
-cargo clippy -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net --all-targets -- -D warnings
-cargo test -p split-core --lib
-cargo test -p split-net
-cargo audit
-shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag
+cargo clippy --locked -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc --all-targets -- -D warnings
+cargo clippy --locked -p split-gui --all-targets -- -D warnings
+cargo test --locked -p split-core --lib
+cargo test --locked -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-backdrop -p split-tui -p split-gui
+cargo audit --deny unsound
+shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag install.sh scripts/build-appimage.sh scripts/split-update scripts/check.sh
+```
+
+For `split-gui` changes, CI also runs `qmllint` on all QML files under `crates/split-gui` and an offscreen `split-gui --smoke` check.

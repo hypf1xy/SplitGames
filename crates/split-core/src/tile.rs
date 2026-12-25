@@ -710,7 +710,8 @@ pub fn build_kwin_js_with_session(
         .unwrap_or_else(|| "null".into());
     let lines = [
         "(function() {".to_string(),
-        "  if (globalThis.__sgCleanup) { try { globalThis.__sgCleanup(); } catch (e) {} }".into(),
+        "  var sgRoot = (typeof globalThis !== 'undefined') ? globalThis : (this || null);".into(),
+        "  if (sgRoot && sgRoot.__sgCleanup) { try { sgRoot.__sgCleanup(); } catch (e) {} }".into(),
         format!("  var geo = {geo_j}; var extra = {extra_j}; var targetPids = {pids_j}; var sessionToken = {tok_j};"),
         "  var wsConns = [], winConns = {}, watched = {}, retries = {};".into(),
         "  function isTarget(w) {".into(),
@@ -727,7 +728,7 @@ pub fn build_kwin_js_with_session(
         "  var initDone = false, tiling = false;".into(),
         "  function disconnectWin(wid) { var cs = winConns[wid]; if (cs) { for (var j = 0; j < cs.length; j++) { try { cs[j].sig.disconnect(cs[j].fn); } catch (e) {} } delete winConns[wid]; delete watched[wid]; delete retries[wid]; } }".into(),
         "  function cleanup() { for (var i = 0; i < wsConns.length; i++) { try { wsConns[i].sig.disconnect(wsConns[i].fn); } catch (e) {} } wsConns = []; for (var wid in winConns) { disconnectWin(wid); } }".into(),
-        "  globalThis.__sgCleanup = cleanup; globalThis.__sgSessionToken = sessionToken;".into(),
+        "  if (sgRoot) { sgRoot.__sgCleanup = cleanup; sgRoot.__sgSessionToken = sessionToken; }".into(),
         "  function listWins() { if (workspace && workspace.windowList) return workspace.windowList(); if (workspace && workspace.clientList) return workspace.clientList(); return []; }".into(),
         "  function enforceGeom(w, g, wid, keepTop) {".into(),
         "    try { if (w.fullScreen) w.fullScreen = false; w.setMaximize(false, false); w.noBorder = true; w.keepAbove = keepTop; } catch (e) {}".into(),
@@ -1063,6 +1064,9 @@ mod tests {
         assert!(js.contains("function cleanup()"));
         assert!(js.contains("disconnectWin"));
         assert!(js.contains("bindWs(workspace.windowRemoved, onRemoved)"));
+        assert!(js.contains("typeof globalThis !== 'undefined'"));
+        assert!(!js.contains("if (globalThis."));
+        assert!(!js.contains("\n  globalThis."));
     }
 
     #[test]

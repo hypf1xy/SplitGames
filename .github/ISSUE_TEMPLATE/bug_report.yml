@@ -26,7 +26,7 @@ body:
     id: version
     attributes:
       label: SplitGames version or commit
-      placeholder: "v3.0.1 / f8d09c7"
+      placeholder: "splitgames --version / git rev-parse --short HEAD"
     validations:
       required: true
 
@@ -34,7 +34,7 @@ body:
     id: environment
     attributes:
       label: Distro, kernel, and Wayland compositor
-      placeholder: "CachyOS, kernel 6.x, KDE Plasma 6.8 Wayland"
+      placeholder: "CachyOS, kernel 7.x, KDE Plasma 6.8 Wayland"
     validations:
       required: true
 
