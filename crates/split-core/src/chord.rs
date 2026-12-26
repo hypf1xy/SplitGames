@@ -59,7 +59,7 @@ pub fn run_chord(slug: &str, sid: &str, hold_sec: f64, event_paths: &[String]) {
             return;
         }
 
-        let ready: Vec<usize> = {
+        let ready: Vec<(usize, bool, bool)> = {
             let mut pfds: Vec<PollFd<'_>> = devs
                 .iter()
                 .map(|w| PollFd::new(w.dev.as_fd(), PollFlags::POLLIN))
@@ -73,13 +73,12 @@ pub fn run_chord(slug: &str, sid: &str, hold_sec: f64, event_paths: &[String]) {
                 .enumerate()
                 .filter_map(|(i, pfd)| {
                     let rev = pfd.revents().unwrap_or(PollFlags::empty());
-                    if rev.intersects(
-                        PollFlags::POLLIN
-                            | PollFlags::POLLERR
-                            | PollFlags::POLLHUP
-                            | PollFlags::POLLNVAL,
-                    ) {
-                        Some(i)
+                    let has_in = rev.contains(PollFlags::POLLIN);
+                    let has_hup_err = rev.intersects(
+                        PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL,
+                    );
+                    if has_in || has_hup_err {
+                        Some((i, has_in && !rev.contains(PollFlags::POLLNVAL), has_hup_err))
                     } else {
                         None
                     }
@@ -89,37 +88,46 @@ pub fn run_chord(slug: &str, sid: &str, hold_sec: f64, event_paths: &[String]) {
 
         let now = Instant::now();
         let mut dead = Vec::new();
-        for idx in ready {
-            let w = &mut devs[idx];
-            match w.dev.fetch_events() {
-                Ok(iter) => {
-                    for ev in iter {
-                        if let EventSummary::Key(_, code, value) = ev.destructure() {
-                            match code {
-                                KeyCode::BTN_START => {
-                                    if value == 1 || value == 2 {
-                                        w.start_held = true;
-                                    } else if value == 0 {
-                                        w.start_held = false;
+        for (idx, can_read, has_hup_err) in ready {
+            if can_read {
+                let w = &mut devs[idx];
+                match w.dev.fetch_events() {
+                    Ok(iter) => {
+                        for ev in iter {
+                            if let EventSummary::Key(_, code, value) = ev.destructure() {
+                                match code {
+                                    KeyCode::BTN_START => {
+                                        if value == 1 || value == 2 {
+                                            w.start_held = true;
+                                        } else if value == 0 {
+                                            w.start_held = false;
+                                        }
                                     }
-                                }
-                                KeyCode::BTN_SELECT => {
-                                    if value == 1 || value == 2 {
-                                        w.select_held = true;
-                                    } else if value == 0 {
-                                        w.select_held = false;
+                                    KeyCode::BTN_SELECT => {
+                                        if value == 1 || value == 2 {
+                                            w.select_held = true;
+                                        } else if value == 0 {
+                                            w.select_held = false;
+                                        }
                                     }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => {
+                        dead.push(idx);
+                        continue;
+                    }
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) if matches!(e.raw_os_error(), Some(19 | 5 | 9)) => {
-                    dead.push(idx);
-                }
-                Err(_) => {}
+            }
+            if has_hup_err {
+                dead.push(idx);
             }
         }
         for idx in dead.into_iter().rev() {

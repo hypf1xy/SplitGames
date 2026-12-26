@@ -524,7 +524,10 @@ fn ensure_obj<'a>(m: &'a mut Map<String, Value>, k: &str) -> &'a mut Map<String,
     if !m.get(k).is_some_and(Value::is_object) {
         m.insert(k.to_string(), Value::Object(Map::new()));
     }
-    m.get_mut(k).and_then(Value::as_object_mut).unwrap()
+    match m.get_mut(k) {
+        Some(Value::Object(obj)) => obj,
+        _ => unreachable!("inserted Value::Object above"),
+    }
 }
 
 fn upgrade_game(

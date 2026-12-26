@@ -189,22 +189,19 @@ fn parse_yml_fallback(text: &str) -> Map<String, Value> {
         if st.is_empty() || st.starts_with('#') || st.starts_with('-') {
             continue;
         }
-        let ind = (raw.len() - raw.trim_start_matches(' ').len()) as i32;
-        while stack.len() > 1 && ind <= stack.last().unwrap().0 {
-            stack.pop();
-        }
         let Some((k, v_raw)) = st.split_once(':') else {
             continue;
         };
+        let ind = (raw.len() - raw.trim_start_matches(' ').len()) as i32;
+        while stack.len() > 1 && stack.last().is_some_and(|top| ind <= top.0) {
+            stack.pop();
+        }
         let key = k.trim().to_string();
         let mut val = v_raw.trim().to_string();
         let path_keys: Vec<String> = stack[1..].iter().map(|(_, p)| p.clone()).collect();
         let mut target = &mut root;
         for pk in &path_keys {
-            if !target.get(pk).is_some_and(Value::is_object) {
-                target.insert(pk.clone(), Value::Object(Map::new()));
-            }
-            target = target.get_mut(pk).and_then(Value::as_object_mut).unwrap();
+            target = ensure_obj(target, pk);
         }
         if val.is_empty() {
             target.insert(key.clone(), Value::Object(Map::new()));
@@ -675,7 +672,10 @@ fn ensure_obj<'a>(m: &'a mut Map<String, Value>, k: &str) -> &'a mut Map<String,
     if !m.get(k).is_some_and(Value::is_object) {
         m.insert(k.to_string(), Value::Object(Map::new()));
     }
-    m.get_mut(k).and_then(Value::as_object_mut).unwrap()
+    match m.get_mut(k) {
+        Some(Value::Object(obj)) => obj,
+        _ => unreachable!("inserted Value::Object above"),
+    }
 }
 
 fn make_eos_cfg(
@@ -1177,8 +1177,9 @@ pub(crate) fn update_configs_main_file(src_opt: Option<&Path>, dst: &Path) -> Re
                      seen_keys: &mut BTreeMap<&str, BTreeSet<&str>>,
                      out: &mut Vec<String>,
                      changed: &mut bool| {
-        if let Some((_, kvs)) = req.iter().find(|(sn, _)| *sn == sec) {
-            let sk = seen_keys.get_mut(sec).unwrap();
+        if let Some((_, kvs)) = req.iter().find(|(sn, _)| *sn == sec)
+            && let Some(sk) = seen_keys.get_mut(sec)
+        {
             for (rk, rv) in *kvs {
                 if sk.insert(*rk) {
                     out.push(format!("{rk}={rv}"));
@@ -1206,8 +1207,9 @@ pub(crate) fn update_configs_main_file(src_opt: Option<&Path>, dst: &Path) -> Re
             && let Some((k, v)) = st.split_once('=')
         {
             let kl = k.trim().to_lowercase();
-            if let Some((rk, rv)) = kvs.iter().find(|(rk, _)| *rk == kl.as_str()) {
-                let sk = seen_keys.get_mut(cur_sec.as_str()).unwrap();
+            if let Some((rk, rv)) = kvs.iter().find(|(rk, _)| *rk == kl.as_str())
+                && let Some(sk) = seen_keys.get_mut(cur_sec.as_str())
+            {
                 if sk.insert(*rk) {
                     if v.trim() != *rv {
                         out.push(format!("{rk}={rv}"));
@@ -1985,8 +1987,7 @@ pub fn cli_main(args: &[String]) -> i32 {
         if let Some(ref de) = direct_exe {
             let gr = de.parent().unwrap_or(Path::new("/")).to_path_buf();
             (de.clone(), gr, false, String::new(), String::new())
-        } else {
-            let yp = yml_path.as_ref().unwrap();
+        } else if let Some(ref yp) = yml_path {
             tree = parse_yml_tree(yp);
             let gsec = tree
                 .get("game")
@@ -2049,6 +2050,9 @@ pub fn cli_main(args: &[String]) -> i32 {
                 hw = true;
             }
             (PathBuf::from(ex), gr, hw, sp, ea)
+        } else {
+            println!("ERROR: Missing game executable or Lutris YAML.");
+            return 1;
         };
 
     if exe_abs.as_os_str().is_empty() || !exe_abs.is_file() || !gameroot.is_dir() {
@@ -3405,6 +3409,14 @@ mod tests {
         assert_eq!(yml["game"]["exe"], "/tmp/a");
         assert_eq!(yml["game"]["args"], "-lan");
         assert_eq!(yml["system"]["disable_runtime"], "true");
+
+        let yml_nested = parse_yml_fallback("game:\n  sub:\n    nested: value\n  sub: scalar\n  sub2:\n    k: v\n");
+        assert_eq!(yml_nested["game"]["sub"], "scalar");
+        assert_eq!(yml_nested["game"]["sub2"]["k"], "v");
+
+        let yml_scalar_to_nested =
+            parse_yml_fallback("game:\n  sub: scalar\n  bare continuation\n  sub:\n    nested: value\n");
+        assert_eq!(yml_scalar_to_nested["game"]["sub"]["nested"], "value");
     }
 
     #[test]

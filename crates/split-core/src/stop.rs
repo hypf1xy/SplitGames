@@ -112,7 +112,15 @@ fn find_pids(slug: Option<&str>, mnt_prefixes: &[String], include_wineserver: bo
         }
         // Track native backend `__ns-helper` processes via userns-{slug}-{slot}.json below,
         // otherwise skip general splitgames helper scripts.
-        let is_ns_helper = parts.iter().take(3).any(|a| a == "__ns-helper" || a == "--ns-helper");
+        let is_split_bin = parts
+            .iter()
+            .take(4)
+            .any(|a| matches!(path_basename(a).to_ascii_lowercase().as_str(), "splitgames" | "split-wrap"));
+        let is_ns_helper = is_split_bin
+            && parts
+                .iter()
+                .take(3)
+                .any(|a| a == "__ns-helper" || a == "--ns-helper");
         if !is_ns_helper
             && parts
                 .iter()
@@ -121,10 +129,9 @@ fn find_pids(slug: Option<&str>, mnt_prefixes: &[String], include_wineserver: bo
         {
             continue;
         }
-        if let Some(s) = slug
-            && is_ns_helper
+        if is_ns_helper
             && let Some(uid) = crate::run::session::pid_userns_id(pid)
-            && crate::run::session::tracked_userns_ids(&split_run_dir(), s).contains(&uid)
+            && crate::run::session::tracked_userns_ids_for(&split_run_dir(), slug).contains(&uid)
         {
             targets.push(pid);
             continue;
@@ -847,5 +854,28 @@ mod stop_hardening_tests {
         assert!(read_bounded_no_symlink(&link, 16).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracked_userns_ids_for_handles_slug_and_slugless() {
+        let dir = tempfile::tempdir().expect("td");
+        fs::write(
+            dir.path().join("userns-demo-game-1.json"),
+            r#"{"userns_dev": 4, "userns_ino": 12345}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("userns-other-2.json"),
+            r#"{"userns_dev": 4, "userns_ino": 99999}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            crate::run::session::tracked_userns_ids_for(dir.path(), Some("demo-game")),
+            vec![(4, 12345)]
+        );
+        let all = crate::run::session::tracked_userns_ids_for(dir.path(), None);
+        assert!(all.contains(&(4, 12345)));
+        assert!(all.contains(&(4, 99999)));
     }
 }

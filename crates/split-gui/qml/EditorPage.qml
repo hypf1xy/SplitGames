@@ -87,8 +87,8 @@ Item {
     function loadGame(targetSlug) {
         if (!targetSlug) return
         let d = {}
-        try { d = JSON.parse(backend.loadGameJson(targetSlug) || "{}") } catch (e) { showMsg("JSON Error", String(e)); return }
-        if (!d || typeof d !== "object" || Array.isArray(d)) { showMsg("JSON Error", "Root JSON must be an object."); return }
+        try { d = JSON.parse(backend.loadGameJson(targetSlug) || "{}") } catch (e) { showMsg(I18n.tr("JSON Error", "JSON Hatası"), String(e)); return }
+        if (!d || typeof d !== "object" || Array.isArray(d)) { showMsg(I18n.tr("JSON Error", "JSON Hatası"), I18n.tr("Root JSON must be an object.", "Kök JSON bir nesne olmalıdır.")); return }
         loading = true; slug = targetSlug; rawObj = d
         const gIdx = ed.gameModel.indexOfSlug(targetSlug); if (gIdx >= 0) gameCombo.currentIndex = gIdx
         edName.text = String(d.name !== undefined ? d.name : targetSlug)
@@ -173,8 +173,8 @@ Item {
     function parseInts(raw, minVal, label, validate) {
         const toks = raw.split(",").map(s => s.trim()).filter(Boolean), out = []
         for (let i = 0; i < toks.length; i++) {
-            if (!/^-?[0-9]+$/.test(toks[i])) { if (validate) showMsg("Error", label + ": '" + toks[i] + "'"); return null }
-            const v = parseInt(toks[i], 10); if (v < minVal) { if (validate) showMsg("Error", label + " >= " + minVal); return null }
+            if (!/^-?[0-9]+$/.test(toks[i])) { if (validate) showMsg(I18n.t("common.error"), label + ": '" + toks[i] + "'"); return null }
+            const v = parseInt(toks[i], 10); if (v < minVal) { if (validate) showMsg(I18n.t("common.error"), label + " >= " + minVal); return null }
             out.push(v)
         }
         return out
@@ -207,7 +207,7 @@ Item {
         if (!cbExitChord.checked) d.exit_chord = false; else delete d.exit_chord
         if (cbHidraw.currentText === "true") d.hidraw = true; else if (cbHidraw.currentText === "false") d.hidraw = false; else delete d.hidraw
         const ap = edAppid.text.trim()
-        if (ap && !/^[0-9]+$/.test(ap)) { if (validate) { showMsg("Error", "Steam AppID must be numeric."); return null } d.steam_appid = ap } else d.steam_appid = ap ? parseInt(ap, 10) : null
+        if (ap && !/^[0-9]+$/.test(ap)) { if (validate) { showMsg(I18n.t("common.error"), I18n.tr("Steam AppID must be numeric.", "Steam AppID yalnızca rakamlardan oluşmalıdır.")); return null } d.steam_appid = ap } else d.steam_appid = ap ? parseInt(ap, 10) : null
         const profs = edProfs.text.split(",").map(s => s.trim()).filter(Boolean); if (profs.length > 0) d.profiles = profs; else delete d.profiles
         const bMat = (rows) => { const mat = []; let last = -1; for (let i = 0; i < 4; i++) { const t = rows[i].split(",").map(s => s.trim()).filter(Boolean); mat.push(t); if (t.length > 0) last = i } return last >= 0 ? mat.slice(0, last + 1) : null }
         const pkm = bMat([edKbd0.text, edKbd1.text, edKbd2.text, edKbd3.text]); if (pkm) d.player_kbd_events = pkm; else delete d.player_kbd_events
@@ -220,14 +220,14 @@ Item {
     function saveCurrent() {
         if (!slug) return
         let payload = ""; if (jsonDirty) payload = jsonEdit.text; else { const d = collectDict(true); if (!d) return; payload = JSON.stringify(d) }
-        let res = {}; try { res = JSON.parse(backend.saveGameJson(slug, payload) || "{}") } catch (e) { showMsg("Save Error", String(e)); return }
-        if (res.err) { showMsg("Save Error", res.err); return }
+        let res = {}; try { res = JSON.parse(backend.saveGameJson(slug, payload) || "{}") } catch (e) { showMsg(I18n.tr("Save Error", "Kayıt Hatası"), String(e)); return }
+        if (res.err) { showMsg(I18n.tr("Save Error", "Kayıt Hatası"), res.err); return }
         loadGame(slug)
         if (res.need_add) showMsg(I18n.tr("DLL Update Needed", "DLL Güncellemesi Gerekli"), I18n.tr("Emulator settings changed. Run split-add to update overlay DLLs.", "Emülatör ayarları değişti. Katman DLL'lerini güncellemek için split-add çalıştırın."), true)
     }
     function applyScanResult(rawJson) {
-        let res = {}; try { res = JSON.parse(rawJson || "{}") } catch (e) { showMsg("Scan Error", String(e)); return }
-        if (!res.ok || !res.profile || !res.profile.draft) { showMsg("Scan Failed", String(res.error || "Unknown error.")); return }
+        let res = {}; try { res = JSON.parse(rawJson || "{}") } catch (e) { showMsg(I18n.tr("Scan Error", "Tarama Hatası"), String(e)); return }
+        if (!res.ok || !res.profile || !res.profile.draft) { showMsg(I18n.tr("Scan Failed", "Tarama Başarısız"), String(res.error || I18n.tr("Unknown error.", "Bilinmeyen hata."))); return }
         const draft = res.profile.draft, signals = Array.isArray(res.profile.signals) ? res.profile.signals : []
         const warns = (Array.isArray(res.profile.warnings) ? res.profile.warnings : []).concat(Array.isArray(res.validation_warnings) ? res.validation_warnings : [])
         const backs = Array.isArray(draft.backends) ? draft.backends.map(b => b && b.kind).filter(Boolean) : []
@@ -270,13 +270,13 @@ Item {
                     Basic.Menu {
                         id: actionsMenu; y: parent.height
                         background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusMd }
-                        Basic.MenuItem { text: "Refresh Shortcut"; onTriggered: ed.runSlugAct("split-register", "split-register", []) }
-                        Basic.MenuItem { text: "Add Steam Shortcut"; onTriggered: ed.runSlugAct("split-steam-shortcut", "split-steam-shortcut", []) }
-                        Basic.MenuItem { text: "Upgrade Game"; onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--no-context"]) }
-                        Basic.MenuItem { text: "Upgrade (--force)"; onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--force", "--no-context"]) }
-                        Basic.MenuItem { text: "Run Checks"; onTriggered: ed.runSlugAct("split-update", "split-update", []) }
-                        Basic.MenuItem { text: "Prepare Stream P1"; onTriggered: ed.runSlugAct("split-stream", "split-stream", ["--prepare", "1"]) }
-                        Basic.MenuItem { text: "Export Recipe ZIP…"; onTriggered: { if (ed.slug) ed.openPicker("export_recipe", "save", backend.homeUrl, "ZIP (*.zip)") } }
+                        Basic.MenuItem { text: I18n.tr("Refresh Shortcut", "Kısayolu Yenile"); onTriggered: ed.runSlugAct("split-register", "split-register", []) }
+                        Basic.MenuItem { text: I18n.tr("Add Steam Shortcut", "Steam Kısayolu Ekle"); onTriggered: ed.runSlugAct("split-steam-shortcut", "split-steam-shortcut", []) }
+                        Basic.MenuItem { text: I18n.tr("Upgrade Game", "Oyunu Güncelle"); onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--no-context"]) }
+                        Basic.MenuItem { text: I18n.tr("Upgrade (--force)", "Güncelle (--force)"); onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--force", "--no-context"]) }
+                        Basic.MenuItem { text: I18n.tr("Run Checks", "Kontrolleri Çalıştır"); onTriggered: ed.runSlugAct("split-update", "split-update", []) }
+                        Basic.MenuItem { text: I18n.tr("Prepare Stream P1", "Yayın P1 Hazırla"); onTriggered: ed.runSlugAct("split-stream", "split-stream", ["--prepare", "1"]) }
+                        Basic.MenuItem { text: I18n.tr("Export Recipe ZIP…", "Tarif ZIP Dışa Aktar…"); onTriggered: { if (ed.slug) ed.openPicker("export_recipe", "save", backend.homeUrl, "ZIP (*.zip)") } }
                     }
                 }
                 SgButton { variant: "primary"; text: I18n.t("common.save"); enabled: ed.slug.length > 0; onClicked: ed.saveCurrent() }

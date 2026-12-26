@@ -548,6 +548,19 @@ fn collect_attrs(bs: &BytesStart<'_>) -> Result<Vec<(String, String)>, String> {
     Ok(attrs)
 }
 
+fn contains_dtd_or_entity(xml: &str) -> bool {
+    let low = xml.to_ascii_lowercase();
+    let mut rest = low.as_str();
+    while let Some(pos) = rest.find("<!") {
+        let after = rest[pos + 2..].trim_start();
+        if after.starts_with("doctype") || after.starts_with("entity") {
+            return true;
+        }
+        rest = &rest[pos + 2..];
+    }
+    false
+}
+
 pub fn apply_xml_patch(
     path: &Path,
     xpath: &str,
@@ -584,8 +597,7 @@ pub fn apply_xml_patch(
         TextEncoding::Utf8
     };
     let xml = decode_xml_bytes(&raw);
-    let low = xml.to_lowercase();
-    if low.contains("<!doctype") || low.contains("<!entity") {
+    if contains_dtd_or_entity(&xml) {
         return Err(format!(
             "Refusing XML with DTD/ENTITY declaration: {}",
             path.display()
@@ -1023,6 +1035,14 @@ mod tests {
         let f2 = dir.path().join("ent.xml");
         fs::write(&f2, "<r><!entity x 'y'><a/></r>").unwrap();
         assert!(apply_xml_patch(&f2, "a", "1", None).is_err());
+
+        let f3 = dir.path().join("ws_dtd.xml");
+        fs::write(&f3, "<r><!  DOCTYPE foo><a/></r>").unwrap();
+        assert!(apply_xml_patch(&f3, "a", "1", None).is_err());
+
+        let f4 = dir.path().join("ws_ent.xml");
+        fs::write(&f4, "<r><!\n\tENTITY x 'y'><a/></r>").unwrap();
+        assert!(apply_xml_patch(&f4, "a", "1", None).is_err());
     }
 
     #[test]

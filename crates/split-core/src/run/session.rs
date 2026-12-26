@@ -109,7 +109,14 @@ pub(super) fn accumulate_process_counts(
 }
 
 pub(crate) fn tracked_userns_ids(sdir: &Path, slug: &str) -> Vec<(u64, u64)> {
-    let prefix = format!("userns-{slug}-");
+    tracked_userns_ids_for(sdir, Some(slug))
+}
+
+pub(crate) fn tracked_userns_ids_for(sdir: &Path, slug: Option<&str>) -> Vec<(u64, u64)> {
+    let prefix = match slug {
+        Some(s) => format!("userns-{s}-"),
+        None => "userns-".to_string(),
+    };
     let Ok(rd) = fs::read_dir(sdir) else {
         return Vec::new();
     };
@@ -119,7 +126,17 @@ pub(crate) fn tracked_userns_ids(sdir: &Path, slug: &str) -> Vec<(u64, u64)> {
         let Some(rest) = name.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".json")) else {
             continue;
         };
-        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        let slot_ok = match slug {
+            Some(_) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+            None => rest
+                .rsplit_once('-')
+                .is_some_and(|(sg, slot)| {
+                    crate::sysutil::valid_slug(sg)
+                        && !slot.is_empty()
+                        && slot.bytes().all(|b| b.is_ascii_digit())
+                }),
+        };
+        if !slot_ok {
             continue;
         }
         let Ok(raw) = fs::read_to_string(entry.path()) else {

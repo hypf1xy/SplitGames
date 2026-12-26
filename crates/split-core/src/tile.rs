@@ -725,16 +725,18 @@ pub fn build_kwin_js_with_session(
         "    if (rc === 'lutris' || rc === 'konsole' || rc === 'dolphin' || rc === 'firefox' || rc === 'plasmashell' || rc === 'steam') return false;".into(),
         "    for (var k = 0; k < extra.length; k++) { if (extra[k] && s.indexOf(extra[k]) >= 0) return true; }".into(),
         "    return false; }".into(),
-        "  var initDone = false, tiling = false;".into(),
+        "  var initDone = false, tiling = false, disposed = false;".into(),
+        "  var t1 = new QTimer(); t1.interval = 60; t1.singleShot = true;".into(),
+        "  var t2 = new QTimer(); t2.interval = 400; t2.singleShot = true;".into(),
         "  function disconnectWin(wid) { var cs = winConns[wid]; if (cs) { for (var j = 0; j < cs.length; j++) { try { cs[j].sig.disconnect(cs[j].fn); } catch (e) {} } delete winConns[wid]; delete watched[wid]; delete retries[wid]; } }".into(),
-        "  function cleanup() { for (var i = 0; i < wsConns.length; i++) { try { wsConns[i].sig.disconnect(wsConns[i].fn); } catch (e) {} } wsConns = []; for (var wid in winConns) { disconnectWin(wid); } }".into(),
+        "  function cleanup() { disposed = true; try { t1.stop(); t1.timeout.disconnect(tileAll); } catch (e) {} try { t2.stop(); t2.timeout.disconnect(tileAll); } catch (e) {} for (var i = 0; i < wsConns.length; i++) { try { wsConns[i].sig.disconnect(wsConns[i].fn); } catch (e) {} } wsConns = []; for (var wid in winConns) { disconnectWin(wid); } }".into(),
         "  if (sgRoot) { sgRoot.__sgCleanup = cleanup; sgRoot.__sgSessionToken = sessionToken; }".into(),
         "  function listWins() { if (workspace && workspace.windowList) return workspace.windowList(); if (workspace && workspace.clientList) return workspace.clientList(); return []; }".into(),
         "  function enforceGeom(w, g, wid, keepTop) {".into(),
         "    try { if (w.fullScreen) w.fullScreen = false; w.setMaximize(false, false); w.noBorder = true; w.keepAbove = keepTop; } catch (e) {}".into(),
         "    try { var fg = w.frameGeometry; if (!fg || Math.abs(fg.x - g.x) > 1 || Math.abs(fg.y - g.y) > 1 || Math.abs(fg.width - g.w) > 1 || Math.abs(fg.height - g.h) > 1) { if ((retries[wid] || 0) < 8) { retries[wid] = (retries[wid] || 0) + 1; w.frameGeometry = {x: g.x, y: g.y, width: g.w, height: g.h}; } } else { retries[wid] = 0; } } catch (e) {}".into(),
         "  }".into(),
-        "  function tileAll() { if (tiling) return; tiling = true; try {".into(),
+        "  function tileAll() { if (disposed || tiling) return; tiling = true; try {".into(),
         "    var wins = listWins().filter(isTarget);".into(),
         "    wins.sort(function(a, b) { var ia = targetPids.indexOf(a.pid), ib = targetPids.indexOf(b.pid); if (ia >= 0 && ib >= 0 && ia !== ib) return ia - ib; return ((a.pid || 0) - (b.pid || 0)); });".into(),
         "    if (!initDone && wins.length > 0) { initDone = true; if (!isTarget(workspace.activeWindow)) { try { workspace.activeWindow = wins[0]; } catch (e) {} } }".into(),
@@ -744,17 +746,17 @@ pub fn build_kwin_js_with_session(
         "      enforceGeom(w, g, wid, keepTop);".into(),
         "      if (!watched[wid]) {".into(),
         "        watched[wid] = true; var cs = [];".into(),
-        "        let cb = function() { if (!tiling) sched(); };".into(),
-        "        let cbSnap = function() { if (!tiling) { retries[wid] = 0; tileAll(); sched(); } };".into(),
+        "        let cb = function() { if (!disposed && !tiling) sched(); };".into(),
+        "        let cbSnap = function() { if (!disposed && !tiling) { retries[wid] = 0; tileAll(); sched(); } };".into(),
         "        try { if (w.frameGeometryChanged) { w.frameGeometryChanged.connect(cb); cs.push({ sig: w.frameGeometryChanged, fn: cb }); } } catch (e) {}".into(),
         "        try { if (w.fullScreenChanged) { w.fullScreenChanged.connect(cbSnap); cs.push({ sig: w.fullScreenChanged, fn: cbSnap }); } } catch (e) {}".into(),
         "        try { if (w.maximizedChanged) { w.maximizedChanged.connect(cbSnap); cs.push({ sig: w.maximizedChanged, fn: cbSnap }); } } catch (e) {}".into(),
         "        winConns[wid] = cs;".into(),
         "      }".into(),
         "    } } finally { tiling = false; } }".into(),
-        "  var t1 = new QTimer(); t1.interval = 60; t1.singleShot = true; t1.timeout.connect(tileAll);".into(),
-        "  var t2 = new QTimer(); t2.interval = 400; t2.singleShot = true; t2.timeout.connect(tileAll);".into(),
-        "  function sched() { t1.start(); t2.start(); } function rst() { retries = {}; sched(); }".into(),
+        "  t1.timeout.connect(tileAll);".into(),
+        "  t2.timeout.connect(tileAll);".into(),
+        "  function sched() { if (disposed) return; t1.start(); t2.start(); } function rst() { retries = {}; sched(); }".into(),
         "  function onAdded(w) { retries = {}; if (isTarget(w)) { tileAll(); } sched(); }".into(),
         "  function onRemoved(w) { if (w && w.internalId) disconnectWin('' + w.internalId); sched(); }".into(),
         "  function bindWs(sig, fn) { if (sig && sig.connect) { sig.connect(fn); wsConns.push({ sig: sig, fn: fn }); } }".into(),
@@ -871,12 +873,34 @@ pub fn cli_main(args: &[String]) -> i32 {
                 .filter_map(|x| x.trim().parse::<usize>().ok())
                 .collect();
             i += 2;
-        } else if a == "--monitor"
-            && i + 1 < args.len()
-            && let Ok(m) = args[i + 1].trim().parse::<usize>()
-        {
-            mon_ovr = Some(m);
-            i += 2;
+        } else if a == "--monitor" {
+            if i + 1 >= args.len() {
+                eprintln!("[split-tile] ERROR: Missing value for --monitor");
+                return 1;
+            }
+            let mv = args[i + 1].trim();
+            match mv.parse::<usize>() {
+                Ok(m) if mv.bytes().all(|b| b.is_ascii_digit()) => {
+                    mon_ovr = Some(m);
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("[split-tile] ERROR: Invalid --monitor value: {mv}");
+                    return 1;
+                }
+            }
+        } else if let Some(mv) = a.strip_prefix("--monitor=") {
+            let mv = mv.trim();
+            match mv.parse::<usize>() {
+                Ok(m) if mv.bytes().all(|b| b.is_ascii_digit()) => {
+                    mon_ovr = Some(m);
+                    i += 1;
+                }
+                _ => {
+                    eprintln!("[split-tile] ERROR: Invalid --monitor value: {mv}");
+                    return 1;
+                }
+            }
         } else if a == "--wm" && i + 1 < args.len() {
             wm_req = args[i + 1].trim().to_ascii_lowercase();
             i += 2;
@@ -990,6 +1014,7 @@ pub fn cli_main(args: &[String]) -> i32 {
     });
     if let Err(e) = res {
         eprintln!("[split-tile] KWin error: {e}");
+        return 1;
     }
     0
 }
@@ -1062,11 +1087,22 @@ mod tests {
     fn kwin_js_tracks_listener_cleanup() {
         let js = build_kwin_js(&[], &[], &[999]);
         assert!(js.contains("function cleanup()"));
+        assert!(js.contains("t1.stop()"));
+        assert!(js.contains("t1.timeout.disconnect"));
+        assert!(js.contains("t2.stop()"));
+        assert!(js.contains("t2.timeout.disconnect"));
         assert!(js.contains("disconnectWin"));
         assert!(js.contains("bindWs(workspace.windowRemoved, onRemoved)"));
         assert!(js.contains("typeof globalThis !== 'undefined'"));
         assert!(!js.contains("if (globalThis."));
         assert!(!js.contains("\n  globalThis."));
+    }
+
+    #[test]
+    fn cli_main_rejects_invalid_monitor_flag() {
+        assert_eq!(cli_main(&["--monitor".into(), "abc".into()]), 1);
+        assert_eq!(cli_main(&["--monitor".into()]), 1);
+        assert_eq!(cli_main(&["--monitor=-1".into()]), 1);
     }
 
     #[test]

@@ -71,10 +71,12 @@ fn read_map(buf: &[u8], pos: &mut usize, depth: usize) -> Result<Vec<(String, Vd
             TYPE_STR => VdfVal::Str(read_cstr(buf, pos)?),
             TYPE_INT => {
                 let end = *pos + 4;
-                if end > buf.len() {
+                let Some(slice) = buf.get(*pos..end) else {
                     return Err("Truncated uint32 in shortcuts.vdf".to_string());
-                }
-                let arr: [u8; 4] = buf[*pos..end].try_into().unwrap();
+                };
+                let arr: [u8; 4] = slice
+                    .try_into()
+                    .map_err(|_| "Truncated uint32 in shortcuts.vdf".to_string())?;
                 *pos = end;
                 VdfVal::Int(u32::from_le_bytes(arr))
             }
@@ -306,7 +308,9 @@ fn find_icon(home: &Path, slug: &str, cfg: &Value) -> String {
         }
         if !hits.is_empty() {
             hits.sort();
-            return hits.pop().unwrap().to_string_lossy().into_owned();
+            if let Some(hit) = hits.pop() {
+                return hit.to_string_lossy().into_owned();
+            }
         }
         let licons = home.join(".local/share/lutris/icons");
         let pref2 = format!("{isg}.");
@@ -320,7 +324,9 @@ fn find_icon(home: &Path, slug: &str, cfg: &Value) -> String {
         }
         if !lhits.is_empty() {
             lhits.sort();
-            return lhits.pop().unwrap().to_string_lossy().into_owned();
+            if let Some(hit) = lhits.pop() {
+                return hit.to_string_lossy().into_owned();
+            }
         }
     }
     if let Some(aid) = cfg.get("steam_appid").and_then(Value::as_u64) {
@@ -464,6 +470,10 @@ mod tests {
         let bad = dir.path().join("bad.vdf");
         fs::write(&bad, [0x7Fu8, b'x', 0x00, 0x08]).unwrap();
         assert!(load_binary_vdf(&bad).is_err());
+
+        let trunc_int = dir.path().join("trunc_int.vdf");
+        fs::write(&trunc_int, [TYPE_INT, b'a', 0x00, 0x01, 0x02]).unwrap();
+        assert!(load_binary_vdf(&trunc_int).is_err());
     }
 }
 
