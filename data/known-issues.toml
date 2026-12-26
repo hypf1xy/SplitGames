@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+schema = "1.0"
+
+[[issue]]
+id = "gamescope-3.16.30-no-window"
+match_gamescope = "=3.16.30"
+severity = "warn"
+message = "Gamescope 3.16.30 has a known window mapping regression (#2439)."
+suggested_action = "Use --backend wayland or upgrade gamescope to 3.17.2/3.17.4+."
+
+[[issue]]
+id = "gamescope-3.17.0-headless-exit"
+match_gamescope = "=3.17.0"
+severity = "warn"
+message = "Gamescope 3.17.0 --backend headless drops child exit codes (#2540) and may exit 139."
+suggested_action = "Keep exit_code_sentinel = true and upgrade gamescope to 3.17.2/3.17.4+."
+
+[[issue]]
+id = "gamescope-3.17.0-nested-wine-hang"
+match_gamescope = "=3.17.0"
+severity = "warn"
+message = "Gamescope 3.17.0 has known nested Wine/umu hangs (#2610, #2611)."
+suggested_action = "Upgrade gamescope to 3.17.2/3.17.4+."

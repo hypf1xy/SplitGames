@@ -1966,6 +1966,9 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             );
             return 1;
         }
+        let _env_fp_guard = std::mem::DropGuard::new(env_fp.clone(), |p| {
+            let _ = fs::remove_file(p);
+        });
         let sudo_bin = if Path::new("/usr/bin/sudo").is_file() {
             PathBuf::from("/usr/bin/sudo")
         } else if let Some(p) = which("sudo") {

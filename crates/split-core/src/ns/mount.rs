@@ -289,7 +289,9 @@ pub fn mount_smart_overlay(
         .map_err(|e| format!("tempdir_in({}): {e}", stage_root.display()))?;
     let slot_path = slot_tmp.keep();
     let _ = fs::set_permissions(&slot_path, fs::Permissions::from_mode(0o700));
-    cleanup.push(CleanupAction::RemoveDir(slot_path.clone()));
+    let slot_guard = std::mem::DropGuard::new(slot_path.clone(), |p| {
+        let _ = fs::remove_dir_all(&p);
+    });
 
     let link_dir = slot_path.join("links");
     let intermediate = slot_path.join("merged");
@@ -327,13 +329,19 @@ pub fn mount_smart_overlay(
     if kernel_probe_ok {
         match try_kernel_fsopen_overlay(&lower_args, &up_arg, &wk_arg, &intermediate) {
             Ok(()) => {
-                cleanup.push_unmount(intermediate.clone());
+                let inter_guard = std::mem::DropGuard::new(intermediate.clone(), |p| {
+                    let _ = unmount(&p, UnmountFlags::DETACH | UnmountFlags::FORCE);
+                });
                 mount_bind(&intermediate, target)
                     .map_err(|e| format!("bind intermediate->{} failed: {e}", target.display()))?;
                 let _ = mount_change(
                     target,
                     MountPropagationFlags::SILENT | MountPropagationFlags::PRIVATE,
                 );
+                let _ = std::mem::DropGuard::dismiss(slot_guard);
+                let _ = std::mem::DropGuard::dismiss(inter_guard);
+                cleanup.push(CleanupAction::RemoveDir(slot_path));
+                cleanup.push_unmount(intermediate);
                 cleanup.push_unmount(target.to_path_buf());
                 return Ok(OverlayMountOutcome {
                     driver: OverlayDriver::KernelOverlay,
@@ -353,7 +361,7 @@ pub fn mount_smart_overlay(
         );
     }
 
-    let mut fuse_child = Command::new("fuse-overlayfs")
+    let fuse_child = Command::new("fuse-overlayfs")
         .args([
             "-f",
             "-o",
@@ -371,15 +379,19 @@ pub fn mount_smart_overlay(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn fuse-overlayfs failed: {e}"))?;
+    let mut fuse_guard = std::mem::DropGuard::new(fuse_child, |mut c| {
+        let _ = c.kill();
+        let _ = c.wait();
+    });
 
     // Wait briefly for FUSE mountpoint st_dev change and verify FUSE_SUPER_MAGIC.
     use std::os::unix::fs::MetadataExt;
     let before_dev = fs::metadata(&intermediate).map(|m| m.dev()).ok();
     let mut mounted = false;
     for _ in 0..40 {
-        if let Ok(Some(st)) = fuse_child.try_wait() {
+        if let Ok(Some(st)) = fuse_guard.try_wait() {
             let mut err_txt = String::new();
-            if let Some(mut se) = fuse_child.stderr.take() {
+            if let Some(mut se) = fuse_guard.stderr.take() {
                 use std::io::Read;
                 let _ = se.read_to_string(&mut err_txt);
             }
@@ -399,10 +411,8 @@ pub fn mount_smart_overlay(
         thread::sleep(Duration::from_millis(25));
     }
     if !mounted {
-        let _ = fuse_child.kill();
-        let _ = fuse_child.wait();
         let mut err_txt = String::new();
-        if let Some(mut se) = fuse_child.stderr.take() {
+        if let Some(mut se) = fuse_guard.stderr.take() {
             use std::io::Read;
             let _ = se.read_to_string(&mut err_txt);
         }
@@ -412,15 +422,22 @@ pub fn mount_smart_overlay(
             err_txt.trim()
         ));
     }
-    cleanup.push(CleanupAction::TerminateChild(fuse_child));
 
-    cleanup.push_unmount(intermediate.clone());
+    let inter_guard = std::mem::DropGuard::new(intermediate.clone(), |p| {
+        let _ = unmount(&p, UnmountFlags::DETACH | UnmountFlags::FORCE);
+    });
     mount_bind(&intermediate, target)
         .map_err(|e| format!("bind fuse-overlayfs->{} failed: {e}", target.display()))?;
     let _ = mount_change(
         target,
         MountPropagationFlags::SILENT | MountPropagationFlags::PRIVATE,
     );
+    let fuse_child = std::mem::DropGuard::dismiss(fuse_guard);
+    let _ = std::mem::DropGuard::dismiss(inter_guard);
+    let _ = std::mem::DropGuard::dismiss(slot_guard);
+    cleanup.push(CleanupAction::RemoveDir(slot_path));
+    cleanup.push(CleanupAction::TerminateChild(fuse_child));
+    cleanup.push_unmount(intermediate);
     cleanup.push_unmount(target.to_path_buf());
     Ok(OverlayMountOutcome {
         driver: OverlayDriver::FuseOverlayfs,
@@ -475,5 +492,28 @@ mod tests {
         assert!(safe_ovl_arg(Path::new("/tmp/a:b"), &ldir, "bad\\tag").is_err());
         let rewritten = safe_ovl_arg(Path::new("/tmp/dir:with:colon"), &ldir, "L0").unwrap();
         assert!(!rewritten.contains(':'));
+    }
+
+    #[test]
+    fn drop_guard_rolls_back_temp_dir_on_drop_and_keeps_on_dismiss() {
+        let root = tempfile::tempdir().unwrap();
+        let rolled_back = root.path().join("rollback");
+        fs::create_dir_all(&rolled_back).unwrap();
+        {
+            let _g = std::mem::DropGuard::new(rolled_back.clone(), |p| {
+                let _ = fs::remove_dir_all(&p);
+            });
+        }
+        assert!(!rolled_back.exists());
+
+        let committed = root.path().join("committed");
+        fs::create_dir_all(&committed).unwrap();
+        {
+            let g = std::mem::DropGuard::new(committed.clone(), |p| {
+                let _ = fs::remove_dir_all(&p);
+            });
+            let _ = std::mem::DropGuard::dismiss(g);
+        }
+        assert!(committed.exists());
     }
 }

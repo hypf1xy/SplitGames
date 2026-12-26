@@ -225,6 +225,49 @@ struct LaunchSpec {
     cmd: Vec<String>,
 }
 
+fn rollback_fuse_mount(mnt: &Path, ovl_ldir: &Path) {
+    if !mnt.as_os_str().is_empty() && mnt.starts_with("/") {
+        let ok = Command::new("fusermount3")
+            .args(["-u"])
+            .arg(mnt)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let ok_uz = Command::new("fusermount3")
+                .args(["-uz"])
+                .arg(mnt)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok_uz {
+                let _ = Command::new("umount")
+                    .args(["-l"])
+                    .arg(mnt)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    if ovl_ldir.is_dir() {
+        let _ = fs::remove_dir_all(ovl_ldir);
+    }
+}
+
+fn remove_non_symlink_dir(path: &Path) {
+    if fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 fn resolve_players_count(cfg: &Map<String, Value>, cli_override: Option<usize>) -> Result<usize, String> {
     if let Some(n) = cli_override {
         return if (1..=4).contains(&n) {
@@ -792,61 +835,62 @@ pub fn cli_main(args: &[String]) -> i32 {
                     if let Some(par) = pfx.parent() {
                         fs::create_dir_all(par).map_err(|e| e.to_string())?;
                     }
-                    let create_res: Result<(), String> = (|| {
-                        if !seed_pfx.is_empty() && Path::new(&seed_pfx).is_dir() {
-                            println!("  P{slot} cloning prefix ({seed_pfx})...");
-                            let st = Command::new("cp")
-                                .args(["-a", "--reflink=auto", "--", &seed_pfx])
-                                .arg(&pfx)
-                                .status()
-                                .map_err(|e| e.to_string())?;
-                            if !st.success() {
-                                return Err(format!("cp -a failed for P{slot}"));
-                            }
-                            let _ = fs::remove_file(pfx.join("pfx.lock"));
-                        } else {
-                            println!("  P{slot} creating fresh prefix...");
-                            let mut e_init = base_env.clone();
-                            e_init.insert("WINEPREFIX".into(), pfx.to_string_lossy().into_owned());
-                            e_init.insert(
-                                "PROTONPATH".into(),
-                                proton_path.to_string_lossy().into_owned(),
+                    let pfx_guard = std::mem::DropGuard::new(pfx.clone(), |p| {
+                        remove_non_symlink_dir(&p);
+                    });
+                    if !seed_pfx.is_empty() && Path::new(&seed_pfx).is_dir() {
+                        println!("  P{slot} cloning prefix ({seed_pfx})...");
+                        let st = Command::new("cp")
+                            .args(["-a", "--reflink=auto", "--", &seed_pfx])
+                            .arg(&pfx)
+                            .status()
+                            .map_err(|e| e.to_string())?;
+                        if !st.success() {
+                            return Err(format!("cp -a failed for P{slot}"));
+                        }
+                        let _ = fs::remove_file(pfx.join("pfx.lock"));
+                    } else {
+                        println!("  P{slot} creating fresh prefix...");
+                        let empty_env = Map::new();
+                        let cfg_env = cfg
+                            .get("env")
+                            .and_then(Value::as_object)
+                            .unwrap_or(&empty_env);
+                        let (init_gid, init_store) =
+                            doctor::resolve_umu_gameid_and_store(&cfg, cfg_env)?;
+                        doctor::validate_umu_launch_env(&init_gid, &init_store, &proton_path)?;
+                        let mut e_init = base_env.clone();
+                        e_init.insert("WINEPREFIX".into(), pfx.to_string_lossy().into_owned());
+                        e_init.insert(
+                            "PROTONPATH".into(),
+                            proton_path.to_string_lossy().into_owned(),
+                        );
+                        e_init.insert("PROTON_VERB".into(), "run".into());
+                        e_init.insert("GAMEID".into(), init_gid);
+                        e_init.insert("STORE".into(), init_store);
+                        if cfg_bool(&cfg, "wow64", true) {
+                            e_init.insert("PROTON_USE_WOW64".into(), "1".into());
+                        }
+                        let wb = Command::new(&umu_bin)
+                            .args(["wineboot", "-u"])
+                            .env_clear()
+                            .envs(&e_init)
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::piped())
+                            .output()
+                            .map_err(|e| e.to_string())?;
+                        if !wb.status.success() {
+                            eprintln!(
+                                "  [WARN] P{slot} wineboot exit={:?}: {}",
+                                wb.status.code(),
+                                String::from_utf8_lossy(&wb.stderr).trim()
                             );
-                            e_init.insert("PROTON_VERB".into(), "run".into());
-                            e_init.insert("GAMEID".into(), "umu-default".into());
-                            if cfg_bool(&cfg, "wow64", true) {
-                                e_init.insert("PROTON_USE_WOW64".into(), "1".into());
-                            }
-                            let wb = Command::new(&umu_bin)
-                                .args(["wineboot", "-u"])
-                                .env_clear()
-                                .envs(&e_init)
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::piped())
-                                .output()
-                                .map_err(|e| e.to_string())?;
-                            if !wb.status.success() {
-                                eprintln!(
-                                    "  [WARN] P{slot} wineboot exit={:?}: {}",
-                                    wb.status.code(),
-                                    String::from_utf8_lossy(&wb.stderr).trim()
-                                );
-                                if !pfx.join("drive_c").is_dir() {
-                                    return Err(format!("P{slot} prefix drive_c was not created"));
-                                }
+                            if !pfx.join("drive_c").is_dir() {
+                                return Err(format!("P{slot} prefix drive_c was not created"));
                             }
                         }
-                        Ok(())
-                    })();
-                    if let Err(e) = create_res {
-                        if fs::symlink_metadata(&pfx)
-                            .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                            .unwrap_or(false)
-                        {
-                            let _ = fs::remove_dir_all(&pfx);
-                        }
-                        return Err(e);
                     }
+                    let _ = std::mem::DropGuard::dismiss(pfx_guard);
                 }
                 let su_dir = pfx.join("drive_c/users/steamuser");
                 if fs::symlink_metadata(&su_dir)
@@ -888,6 +932,14 @@ pub fn cli_main(args: &[String]) -> i32 {
                                     .unwrap_or(false));
                         if !rt_ok {
                             println!("  [split-run] {rtd} runtime missing, initializing before netns...");
+                            let empty_env = Map::new();
+                            let cfg_env = cfg
+                                .get("env")
+                                .and_then(Value::as_object)
+                                .unwrap_or(&empty_env);
+                            let (rt_gid, rt_store) =
+                                doctor::resolve_umu_gameid_and_store(&cfg, cfg_env)?;
+                            doctor::validate_umu_launch_env(&rt_gid, &rt_store, &proton_path)?;
                             let mut e_rt = base_env.clone();
                             e_rt.insert("WINEPREFIX".into(), pfx.to_string_lossy().into_owned());
                             e_rt.insert(
@@ -895,7 +947,8 @@ pub fn cli_main(args: &[String]) -> i32 {
                                 proton_path.to_string_lossy().into_owned(),
                             );
                             e_rt.insert("PROTON_VERB".into(), "run".into());
-                            e_rt.insert("GAMEID".into(), "umu-default".into());
+                            e_rt.insert("GAMEID".into(), rt_gid);
+                            e_rt.insert("STORE".into(), rt_store);
                             if cfg_bool(&cfg, "wow64", true) {
                                 e_rt.insert("PROTON_USE_WOW64".into(), "1".into());
                             }
@@ -950,6 +1003,9 @@ pub fn cli_main(args: &[String]) -> i32 {
                     let _ = fs::remove_dir_all(&gen_dir);
                 }
                 fs::create_dir_all(&gen_dir).map_err(|e| e.to_string())?;
+                let gen_guard = std::mem::DropGuard::new(gen_dir.clone(), |p| {
+                    remove_non_symlink_dir(&p);
+                });
                 let hctx = json!({
                     "slug": slug,
                     "slot": slot,
@@ -989,16 +1045,17 @@ pub fn cli_main(args: &[String]) -> i32 {
                         &written,
                     );
                 }
+                let _ = std::mem::DropGuard::dismiss(gen_guard);
                 gen_dir_opt = Some(gen_dir);
             }
 
-            let (mnt, exe_mnt, cwd_mnt) = if no_ovl {
+            let (mnt, exe_mnt, cwd_mnt, ovl_guard) = if no_ovl {
                 let cwd = if native && is_sys_dir {
                     linux_home.clone()
                 } else {
                     gameroot.clone()
                 };
-                (PathBuf::new(), exe_orig.clone(), cwd)
+                (PathBuf::new(), exe_orig.clone(), cwd, None)
             } else {
                 let mnt = base.join("tmp").join(slug).join(format!("game-{i}"));
                 let wrk = base.join("tmp").join(slug).join(format!("work-{i}"));
@@ -1034,6 +1091,9 @@ pub fn cli_main(args: &[String]) -> i32 {
                 if !mnt.is_absolute() {
                     return Err(format!("Overlay mount path must be absolute: {}", mnt.display()));
                 }
+                let ovl_links_guard = std::mem::DropGuard::new(ovl_ldir.clone(), |ld| {
+                    remove_non_symlink_dir(&ld);
+                });
                 let ovl_out = Command::new("fuse-overlayfs")
                     .args([
                         "-o",
@@ -1064,9 +1124,14 @@ pub fn cli_main(args: &[String]) -> i32 {
                         ovl_out.status.code()
                     ));
                 }
+                let _ = std::mem::DropGuard::dismiss(ovl_links_guard);
+                let mnt_guard = std::mem::DropGuard::new(
+                    (mnt.clone(), ovl_ldir),
+                    |(m, ld)| rollback_fuse_mount(&m, &ld),
+                );
                 let em = mnt.join(&rel_exe);
                 let cm = em.parent().unwrap_or(&mnt).to_path_buf();
-                (mnt, em, cm)
+                (mnt, em, cm, Some(mnt_guard))
             };
 
             let extra_args = fmt_args(cfg.get("args"), iw, ih, ow, oh, slot, &pname, players);
@@ -1093,19 +1158,10 @@ pub fn cli_main(args: &[String]) -> i32 {
                     }
                 };
                 env_d.insert("PROTON_VERB".into(), Value::String(verb));
-                if !env_d.contains_key("GAMEID") {
-                    let gid = {
-                        let u = cfg_str(&cfg, "umu_gameid");
-                        if !u.is_empty() {
-                            u
-                        } else if let Some(aid) = appid_val {
-                            format!("umu-{aid}")
-                        } else {
-                            "umu-default".into()
-                        }
-                    };
-                    env_d.insert("GAMEID".into(), Value::String(gid));
-                }
+                let (gid, store) = doctor::resolve_umu_gameid_and_store(&cfg, &env_d)?;
+                doctor::validate_umu_launch_env(&gid, &store, &proton_path)?;
+                env_d.insert("GAMEID".into(), Value::String(gid));
+                env_d.insert("STORE".into(), Value::String(store));
                 if use_netns || slot > 1 {
                     env_d.insert("UMU_RUNTIME_UPDATE".into(), Value::String("0".into()));
                     env_d
@@ -1557,6 +1613,9 @@ pub fn cli_main(args: &[String]) -> i32 {
                 env: child_env,
                 cmd: res_pref,
             });
+            if let Some(guard) = ovl_guard {
+                let _ = std::mem::DropGuard::dismiss(guard);
+            }
         }
         Ok((cmds, assigned_evs))
     })();
@@ -2070,5 +2129,36 @@ mod tests {
             &mut h_rw3,
         );
         assert!(env3.is_empty());
+    }
+
+    #[test]
+    fn drop_guard_removes_temp_dir_refuses_symlink_and_respects_dismiss() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let link = root.path().join("link");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        {
+            let _g = std::mem::DropGuard::new(link.clone(), |p| remove_non_symlink_dir(&p));
+        }
+        assert!(target.exists(), "symlink target must not be deleted");
+        assert!(link.is_symlink(), "symlink itself must not be traversed");
+
+        let real_tmp = root.path().join("gen-0");
+        fs::create_dir_all(&real_tmp).unwrap();
+        fs::write(real_tmp.join("file.ini"), b"k=v\n").unwrap();
+        {
+            let _g = std::mem::DropGuard::new(real_tmp.clone(), |p| remove_non_symlink_dir(&p));
+        }
+        assert!(!real_tmp.exists());
+
+        let kept = root.path().join("gen-1");
+        fs::create_dir_all(&kept).unwrap();
+        {
+            let g = std::mem::DropGuard::new(kept.clone(), |p| remove_non_symlink_dir(&p));
+            let _ = std::mem::DropGuard::dismiss(g);
+        }
+        assert!(kept.exists());
     }
 }

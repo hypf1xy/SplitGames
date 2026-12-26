@@ -199,16 +199,10 @@ impl RemoteNamespace {
                 Err(format!("namespace helper launch failed ({code}): {message}"))
             }
             RpcMessage::Started { pid, userns_fd, .. } => {
-                struct ChildGuard<'a>(&'a mut Child, bool);
-                impl Drop for ChildGuard<'_> {
-                    fn drop(&mut self) {
-                        if !self.1 {
-                            let _ = self.0.kill();
-                            let _ = self.0.wait();
-                        }
-                    }
-                }
-                let mut guard = ChildGuard(&mut helper_child, false);
+                let child_guard = std::mem::DropGuard::new(helper_child, |mut c| {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                });
                 let ns_owned = fds
                     .into_iter()
                     .nth(userns_fd)
@@ -219,8 +213,7 @@ impl RemoteNamespace {
                     .map_err(|e| format!("fstat userns_fd failed: {e}"))?;
                 let userns_id = (meta.dev(), meta.ino());
                 let inner_pidfd = PidFD::open(pid).ok();
-                guard.1 = true;
-                drop(guard);
+                let helper_child = std::mem::DropGuard::dismiss(child_guard);
                 Ok(Self {
                     rpc: outer_rpc,
                     helper_child,
