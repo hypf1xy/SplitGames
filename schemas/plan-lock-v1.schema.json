@@ -1,0 +1,321 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PlanLock",
+  "description": "Deterministic compiled execution plan (`plan.lock`, Section 6.2).",
+  "type": "object",
+  "properties": {
+    "computed_tier": {
+      "$ref": "#/$defs/CapabilityTier"
+    },
+    "config_diffs": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ConfigKeyDiff"
+      }
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Rfc3339Timestamp"
+    },
+    "host": {
+      "$ref": "#/$defs/HostSummary"
+    },
+    "mixins_resolved": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "network_provider": {
+      "$ref": "#/$defs/NetworkStrategy"
+    },
+    "players": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0
+    },
+    "recipe_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "recipe_slug": {
+      "type": "string"
+    },
+    "recipe_version": {
+      "$ref": "#/$defs/SemVer"
+    },
+    "schema": {
+      "type": "string"
+    },
+    "seats": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/SeatPlan"
+      }
+    },
+    "vfs_backend": {
+      "$ref": "#/$defs/VfsStrategy"
+    },
+    "warnings": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "generated_at",
+    "recipe_slug",
+    "recipe_version",
+    "players",
+    "computed_tier",
+    "network_provider",
+    "vfs_backend",
+    "host"
+  ],
+  "$defs": {
+    "CapabilityTier": {
+      "description": "Capability tier matrix defined in Section 6.3.",
+      "oneOf": [
+        {
+          "description": "Pure declarative config + restricted network (`none`/`loopback`/`lan`).",
+          "type": "string",
+          "const": "tier0"
+        },
+        {
+          "description": "Tier 0 + signed, fuel/memory-limited Wasm hook in `split-wasm-host`.",
+          "type": "string",
+          "const": "tier1"
+        },
+        {
+          "description": "Tier 1 + SHA-256 locked external emulator/mod layer (`recipe.lock`).",
+          "type": "string",
+          "const": "tier2"
+        },
+        {
+          "description": "Tier 2 + NetNS (`10.200.0.0/24`) or explicitly approved `internet`.",
+          "type": "string",
+          "const": "tier3"
+        },
+        {
+          "description": "Unsandboxed legacy helper exception; never eligible for Hub Verified badge.",
+          "type": "string",
+          "const": "legacy"
+        }
+      ]
+    },
+    "ConfigDiffAction": {
+      "type": "string",
+      "enum": [
+        "set",
+        "preserve_user",
+        "remove"
+      ]
+    },
+    "ConfigKeyDiff": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ConfigDiffAction"
+        },
+        "after": {
+          "default": null
+        },
+        "before": {
+          "default": null
+        },
+        "file": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "last_applied_hash": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "root": {
+          "$ref": "#/$defs/ConfigRoot"
+        },
+        "seat": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "seat",
+        "root",
+        "file",
+        "key",
+        "action"
+      ]
+    },
+    "ConfigRoot": {
+      "type": "string",
+      "enum": [
+        "game",
+        "windata",
+        "home",
+        "prefix"
+      ]
+    },
+    "HostSummary": {
+      "type": "object",
+      "properties": {
+        "compositor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "fuse_overlayfs_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "kernel": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "landlock_abi": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "default": null,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "ntsync_available": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "NetworkStrategy": {
+      "type": "string",
+      "enum": [
+        "native-lan",
+        "gbe-fork-regular",
+        "gbe-fork-experimental",
+        "cold-client-loader",
+        "eos-nemirtingas",
+        "gog-galaxy",
+        "dedicated-sidecar",
+        "split-netns",
+        "relay",
+        "hybrid-online"
+      ]
+    },
+    "Rfc3339Timestamp": {
+      "description": "RFC 3339 timestamp",
+      "type": "string",
+      "format": "date-time"
+    },
+    "SeatPlan": {
+      "type": "object",
+      "properties": {
+        "bwrap_args": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "gamescope_args": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "launch_args": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "netns": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "seat": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "tile_height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "tile_width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "vfs_layers": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "seat",
+        "tile_width",
+        "tile_height"
+      ]
+    },
+    "SemVer": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    },
+    "VfsStrategy": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "kernel_overlayfs",
+        "reflink",
+        "fuse_overlayfs"
+      ]
+    }
+  }
+}

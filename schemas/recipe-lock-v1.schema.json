@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RecipeLock",
+  "description": "Supply-chain lockfile pinning external emulators, mods, patches, and Wasm plugins (`recipe.lock`).",
+  "type": "object",
+  "properties": {
+    "artifacts": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/LockArtifact"
+      }
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Rfc3339Timestamp"
+    },
+    "schema": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "generated_at"
+  ],
+  "$defs": {
+    "ArtifactRole": {
+      "type": "string",
+      "enum": [
+        "steam-emu",
+        "cold-client",
+        "eos-emu",
+        "gog-emu",
+        "mod-loader",
+        "coop-mod",
+        "xdelta-patch",
+        "wasm-plugin"
+      ]
+    },
+    "ArtifactTargetLayer": {
+      "type": "string",
+      "enum": [
+        "emulator",
+        "modpack",
+        "handler_assets",
+        "wasm_plugin"
+      ]
+    },
+    "LockArtifact": {
+      "type": "object",
+      "properties": {
+        "extract_only": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "license": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/ArtifactRole"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "target_layer": {
+          "$ref": "#/$defs/ArtifactTargetLayer"
+        },
+        "url": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "role",
+        "version",
+        "url",
+        "sha256",
+        "size_bytes",
+        "license",
+        "target_layer"
+      ]
+    },
+    "Rfc3339Timestamp": {
+      "description": "RFC 3339 timestamp",
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

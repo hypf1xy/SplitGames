@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: 2026 SplitGames Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Pure Rust specification, validation, and JSON Schema 2020-12 generator for SplitGames Handler v2.
+
+pub mod error;
+pub mod lock;
+pub mod plan;
+pub mod recipe;
+pub mod schema;
+pub mod types;
+pub mod validate;
+
+pub use error::{CliErrorEnvelope, ErrorCode, SpecError, levenshtein, suggest_closest};
+pub use lock::{ArtifactRole, ArtifactTargetLayer, LockArtifact, RECIPE_LOCK_SCHEMA, RecipeLock};
+pub use plan::{ConfigDiffAction, ConfigKeyDiff, HostSummary, PLAN_LOCK_SCHEMA, PlanLock, SeatPlan};
+pub use recipe::{
+    AudioProfile, AudioSpec, BootPolicy, CapabilitiesSpec, ConfigFormat, ConfigMergeMode, ConfigOp,
+    ConfigPatchEntry, ConfigRoot, HwidMode, InputRoutingSpec, LanDiscoverySpec, LaunchSpec,
+    LifecycleSpec, MatchSpec, NeedsSpec, NetworkIdentitySpec, NetworkSpec, NetworkStrategy,
+    OptionSpec, OptionType, PadEventMode, PadIdentity, PatchKind, PatchMismatchPolicy, PatchOp,
+    PerformanceSpec, RECIPE_V2_SCHEMA, ReadyExpr, RecipeMeta, RecipeV2, RemotePlaySpec,
+    ResizePolicy, RestartPolicy, SteamIdMode, UpscalerMode, VerifyProbe, VfsLayer, VfsLayerKind,
+    VfsSpec,
+};
+pub use schema::{
+    generate_schema_json, plan_lock_v1_schema_json, recipe_lock_v1_schema_json,
+    recipe_v2_schema_json,
+};
+pub use types::{
+    CapabilityTier, FsReadAlias, FsWriteAlias, GameMode, NetworkMode, NtsyncMode, PortRule,
+    Protocol, RunnerKind, SingleInstanceLock, StoreKind, Timestamp, VfsStrategy,
+};
+pub use validate::{
+    FORBIDDEN_BINARY_EXTS, has_forbidden_binary_ext, parse_plan_lock_json, parse_recipe_lock_toml,
+    parse_recipe_toml, validate_plan_lock, validate_recipe, validate_recipe_lock,
+    validate_safe_rel_path,
+};

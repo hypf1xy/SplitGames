@@ -1,0 +1,1274 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RecipeV2",
+  "description": "Declarative Handler v2 source recipe (`recipe.toml`).",
+  "type": "object",
+  "properties": {
+    "audio": {
+      "$ref": "#/$defs/AudioSpec",
+      "default": {
+        "profile": "tv_balanced"
+      }
+    },
+    "capabilities": {
+      "$ref": "#/$defs/CapabilitiesSpec"
+    },
+    "config": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ConfigOp"
+      }
+    },
+    "extends": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "input_routing": {
+      "$ref": "#/$defs/InputRoutingSpec",
+      "default": {
+        "exit_chord": null,
+        "pad_identity": "xinput",
+        "rumble_scale": null
+      }
+    },
+    "launch": {
+      "$ref": "#/$defs/LaunchSpec"
+    },
+    "lifecycle": {
+      "$ref": "#/$defs/LifecycleSpec",
+      "default": {
+        "boot_policy": "sequential_until_ready",
+        "drop_in": false,
+        "drop_out": false,
+        "lobby": null,
+        "on_resize": "none",
+        "restart_policy": "prompt",
+        "stagger_ms": null
+      }
+    },
+    "match": {
+      "$ref": "#/$defs/MatchSpec",
+      "default": {
+        "exe_names": [],
+        "exe_sha256": [],
+        "steam_appid": null,
+        "store": null,
+        "tested_build_ids": []
+      }
+    },
+    "meta": {
+      "$ref": "#/$defs/RecipeMeta"
+    },
+    "needs": {
+      "$ref": "#/$defs/NeedsSpec",
+      "default": {
+        "distinct_identity": false,
+        "input_without_focus": false,
+        "lan_discovery": null,
+        "single_instance_lock": "none"
+      }
+    },
+    "network": {
+      "$ref": "#/$defs/NetworkSpec",
+      "default": {
+        "identity": {
+          "hwid_mode": "host",
+          "steam_id": "profile_deterministic"
+        },
+        "strategy": [
+          "native-lan"
+        ]
+      }
+    },
+    "options": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/OptionSpec"
+      }
+    },
+    "patches": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PatchOp"
+      }
+    },
+    "performance": {
+      "$ref": "#/$defs/PerformanceSpec",
+      "default": {
+        "allow_frame_gen": false,
+        "cgroups_weight": null,
+        "default_upscaler": "none",
+        "render_scale_default": null,
+        "sharpness": null
+      }
+    },
+    "remote_play": {
+      "$ref": "#/$defs/RemotePlaySpec",
+      "default": {
+        "default_max_bitrate_mbps": null,
+        "preferred_input": null,
+        "supported": false
+      }
+    },
+    "schema": {
+      "type": "string"
+    },
+    "verify": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/VerifyProbe"
+      }
+    },
+    "vfs": {
+      "$ref": "#/$defs/VfsSpec",
+      "default": {
+        "layers": [],
+        "persistent_paths": [],
+        "strategy": "auto"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "meta",
+    "capabilities",
+    "launch"
+  ],
+  "$defs": {
+    "AudioProfile": {
+      "type": "string",
+      "enum": [
+        "tv_balanced",
+        "p1_music_only",
+        "per_seat_headset",
+        "p1_only"
+      ]
+    },
+    "AudioSpec": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "$ref": "#/$defs/AudioProfile",
+          "default": "tv_balanced"
+        }
+      },
+      "additionalProperties": false
+    },
+    "BootPolicy": {
+      "type": "string",
+      "enum": [
+        "parallel",
+        "sequential_until_ready",
+        "stagger_ms"
+      ]
+    },
+    "CapabilitiesSpec": {
+      "type": "object",
+      "properties": {
+        "allow_unsandboxed_helper": {
+          "type": "boolean",
+          "default": false
+        },
+        "allow_wasm_plugin": {
+          "type": "boolean",
+          "default": false
+        },
+        "allowed_ports": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PortRule"
+          }
+        },
+        "fs_read": {
+          "type": "array",
+          "default": [
+            "$GAMEDIR"
+          ],
+          "items": {
+            "$ref": "#/$defs/FsReadAlias"
+          }
+        },
+        "fs_write": {
+          "type": "array",
+          "default": [
+            "$SAVES"
+          ],
+          "items": {
+            "$ref": "#/$defs/FsWriteAlias"
+          }
+        },
+        "hide_unassigned_hidraw": {
+          "type": "boolean",
+          "default": true
+        },
+        "network": {
+          "$ref": "#/$defs/NetworkMode",
+          "default": "none"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConfigFormat": {
+      "type": "string",
+      "enum": [
+        "ini",
+        "xml",
+        "json",
+        "toml",
+        "yaml",
+        "vdf",
+        "cfg",
+        "registry"
+      ]
+    },
+    "ConfigMergeMode": {
+      "type": "string",
+      "enum": [
+        "owned_keys3way",
+        "replace"
+      ]
+    },
+    "ConfigOp": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "format": {
+          "$ref": "#/$defs/ConfigFormat"
+        },
+        "merge": {
+          "$ref": "#/$defs/ConfigMergeMode",
+          "default": "owned_keys3way"
+        },
+        "ops": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ConfigPatchEntry"
+          }
+        },
+        "root": {
+          "$ref": "#/$defs/ConfigRoot"
+        },
+        "set": {
+          "type": "object",
+          "additionalProperties": true,
+          "default": {}
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "file",
+        "format"
+      ]
+    },
+    "ConfigPatchEntry": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "value": {
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
+    },
+    "ConfigRoot": {
+      "type": "string",
+      "enum": [
+        "game",
+        "windata",
+        "home",
+        "prefix"
+      ]
+    },
+    "FsReadAlias": {
+      "description": "Allowed read-only filesystem aliases for `capabilities.fs_read`.",
+      "type": "string",
+      "enum": [
+        "$GAMEDIR",
+        "$MODS",
+        "$RUNTIME"
+      ]
+    },
+    "FsWriteAlias": {
+      "description": "Allowed writable filesystem aliases for `capabilities.fs_write` (`$GAMEDIR` is excluded).",
+      "type": "string",
+      "enum": [
+        "$SAVES",
+        "$WINDATA",
+        "$HOME",
+        "$PREFIX",
+        "$TMP"
+      ]
+    },
+    "GameMode": {
+      "type": "string",
+      "enum": [
+        "multi-instance",
+        "single-copy-mod",
+        "hybrid-remote"
+      ]
+    },
+    "HwidMode": {
+      "type": "string",
+      "enum": [
+        "host",
+        "virtual_per_seat"
+      ]
+    },
+    "InputRoutingSpec": {
+      "type": "object",
+      "properties": {
+        "exit_chord": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pad_identity": {
+          "$ref": "#/$defs/PadIdentity",
+          "default": "xinput"
+        },
+        "rumble_scale": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "LanDiscoverySpec": {
+      "type": "object",
+      "properties": {
+        "ports": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0
+          }
+        },
+        "protocol": {
+          "$ref": "#/$defs/Protocol"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "ports"
+      ]
+    },
+    "LaunchSpec": {
+      "type": "object",
+      "properties": {
+        "args": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "exe": {
+          "type": "string"
+        },
+        "min_vram_mb": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "ntsync": {
+          "$ref": "#/$defs/NtsyncMode",
+          "default": "auto"
+        },
+        "ready_when": {
+          "$ref": "#/$defs/ReadyExpr"
+        },
+        "runner": {
+          "$ref": "#/$defs/RunnerKind",
+          "default": "umu"
+        },
+        "umu_gameid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "umu_store": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "exe",
+        "ready_when"
+      ]
+    },
+    "LifecycleSpec": {
+      "type": "object",
+      "properties": {
+        "boot_policy": {
+          "$ref": "#/$defs/BootPolicy",
+          "default": "sequential_until_ready"
+        },
+        "drop_in": {
+          "type": "boolean",
+          "default": false
+        },
+        "drop_out": {
+          "type": "boolean",
+          "default": false
+        },
+        "lobby": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "on_resize": {
+          "$ref": "#/$defs/ResizePolicy",
+          "default": "none"
+        },
+        "restart_policy": {
+          "$ref": "#/$defs/RestartPolicy",
+          "default": "prompt"
+        },
+        "stagger_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "MatchSpec": {
+      "type": "object",
+      "properties": {
+        "exe_names": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "exe_sha256": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "steam_appid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "store": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tested_build_ids": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "NeedsSpec": {
+      "type": "object",
+      "properties": {
+        "distinct_identity": {
+          "type": "boolean",
+          "default": false
+        },
+        "input_without_focus": {
+          "type": "boolean",
+          "default": false
+        },
+        "lan_discovery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LanDiscoverySpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "single_instance_lock": {
+          "$ref": "#/$defs/SingleInstanceLock",
+          "default": "none"
+        }
+      },
+      "additionalProperties": false
+    },
+    "NetworkIdentitySpec": {
+      "type": "object",
+      "properties": {
+        "hwid_mode": {
+          "$ref": "#/$defs/HwidMode",
+          "default": "host"
+        },
+        "steam_id": {
+          "$ref": "#/$defs/SteamIdMode",
+          "default": "profile_deterministic"
+        }
+      },
+      "additionalProperties": false
+    },
+    "NetworkMode": {
+      "description": "Network access ceiling for a recipe.",
+      "type": "string",
+      "enum": [
+        "none",
+        "loopback",
+        "lan",
+        "virtual_lan_only",
+        "internet"
+      ]
+    },
+    "NetworkSpec": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/NetworkIdentitySpec",
+          "default": {
+            "hwid_mode": "host",
+            "steam_id": "profile_deterministic"
+          }
+        },
+        "strategy": {
+          "type": "array",
+          "default": [
+            "native-lan"
+          ],
+          "items": {
+            "$ref": "#/$defs/NetworkStrategy"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "NetworkStrategy": {
+      "type": "string",
+      "enum": [
+        "native-lan",
+        "gbe-fork-regular",
+        "gbe-fork-experimental",
+        "cold-client-loader",
+        "eos-nemirtingas",
+        "gog-galaxy",
+        "dedicated-sidecar",
+        "split-netns",
+        "relay",
+        "hybrid-online"
+      ]
+    },
+    "NtsyncMode": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "require",
+        "off"
+      ]
+    },
+    "OptionSpec": {
+      "type": "object",
+      "properties": {
+        "choices": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "default": true,
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        },
+        "min": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        },
+        "pattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "type": {
+          "$ref": "#/$defs/OptionType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "default",
+        "label"
+      ]
+    },
+    "OptionType": {
+      "type": "string",
+      "enum": [
+        "bool",
+        "enum",
+        "int",
+        "string"
+      ]
+    },
+    "PadEventMode": {
+      "type": "string",
+      "enum": [
+        "own_only",
+        "any",
+        "ignore"
+      ]
+    },
+    "PadIdentity": {
+      "type": "string",
+      "enum": [
+        "xinput",
+        "sony_xinput",
+        "dualsense",
+        "kbm_proxy"
+      ]
+    },
+    "PatchKind": {
+      "type": "string",
+      "enum": [
+        "aob"
+      ]
+    },
+    "PatchMismatchPolicy": {
+      "type": "string",
+      "enum": [
+        "warn",
+        "skip",
+        "abort"
+      ]
+    },
+    "PatchOp": {
+      "type": "object",
+      "properties": {
+        "expected_matches": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "file": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/PatchKind"
+        },
+        "on_mismatch": {
+          "$ref": "#/$defs/PatchMismatchPolicy",
+          "default": "abort"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "replace_at": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "replace_bytes": {
+          "type": "string"
+        },
+        "target_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "file",
+        "pattern",
+        "replace_at",
+        "replace_bytes"
+      ]
+    },
+    "PerformanceSpec": {
+      "type": "object",
+      "properties": {
+        "allow_frame_gen": {
+          "type": "boolean",
+          "default": false
+        },
+        "cgroups_weight": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "default_upscaler": {
+          "$ref": "#/$defs/UpscalerMode",
+          "default": "none"
+        },
+        "render_scale_default": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "default": null
+        },
+        "sharpness": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "PortRule": {
+      "type": "object",
+      "properties": {
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "proto": {
+          "$ref": "#/$defs/Protocol"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "proto",
+        "port"
+      ]
+    },
+    "Protocol": {
+      "type": "string",
+      "enum": [
+        "tcp",
+        "udp"
+      ]
+    },
+    "ReadyExpr": {
+      "description": "Declarative readiness DAG expression replacing fixed `sleep` delays.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "gamescope_ready_fd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "all_of": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ReadyExpr"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "all_of"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "any_of": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ReadyExpr"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "any_of"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "window_mapped": {
+              "type": "object",
+              "properties": {
+                "timeout_ms": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "timeout_ms"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "window_mapped"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "port_listening": {
+              "type": "object",
+              "properties": {
+                "port": {
+                  "type": "integer",
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0
+                },
+                "proto": {
+                  "$ref": "#/$defs/Protocol"
+                },
+                "timeout_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "default": null,
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "proto",
+                "port"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "port_listening"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "log_match": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                },
+                "timeout_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "default": null,
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "pattern"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "log_match"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "file_exists": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "timeout_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "default": null,
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "file_exists"
+          ]
+        }
+      ]
+    },
+    "RecipeMeta": {
+      "type": "object",
+      "properties": {
+        "authors": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_players": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "min_players": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "mode": {
+          "$ref": "#/$defs/GameMode",
+          "default": "multi-instance"
+        },
+        "name": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "version": {
+          "$ref": "#/$defs/SemVer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "slug",
+        "name",
+        "version",
+        "min_players",
+        "max_players"
+      ]
+    },
+    "RemotePlaySpec": {
+      "type": "object",
+      "properties": {
+        "default_max_bitrate_mbps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "preferred_input": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "supported": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResizePolicy": {
+      "type": "string",
+      "enum": [
+        "none",
+        "restart_seat",
+        "notify_bridge",
+        "wasm_hook"
+      ]
+    },
+    "RestartPolicy": {
+      "type": "string",
+      "enum": [
+        "never",
+        "prompt",
+        "hot_respawn_slot"
+      ]
+    },
+    "RunnerKind": {
+      "type": "string",
+      "enum": [
+        "umu",
+        "native-linux",
+        "emulator"
+      ]
+    },
+    "SemVer": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    },
+    "SingleInstanceLock": {
+      "type": "string",
+      "enum": [
+        "none",
+        "separate_prefix",
+        "bypass"
+      ]
+    },
+    "SteamIdMode": {
+      "type": "string",
+      "enum": [
+        "profile_deterministic",
+        "random_per_session"
+      ]
+    },
+    "StoreKind": {
+      "type": "string",
+      "enum": [
+        "steam",
+        "epic",
+        "gog",
+        "itch",
+        "local"
+      ]
+    },
+    "UpscalerMode": {
+      "type": "string",
+      "enum": [
+        "none",
+        "fsr",
+        "nis",
+        "sgsr",
+        "integer"
+      ]
+    },
+    "VerifyProbe": {
+      "type": "object",
+      "properties": {
+        "after_sec": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "expected_ports_tcp": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0
+          }
+        },
+        "expected_ports_udp": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0
+          }
+        },
+        "game_dir_untouched": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "min_nonzero_frame_variance": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "pad_events": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PadEventMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "peers_discovered": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "default": null,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "window_visible": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "after_sec"
+      ]
+    },
+    "VfsLayer": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/VfsLayerKind"
+        },
+        "optional_flag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "VfsLayerKind": {
+      "type": "string",
+      "enum": [
+        "emulator",
+        "modpack",
+        "handler_assets"
+      ]
+    },
+    "VfsSpec": {
+      "type": "object",
+      "properties": {
+        "layers": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/VfsLayer"
+          }
+        },
+        "persistent_paths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "strategy": {
+          "$ref": "#/$defs/VfsStrategy",
+          "default": "auto"
+        }
+      },
+      "additionalProperties": false
+    },
+    "VfsStrategy": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "kernel_overlayfs",
+        "reflink",
+        "fuse_overlayfs"
+      ]
+    }
+  }
+}

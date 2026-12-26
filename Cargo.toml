@@ -11,6 +11,7 @@ members = [
     "crates/split-net-shim",
     "crates/split-padfwd",
     "crates/split-rtc",
+    "crates/split-handler-spec",
 ]
 
 [workspace.package]
@@ -57,6 +58,10 @@ ksni = { version = "0.3.9", default-features = false, features = ["blocking", "a
 evdev = "0.13.2"
 
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+schemars = { version = "1.2.3", features = ["semver1"] }
+toml = "1.2.3"
+semver = { version = "1.0.28", features = ["serde"] }
+time = { version = "0.3.55", features = ["parsing", "formatting"] }
 split-core = { path = "crates/split-core" }
 
 [profile.release-lto]
