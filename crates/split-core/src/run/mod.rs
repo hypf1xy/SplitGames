@@ -325,6 +325,7 @@ pub fn cli_main(args: &[String]) -> i32 {
     let mut iso_dbus_ovr: Option<bool> = None;
     let mut exp_wl_ovr: Option<bool> = None;
     let mut iso_dev_ovr: Option<bool> = None;
+    let mut ignore_handler_ovr = opts.iter().any(|a| a == "--ignore-handler");
     let mut mon_ovr: Option<usize> = None;
     let mut wm_ovr = String::new();
     let mut border_col_ovr = String::new();
@@ -403,6 +404,9 @@ pub fn cli_main(args: &[String]) -> i32 {
             i += 1;
         } else if a == "--no-isolate-dev" {
             iso_dev_ovr = Some(false);
+            i += 1;
+        } else if a == "--ignore-handler" {
+            ignore_handler_ovr = true;
             i += 1;
         } else if a == "--pads" && i + 1 < opts.len() {
             pads_arg = Some(opts[i + 1].clone());
@@ -913,6 +917,81 @@ pub fn cli_main(args: &[String]) -> i32 {
                 "/" | "/bin" | "/sbin" | "/usr" | "/usr/bin" | "/usr/sbin" | "/usr/local/bin" | "/opt"
             );
             let no_ovl = cfg_bool(&cfg, "no_overlay", false) || is_sys_dir;
+            let ignore_handler = ignore_handler_ovr || cfg_bool(&cfg, "ignore_handler", false);
+            let (iw, ih, ow, oh, stretch) =
+                compute_inst_res(&cfg, &mons, i, players, vertical_2p, force_split);
+
+            let h_fix_path = base.join("handlers").join(format!("{slug}.fix.json"));
+            let h_user_path = base.join("handlers").join(format!("{slug}.json"));
+            let handler_files: Vec<PathBuf> = [h_fix_path, h_user_path]
+                .into_iter()
+                .filter(|p| p.is_file())
+                .collect();
+            let handler_refs: Vec<&Path> = handler_files.iter().map(PathBuf::as_path).collect();
+            if let Some(warn) = crate::handler::check_no_overlay_handler_conflict(
+                slug,
+                &handler_refs,
+                no_ovl,
+                ignore_handler,
+            )? {
+                eprintln!("[split-run] WARN: {warn}");
+            }
+
+            let mut gen_dir_opt: Option<PathBuf> = None;
+            if !no_ovl && !handler_refs.is_empty() {
+                let gen_dir = base.join("tmp").join(slug).join(format!("gen-{i}"));
+                if fs::symlink_metadata(&gen_dir)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(format!("Refusing symlink handler gen path: {}", gen_dir.display()));
+                }
+                if gen_dir.is_dir() {
+                    let _ = fs::remove_dir_all(&gen_dir);
+                }
+                fs::create_dir_all(&gen_dir).map_err(|e| e.to_string())?;
+                let hctx = json!({
+                    "slug": slug,
+                    "slot": slot,
+                    "players": players,
+                    "player": pname,
+                    "steamid": steamid,
+                    "iw": iw,
+                    "ih": ih,
+                    "ow": ow,
+                    "oh": oh,
+                    "upperdir": upperdir.to_string_lossy(),
+                    "generated_dir": gen_dir.to_string_lossy(),
+                    "windata": windata.to_string_lossy(),
+                    "linux_home": linux_home.to_string_lossy(),
+                    "home": linux_home.to_string_lossy(),
+                    "prefix": pfx.to_string_lossy(),
+                });
+                let hctx_fp = sdir.join(format!("handler-ctx-{slug}-{slot}.json"));
+                write_atomic(&hctx_fp, hctx.to_string().as_bytes(), 0o600)
+                    .map_err(|e| e.to_string())?;
+                if let Some(hctx_map) = hctx.as_object() {
+                    let written = crate::handler::apply_handler_layered(
+                        &handler_refs,
+                        Path::new(&gameroot),
+                        hctx_map,
+                        "pre",
+                        cfg_bool(&cfg, "allow_handler_hooks", false),
+                    )
+                    .map_err(|e| format!("split-handler pre failed for P{slot}: {e}"))?;
+                    let state_fp = base
+                        .join("state")
+                        .join(format!("handler-{slug}-{slot}.json"));
+                    let _ = crate::handler::prune_stale_upper_copies(
+                        &upperdir,
+                        &gen_dir,
+                        &state_fp,
+                        &written,
+                    );
+                }
+                gen_dir_opt = Some(gen_dir);
+            }
+
             let (mnt, exe_mnt, cwd_mnt) = if no_ovl {
                 let cwd = if native && is_sys_dir {
                     linux_home.clone()
@@ -936,7 +1015,12 @@ pub fn cli_main(args: &[String]) -> i32 {
                 }
                 fs::create_dir_all(&mnt).map_err(|e| e.to_string())?;
                 fs::create_dir_all(&wrk).map_err(|e| e.to_string())?;
-                let lowers: Vec<PathBuf> = [p_ovl.clone(), shared_overlay.clone(), gameroot.clone()]
+                let mut lower_cands: Vec<PathBuf> = Vec::new();
+                if let Some(ref gd) = gen_dir_opt {
+                    lower_cands.push(gd.clone());
+                }
+                lower_cands.extend([p_ovl.clone(), shared_overlay.clone(), gameroot.clone()]);
+                let lowers: Vec<PathBuf> = lower_cands
                     .into_iter()
                     .filter(|d| d.is_dir())
                     .collect();
@@ -985,8 +1069,6 @@ pub fn cli_main(args: &[String]) -> i32 {
                 (mnt, em, cm)
             };
 
-            let (iw, ih, ow, oh, stretch) =
-                compute_inst_res(&cfg, &mons, i, players, vertical_2p, force_split);
             let extra_args = fmt_args(cfg.get("args"), iw, ih, ow, oh, slot, &pname, players);
 
             let mut env_d: Map<String, Value> = cfg
@@ -1307,36 +1389,6 @@ pub fn cli_main(args: &[String]) -> i32 {
                         env_d.insert("PIPEWIRE_NODE".into(), Value::String(snk.clone()));
                         println!("  P{slot} audio -> {snk}");
                     }
-                }
-            }
-
-            let hpath = base.join("handlers").join(format!("{slug}.json"));
-            if !no_ovl && hpath.is_file() {
-                let hctx = json!({
-                    "slug": slug,
-                    "slot": slot,
-                    "player": pname,
-                    "steamid": steamid,
-                    "iw": iw,
-                    "ih": ih,
-                    "ow": ow,
-                    "oh": oh,
-                    "upperdir": upperdir.to_string_lossy(),
-                    "windata": windata.to_string_lossy(),
-                    "linux_home": linux_home.to_string_lossy(),
-                });
-                let hctx_fp = sdir.join(format!("handler-ctx-{slug}-{slot}.json"));
-                write_atomic(&hctx_fp, hctx.to_string().as_bytes(), 0o600)
-                    .map_err(|e| e.to_string())?;
-                if let Some(hctx_map) = hctx.as_object() {
-                    crate::handler::apply_handler(
-                        &hpath,
-                        Path::new(&gameroot),
-                        hctx_map,
-                        "pre",
-                        cfg_bool(&cfg, "allow_handler_hooks", false),
-                    )
-                    .map_err(|e| format!("split-handler pre failed for P{slot}: {e}"))?;
                 }
             }
 

@@ -641,10 +641,13 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
             if !valid_slug(hslug) || slug.is_some_and(|s| s != hslug) {
                 continue;
             }
+            let h_fix = base.join("handlers").join(format!("{hslug}.fix.json"));
             let hp = base.join("handlers").join(format!("{hslug}.json"));
             let gjp = base.join("games").join(format!("{hslug}.json"));
             let hctx_p = sdir.join(&hfn);
-            if hp.is_file()
+            let h_files: Vec<PathBuf> = [h_fix, hp].into_iter().filter(|p| p.is_file()).collect();
+            let h_refs: Vec<&Path> = h_files.iter().map(PathBuf::as_path).collect();
+            if !h_refs.is_empty()
                 && gjp.is_file()
                 && let Ok(raw) = fs::read_to_string(&gjp)
                 && let Ok(gd) = serde_json::from_str::<Value>(&raw)
@@ -656,14 +659,15 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
                     .unwrap_or(false);
                 if let Some(ctx_raw) = read_bounded_no_symlink(&hctx_p, 1024 * 1024)
                     && let Ok(Value::Object(ctx_map)) = serde_json::from_slice::<Value>(&ctx_raw)
-                {
-                    let _ = crate::handler::apply_handler(
-                        &hp,
+                    && let Err(e) = crate::handler::apply_handler_layered(
+                        &h_refs,
                         Path::new(gameroot),
                         &ctx_map,
                         "post",
                         allow_h,
-                    );
+                    )
+                {
+                    eprintln!("[split-stop] WARN: handler post failed for {hslug}: {e}");
                 }
             }
         }

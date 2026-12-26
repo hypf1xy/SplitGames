@@ -2,14 +2,16 @@
 
 use crate::archive::{ensure_no_symlink_components, safe_extract_zip, safe_join, validate_rel_path};
 use crate::emu_cfg::OrderedIni;
+use crate::sha256::sha256_hex;
 use crate::sysutil::{base_dir, valid_slug, write_atomic};
 use quick_xml::Reader;
 use quick_xml::Writer;
 use quick_xml::events::{BytesStart, BytesText, Event};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MAX_XML_BYTES: u64 = 8 * 1024 * 1024;
@@ -33,6 +35,47 @@ fn ensure_no_symlink_under(root: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn levenshtein(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    if ac.is_empty() {
+        return bc.len();
+    }
+    if bc.is_empty() {
+        return ac.len();
+    }
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut cur = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[bc.len()]
+}
+
+fn suggest_key<'a>(needle: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let max_dist = (needle.chars().count() / 2).clamp(2, 4);
+    candidates
+        .into_iter()
+        .map(|c| (levenshtein(needle, c), c))
+        .filter(|(d, _)| *d <= max_dist)
+        .min_by_key(|(d, c)| (*d, *c))
+        .map(|(_, c)| c)
+}
+
+fn format_ctx_value(v: &Value) -> String {
+    match v {
+        Value::String(st) => st.clone(),
+        Value::Null => "None".to_string(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub fn render_vars(val: &str, ctx: &serde_json::Map<String, Value>) -> String {
     let mut out = String::with_capacity(val.len());
     let mut rest = val;
@@ -42,13 +85,7 @@ pub fn render_vars(val: &str, ctx: &serde_json::Map<String, Value>) -> String {
         if let Some(close) = after_open.find('}') {
             let key = &after_open[..close];
             if let Some(v) = ctx.get(key) {
-                let rep = match v {
-                    Value::String(st) => st.clone(),
-                    Value::Null => "None".to_string(),
-                    Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-                    other => other.to_string(),
-                };
-                out.push_str(&rep);
+                out.push_str(&format_ctx_value(v));
                 rest = &after_open[close + 1..];
                 continue;
             }
@@ -61,6 +98,285 @@ pub fn render_vars(val: &str, ctx: &serde_json::Map<String, Value>) -> String {
     }
     out.push_str(rest);
     out
+}
+
+pub fn render_vars_strict(
+    val: &str,
+    ctx: &serde_json::Map<String, Value>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(val.len());
+    let mut rest = val;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(stripped) = after_open.strip_prefix('{') {
+            out.push('{');
+            rest = stripped;
+            continue;
+        }
+        let Some(close) = after_open.find('}') else {
+            return Err(format!("E_TEMPLATE_INVALID: unclosed '{{' in {val:?}"));
+        };
+        let key = &after_open[..close];
+        if key.is_empty() || key.contains('{') || key.contains('\n') {
+            return Err(format!("E_TEMPLATE_INVALID: invalid placeholder '{{{key}}}' in {val:?}"));
+        }
+        let Some(v) = ctx.get(key) else {
+            let hint = suggest_key(key, ctx.keys().map(String::as_str))
+                .map(|s| format!(" (did you mean '{{{s}}}'?)"))
+                .unwrap_or_default();
+            return Err(format!(
+                "E_TEMPLATE_INVALID: unknown template variable '{{{key}}}'{hint}"
+            ));
+        };
+        out.push_str(&format_ctx_value(v));
+        rest = &after_open[close + 1..];
+    }
+    if rest.contains("}}") {
+        out.push_str(&rest.replace("}}", "}"));
+    } else {
+        out.push_str(rest);
+    }
+    Ok(out)
+}
+
+const VALID_ROOTS: &[&str] = &["game", "windata", "home", "prefix"];
+const TOP_LEVEL_KEYS: &[&str] = &[
+    "copy_files",
+    "patches",
+    "delete_on_close",
+    "pre_hooks",
+    "post_hooks",
+    "schema_ver",
+    "name",
+    "id",
+    "description",
+    "notes",
+    "meta",
+];
+const COPY_ITEM_KEYS: &[&str] = &[
+    "src",
+    "dst",
+    "overwrite",
+    "optional",
+    "root",
+    "src_root",
+    "dst_root",
+];
+const PATCH_ITEM_KEYS: &[&str] = &[
+    "type",
+    "file",
+    "root",
+    "encoding",
+    "section",
+    "key",
+    "value",
+    "find",
+    "replace",
+    "regex",
+    "xpath",
+    "attr",
+    "optional",
+];
+const DELETE_ITEM_KEYS: &[&str] = &["root", "file"];
+
+fn check_allowed_keys(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), String> {
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            let hint = suggest_key(k, allowed.iter().copied())
+                .map(|s| format!(" (did you mean '{s}'?)"))
+                .unwrap_or_default();
+            return Err(format!("Unknown field '{k}' in {context}{hint}"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_root_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    field: &str,
+    default: &'a str,
+) -> Result<&'a str, String> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if VALID_ROOTS.contains(&trimmed) {
+                Ok(trimmed)
+            } else {
+                let hint = suggest_key(trimmed, VALID_ROOTS.iter().copied())
+                    .map(|c| format!(" (did you mean '{c}'?)"))
+                    .unwrap_or_default();
+                Err(format!(
+                    "Unknown root '{trimmed}' in '{field}'{hint}; expected one of: game, windata, home, prefix"
+                ))
+            }
+        }
+        Some(_) => Err(format!("Field '{field}' must be a string")),
+    }
+}
+
+fn resolve_abs_existing_dir(label: &str, raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(format!("Missing or invalid '{label}' directory in handler context"));
+    }
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return Err(format!("Root '{label}' must be an absolute path: {raw:?}"));
+    }
+    let meta = fs::symlink_metadata(p)
+        .map_err(|e| format!("Root '{label}' is unavailable ({raw}): {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing symlink root '{label}': {raw}"));
+    }
+    if !meta.is_dir() {
+        return Err(format!("Root '{label}' is not a directory: {raw}"));
+    }
+    fs::canonicalize(p).map_err(|e| format!("Cannot canonicalize root '{label}': {e}"))
+}
+
+fn resolve_named_root(
+    root: &str,
+    base_root: &Path,
+    ctx: &serde_json::Map<String, Value>,
+) -> Result<PathBuf, String> {
+    match root {
+        "game" => fs::canonicalize(base_root)
+            .map_err(|e| format!("Cannot canonicalize game root {}: {e}", base_root.display())),
+        "windata" => {
+            let raw = ctx.get("windata").and_then(Value::as_str).unwrap_or("");
+            resolve_abs_existing_dir("windata", raw)
+        }
+        "home" => {
+            let raw = ctx
+                .get("home")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| ctx.get("linux_home").and_then(Value::as_str))
+                .unwrap_or("");
+            resolve_abs_existing_dir("home", raw)
+        }
+        "prefix" => {
+            let raw = ctx.get("prefix").and_then(Value::as_str).unwrap_or("");
+            resolve_abs_existing_dir("prefix", raw)
+        }
+        other => Err(format!("Unknown root '{other}'")),
+    }
+}
+
+/// Checks whether `no_overlay=true` would silently bypass active handler file(s).
+/// Returns `Ok(Some(warning))` when explicitly overridden by `ignore_handler`,
+/// `Ok(None)` when safe to proceed, or `Err(...)` to block silent skipping.
+pub fn check_no_overlay_handler_conflict(
+    slug: &str,
+    handler_files: &[&Path],
+    no_overlay: bool,
+    ignore_handler: bool,
+) -> Result<Option<String>, String> {
+    if !no_overlay || handler_files.is_empty() {
+        return Ok(None);
+    }
+    let names = handler_files
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ignore_handler {
+        return Ok(Some(format!(
+            "Skipping handler(s) [{names}] for '{slug}' because no_overlay=true and ignore_handler/--ignore-handler is set."
+        )));
+    }
+    Err(format!(
+        "Handler(s) [{names}] exist for '{slug}' but no_overlay=true prevents applying overlay patches. Disable no_overlay, or pass --ignore-handler (ignore_handler=true) to run without the handler."
+    ))
+}
+
+/// Removes unmodified legacy handler-generated copies from `upperdir` so they cannot shadow
+/// updated game files or the fresh `generated_dir` config layer. User/game-modified files
+/// (whose SHA-256 differs from the recorded hash) are preserved untouched.
+pub fn prune_stale_upper_copies(
+    upperdir: &Path,
+    generated_dir: &Path,
+    state_file: &Path,
+    written_game_rels: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let mut prev_hashes: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(meta) = fs::symlink_metadata(state_file)
+        && meta.file_type().is_file()
+        && let Ok(raw) = read_capped_regular_handler(state_file, 1024 * 1024)
+        && let Ok(val) = serde_json::from_slice::<Value>(&raw)
+        && let Some(files) = val.get("files").and_then(Value::as_object)
+    {
+        for (k, v) in files {
+            if let Some(h) = v.as_str() {
+                prev_hashes.insert(k.clone(), h.to_string());
+            }
+        }
+    }
+
+    let mut removed = Vec::new();
+    if upperdir.is_dir()
+        && let Ok(upper_real) = fs::canonicalize(upperdir)
+    {
+        for (rel_s, prev_sha) in &prev_hashes {
+            let Ok(rel_clean) = validate_rel_path(rel_s) else {
+                continue;
+            };
+            if rel_clean.as_os_str().is_empty() {
+                continue;
+            }
+            if ensure_no_symlink_components(&upper_real, &rel_clean).is_err() {
+                continue;
+            }
+            let up_p = upper_real.join(&rel_clean);
+            if let Ok(meta) = fs::symlink_metadata(&up_p)
+                && meta.file_type().is_file()
+                && let Ok(bytes) = read_capped_regular_handler(&up_p, MAX_COPY_BYTES)
+            {
+                let cur_sha = sha256_hex(&bytes);
+                if cur_sha == *prev_sha {
+                    if fs::remove_file(&up_p).is_ok() {
+                        removed.push(rel_clean);
+                    }
+                } else {
+                    eprintln!(
+                        "[split-handler] WARN: Keeping modified file in upperdir (may shadow generated config): {}",
+                        up_p.display()
+                    );
+                }
+            }
+        }
+    }
+
+    let mut next_hashes = serde_json::Map::new();
+    if generated_dir.is_dir()
+        && let Ok(gen_real) = fs::canonicalize(generated_dir)
+    {
+        for rel in written_game_rels {
+            let rel_s = rel.to_string_lossy().into_owned();
+            if rel_s.is_empty() {
+                continue;
+            }
+            let gp = gen_real.join(rel);
+            if let Ok(meta) = fs::symlink_metadata(&gp)
+                && meta.file_type().is_file()
+                && let Ok(bytes) = read_capped_regular_handler(&gp, MAX_COPY_BYTES)
+            {
+                next_hashes.insert(rel_s, Value::String(sha256_hex(&bytes)));
+            }
+        }
+    }
+
+    if let Some(par) = state_file.parent() {
+        fs::create_dir_all(par).map_err(|e| e.to_string())?;
+    }
+    let payload = serde_json::json!({ "files": next_hashes }).to_string();
+    write_atomic(state_file, payload.as_bytes(), 0o600).map_err(|e| e.to_string())?;
+    Ok(removed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -780,13 +1096,26 @@ pub fn apply_handler(
     phase: &str,
     allow_hooks: bool,
 ) -> Result<(), String> {
-    let raw = read_capped_regular_handler(handler_path, MAX_HANDLER_JSON_BYTES)
-        .map_err(|e| format!("Cannot read handler {}: {e}", handler_path.display()))?;
-    let h_val: Value = serde_json::from_slice(&raw)
-        .map_err(|e| format!("Invalid handler JSON {}: {e}", handler_path.display()))?;
-    let Value::Object(h) = h_val else {
-        return Err("Handler JSON root must be an object.".to_string());
-    };
+    apply_handler_layered(&[handler_path], base_root, ctx, phase, allow_hooks).map(|_| ())
+}
+
+/// Applies one or more handler JSON layers in order (e.g., recipe-managed `.fix.json`
+/// followed by user-managed `.json`).
+///
+/// When `ctx["generated_dir"]` is provided during `pre`, `root = "game"` outputs are written
+/// into that fresh config layer rather than polluting persistent `upperdir` (`gamesaves/<slug>`).
+/// Each `(root, rel)` target file is seeded from the pristine source at most once per call so
+/// multiple layers compose cleanly while repeated launches always rebuild deterministically.
+pub fn apply_handler_layered(
+    handler_paths: &[&Path],
+    base_root: &Path,
+    ctx: &serde_json::Map<String, Value>,
+    phase: &str,
+    allow_hooks: bool,
+) -> Result<Vec<PathBuf>, String> {
+    if !matches!(phase, "pre" | "post") {
+        return Err(format!("Invalid handler phase: {phase}"));
+    }
     let upperdir_s = ctx
         .get("upperdir")
         .and_then(Value::as_str)
@@ -797,167 +1126,338 @@ pub fn apply_handler(
     }
     fs::create_dir_all(upperdir).map_err(|e| e.to_string())?;
     let upperdir_real = fs::canonicalize(upperdir).map_err(|e| e.to_string())?;
+
+    let gen_dir_real = match ctx.get("generated_dir").and_then(Value::as_str) {
+        Some(s) if !s.is_empty() => {
+            if s.contains('\0') || !Path::new(s).is_absolute() {
+                return Err("Invalid 'generated_dir' in handler context".to_string());
+            }
+            if let Ok(m) = fs::symlink_metadata(s)
+                && m.file_type().is_symlink()
+            {
+                return Err(format!("Refusing symlink generated_dir: {s}"));
+            }
+            fs::create_dir_all(s).map_err(|e| e.to_string())?;
+            Some(fs::canonicalize(s).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    let game_write_root = gen_dir_real.as_deref().unwrap_or(&upperdir_real);
     let base_real_opt = fs::canonicalize(base_root).ok();
 
-    if phase == "pre" {
-        if let Some(items) = h.get("copy_files").and_then(Value::as_array) {
-            for cp_item in items {
-                let Some(obj) = cp_item.as_object() else {
-                    continue;
-                };
-                let src_rel = obj.get("src").and_then(Value::as_str).unwrap_or("");
-                let dst_rel = obj.get("dst").and_then(Value::as_str).unwrap_or("");
-                let src_rel_r = render_vars(src_rel, ctx);
-                let dst_rel_r = render_vars(dst_rel, ctx);
-                let src_clean = validate_rel_path(&src_rel_r)?;
-                let dst_clean = validate_rel_path(&dst_rel_r)?;
-                if src_clean.as_os_str().is_empty() || dst_clean.as_os_str().is_empty() {
-                    return Err("Empty path in handler copy_files".to_string());
-                }
-                if let Some(ref base_real) = base_real_opt {
-                    ensure_no_symlink_components(base_real, &src_clean)?;
-                }
-                ensure_no_symlink_components(&upperdir_real, &dst_clean)?;
-                let src = safe_join(base_root, &src_rel_r)?;
-                let dst = safe_join(&upperdir_real, &dst_rel_r)?;
-                ensure_no_symlink_under(&upperdir_real, &dst)?;
-                let overwrite = obj.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
-                if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file())
-                    && (overwrite || fs::symlink_metadata(&dst).is_err())
-                {
-                    copy_regular_capped(&src, &dst, MAX_COPY_BYTES)?;
-                }
-            }
+    let mut seeded_targets: HashSet<(String, PathBuf)> = HashSet::new();
+    let mut written_game_rels: Vec<PathBuf> = Vec::new();
+    let mut record_written_game = |rel: &Path| {
+        if !written_game_rels.iter().any(|p| p == rel) {
+            written_game_rels.push(rel.to_path_buf());
         }
-        if let Some(patches) = h.get("patches").and_then(Value::as_array) {
-            for pt in patches {
-                let Some(obj) = pt.as_object() else {
-                    continue;
-                };
-                let file_raw = obj.get("file").and_then(Value::as_str).unwrap_or("");
-                let rel = render_vars(file_raw, ctx);
-                let rel_clean = validate_rel_path(&rel)?;
-                if rel_clean.as_os_str().is_empty() {
-                    return Err("Empty path in handler patches".to_string());
-                }
-                ensure_no_symlink_components(&upperdir_real, &rel_clean)?;
-                if let Some(ref base_real) = base_real_opt {
-                    ensure_no_symlink_components(base_real, &rel_clean)?;
-                }
-                let target = safe_join(&upperdir_real, &rel)?;
-                ensure_no_symlink_under(&upperdir_real, &target)?;
-                let base_src = safe_join(base_root, &rel)?;
-                if fs::symlink_metadata(&target).is_err()
-                    && fs::symlink_metadata(&base_src).is_ok_and(|m| m.file_type().is_file())
-                {
-                    copy_regular_capped(&base_src, &target, MAX_COPY_BYTES)?;
-                }
-                let enc_hint = match obj.get("encoding").and_then(Value::as_str) {
-                    Some(s) if !s.trim().is_empty() => Some(parse_text_encoding(s)?),
-                    _ => None,
-                };
-                match obj.get("type").and_then(Value::as_str) {
-                    Some("ini") => {
-                        let sec = obj.get("section").and_then(Value::as_str).unwrap_or("");
-                        let key = obj.get("key").and_then(Value::as_str).unwrap_or("");
-                        let val_s = obj.get("value").map(val_as_str).unwrap_or_default();
-                        apply_ini_patch_with_encoding(
-                            &target,
-                            sec,
-                            key,
-                            &render_vars(&val_s, ctx),
-                            enc_hint,
-                        )?;
+    };
+
+    for handler_path in handler_paths {
+        let raw = read_capped_regular_handler(handler_path, MAX_HANDLER_JSON_BYTES)
+            .map_err(|e| format!("Cannot read handler {}: {e}", handler_path.display()))?;
+        let h_val: Value = serde_json::from_slice(&raw)
+            .map_err(|e| format!("Invalid handler JSON {}: {e}", handler_path.display()))?;
+        let Value::Object(h) = h_val else {
+            return Err("Handler JSON root must be an object.".to_string());
+        };
+        check_allowed_keys(&h, TOP_LEVEL_KEYS, "handler root")?;
+
+        if phase == "pre" {
+            if let Some(items_v) = h.get("copy_files") {
+                let items = items_v
+                    .as_array()
+                    .ok_or_else(|| "Field 'copy_files' must be an array".to_string())?;
+                for (idx, cp_item) in items.iter().enumerate() {
+                    let obj = cp_item
+                        .as_object()
+                        .ok_or_else(|| format!("copy_files[{idx}] must be an object"))?;
+                    check_allowed_keys(obj, COPY_ITEM_KEYS, &format!("copy_files[{idx}]"))?;
+                    let default_root = parse_root_field(obj, "root", "game")?;
+                    let src_root_name = parse_root_field(obj, "src_root", default_root)?;
+                    let dst_root_name = parse_root_field(obj, "dst_root", default_root)?;
+                    let optional = obj.get("optional").and_then(Value::as_bool).unwrap_or(false);
+                    let src_rel = obj.get("src").and_then(Value::as_str).unwrap_or("");
+                    let dst_rel = obj.get("dst").and_then(Value::as_str).unwrap_or("");
+                    let src_rel_r = render_vars_strict(src_rel, ctx)?;
+                    let dst_rel_r = render_vars_strict(dst_rel, ctx)?;
+                    let src_clean = validate_rel_path(&src_rel_r)?;
+                    let dst_clean = validate_rel_path(&dst_rel_r)?;
+                    if src_clean.as_os_str().is_empty() || dst_clean.as_os_str().is_empty() {
+                        return Err(format!("Empty path in handler copy_files[{idx}]"));
                     }
-                    Some("text") => {
-                        let find = obj.get("find").and_then(Value::as_str).unwrap_or("");
-                        let repl = obj.get("replace").map(val_as_str).unwrap_or_default();
-                        let use_rx = obj.get("regex").and_then(Value::as_bool).unwrap_or(false);
-                        apply_text_replace_with_encoding(
-                            &target,
-                            find,
-                            &render_vars(&repl, ctx),
-                            use_rx,
-                            enc_hint,
-                        )?;
+                    let src_root_dir = resolve_named_root(src_root_name, base_root, ctx)?;
+                    ensure_no_symlink_components(&src_root_dir, &src_clean)?;
+                    let dst_root_dir = if dst_root_name == "game" {
+                        game_write_root.to_path_buf()
+                    } else {
+                        resolve_named_root(dst_root_name, base_root, ctx)?
+                    };
+                    ensure_no_symlink_components(&dst_root_dir, &dst_clean)?;
+                    let src = safe_join(&src_root_dir, &src_rel_r)?;
+                    let dst = safe_join(&dst_root_dir, &dst_rel_r)?;
+                    ensure_no_symlink_under(&dst_root_dir, &dst)?;
+                    let overwrite = obj
+                        .get("overwrite")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(gen_dir_real.is_some() && dst_root_name == "game");
+                    let src_exists = fs::symlink_metadata(&src)
+                        .is_ok_and(|m| m.file_type().is_file());
+                    if !src_exists {
+                        if optional {
+                            continue;
+                        }
+                        return Err(format!(
+                            "Missing copy source in copy_files[{idx}] (root='{src_root_name}'): {}",
+                            src.display()
+                        ));
                     }
-                    Some("xml") => {
-                        let xpath = obj.get("xpath").and_then(Value::as_str).unwrap_or("");
-                        let val_s = obj.get("value").map(val_as_str).unwrap_or_default();
-                        let attr = obj.get("attr").and_then(Value::as_str);
-                        apply_xml_patch(&target, xpath, &render_vars(&val_s, ctx), attr)?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if allow_hooks
-            && let Some(hooks) = h.get("pre_hooks").and_then(Value::as_array)
-        {
-            for cmd_v in hooks {
-                if let Some(cmd_arr) = cmd_v.as_array()
-                    && !cmd_arr.is_empty()
-                {
-                    let rendered: Vec<String> = cmd_arr
-                        .iter()
-                        .map(|x| render_vars(&val_as_str(x), ctx))
-                        .collect();
-                    let st = Command::new(&rendered[0])
-                        .args(&rendered[1..])
-                        .status()
-                        .map_err(|e| format!("pre_hook {} failed: {e}", rendered[0]))?;
-                    if !st.success() {
-                        return Err(format!("pre_hook {} exited with {st}", rendered[0]));
+                    if overwrite || fs::symlink_metadata(&dst).is_err() {
+                        copy_regular_capped(&src, &dst, MAX_COPY_BYTES)?;
+                        if dst_root_name == "game" {
+                            seeded_targets.insert(("game".to_string(), dst_clean.clone()));
+                            record_written_game(&dst_clean);
+                        }
                     }
                 }
             }
-        }
-    } else if phase == "post" {
-        if let Some(dels) = h.get("delete_on_close").and_then(Value::as_array) {
-            for rel_v in dels {
-                let rel = rel_v.as_str().unwrap_or("");
-                let rel_r = render_vars(rel, ctx);
-                let rel_clean = validate_rel_path(&rel_r)?;
-                if rel_clean.as_os_str().is_empty() {
-                    return Err("Empty path in handler delete_on_close".to_string());
+            if let Some(patches_v) = h.get("patches") {
+                let patches = patches_v
+                    .as_array()
+                    .ok_or_else(|| "Field 'patches' must be an array".to_string())?;
+                for (idx, pt) in patches.iter().enumerate() {
+                    let obj = pt
+                        .as_object()
+                        .ok_or_else(|| format!("patches[{idx}] must be an object"))?;
+                    check_allowed_keys(obj, PATCH_ITEM_KEYS, &format!("patches[{idx}]"))?;
+                    let patch_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                    if !matches!(patch_type, "ini" | "text" | "xml") {
+                        let hint = suggest_key(patch_type, ["ini", "text", "xml"])
+                            .map(|s| format!(" (did you mean '{s}'?)"))
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "Unknown patch type '{patch_type}' in patches[{idx}]{hint}; expected one of: ini, text, xml"
+                        ));
+                    }
+                    let root_name = parse_root_field(obj, "root", "game")?;
+                    let file_raw = obj.get("file").and_then(Value::as_str).unwrap_or("");
+                    let rel = render_vars_strict(file_raw, ctx)?;
+                    let rel_clean = validate_rel_path(&rel)?;
+                    if rel_clean.as_os_str().is_empty() {
+                        return Err(format!("Empty path in handler patches[{idx}]"));
+                    }
+                    let (target, seed_key) = if root_name == "game" {
+                        ensure_no_symlink_components(game_write_root, &rel_clean)?;
+                        if let Some(ref base_real) = base_real_opt {
+                            ensure_no_symlink_components(base_real, &rel_clean)?;
+                        }
+                        let target = safe_join(game_write_root, &rel)?;
+                        ensure_no_symlink_under(game_write_root, &target)?;
+                        let base_src = safe_join(base_root, &rel)?;
+                        let key = ("game".to_string(), rel_clean.clone());
+                        // Re-seed from pristine game source once per launch/apply call so
+                        // repeated runs (and resolution/layout changes) never double-patch.
+                        if seeded_targets.insert(key.clone()) {
+                            if fs::symlink_metadata(&base_src)
+                                .is_ok_and(|m| m.file_type().is_file())
+                            {
+                                copy_regular_capped(&base_src, &target, MAX_COPY_BYTES)?;
+                            } else if gen_dir_real.is_some()
+                                && fs::symlink_metadata(&target)
+                                    .is_ok_and(|m| m.file_type().is_file())
+                            {
+                                let _ = fs::remove_file(&target);
+                            }
+                        }
+                        record_written_game(&rel_clean);
+                        (target, key)
+                    } else {
+                        let root_dir = resolve_named_root(root_name, base_root, ctx)?;
+                        ensure_no_symlink_components(&root_dir, &rel_clean)?;
+                        let target = safe_join(&root_dir, &rel)?;
+                        ensure_no_symlink_under(&root_dir, &target)?;
+                        let key = (root_name.to_string(), rel_clean.clone());
+                        (target, key)
+                    };
+                    let _ = seed_key;
+                    let enc_hint = match obj.get("encoding").and_then(Value::as_str) {
+                        Some(s) if !s.trim().is_empty() => Some(parse_text_encoding(s)?),
+                        _ => None,
+                    };
+                    match patch_type {
+                        "ini" => {
+                            let sec = obj.get("section").and_then(Value::as_str).unwrap_or("");
+                            let key = obj.get("key").and_then(Value::as_str).unwrap_or("");
+                            let val_s = obj.get("value").map(val_as_str).unwrap_or_default();
+                            apply_ini_patch_with_encoding(
+                                &target,
+                                sec,
+                                key,
+                                &render_vars_strict(&val_s, ctx)?,
+                                enc_hint,
+                            )?;
+                        }
+                        "text" => {
+                            let find = obj.get("find").and_then(Value::as_str).unwrap_or("");
+                            let repl = obj.get("replace").map(val_as_str).unwrap_or_default();
+                            let use_rx = obj.get("regex").and_then(Value::as_bool).unwrap_or(false);
+                            apply_text_replace_with_encoding(
+                                &target,
+                                find,
+                                &render_vars_strict(&repl, ctx)?,
+                                use_rx,
+                                enc_hint,
+                            )?;
+                        }
+                        "xml" => {
+                            let xpath = obj.get("xpath").and_then(Value::as_str).unwrap_or("");
+                            let val_s = obj.get("value").map(val_as_str).unwrap_or_default();
+                            let attr = obj.get("attr").and_then(Value::as_str);
+                            apply_xml_patch(
+                                &target,
+                                xpath,
+                                &render_vars_strict(&val_s, ctx)?,
+                                attr,
+                            )?;
+                        }
+                        _ => unreachable!(),
+                    }
                 }
-                if let Some(par_rel) = rel_clean.parent()
-                    && !par_rel.as_os_str().is_empty()
-                {
-                    ensure_no_symlink_components(&upperdir_real, par_rel)?;
+            }
+            if let Some(hooks_v) = h.get("pre_hooks") {
+                let hooks = hooks_v
+                    .as_array()
+                    .ok_or_else(|| "Field 'pre_hooks' must be an array".to_string())?;
+                if !allow_hooks && !hooks.is_empty() {
+                    eprintln!(
+                        "[split-handler] WARN: Skipping {} pre_hook(s) in {} because allow_handler_hooks is disabled.",
+                        hooks.len(),
+                        handler_path.display()
+                    );
+                } else if allow_hooks {
+                    for (idx, cmd_v) in hooks.iter().enumerate() {
+                        let cmd_arr = cmd_v
+                            .as_array()
+                            .filter(|a| !a.is_empty())
+                            .ok_or_else(|| {
+                                format!("pre_hooks[{idx}] must be a non-empty array")
+                            })?;
+                        let mut rendered = Vec::with_capacity(cmd_arr.len());
+                        for x in cmd_arr {
+                            rendered.push(render_vars_strict(&val_as_str(x), ctx)?);
+                        }
+                        let st = Command::new(&rendered[0])
+                            .args(&rendered[1..])
+                            .status()
+                            .map_err(|e| format!("pre_hook {} failed: {e}", rendered[0]))?;
+                        if !st.success() {
+                            return Err(format!("pre_hook {} exited with {st}", rendered[0]));
+                        }
+                    }
                 }
-                let tp = upperdir_real.join(&rel_clean);
-                if !tp.starts_with(&upperdir_real) || tp == upperdir_real {
-                    return Err(format!("Path escapes upperdir: {rel_r:?}"));
+            }
+        } else {
+            if let Some(dels_v) = h.get("delete_on_close") {
+                let dels = dels_v
+                    .as_array()
+                    .ok_or_else(|| "Field 'delete_on_close' must be an array".to_string())?;
+                for (idx, rel_v) in dels.iter().enumerate() {
+                    let (root_name, rel_raw) = match rel_v {
+                        Value::String(s) => ("game", s.as_str()),
+                        Value::Object(obj) => {
+                            check_allowed_keys(
+                                obj,
+                                DELETE_ITEM_KEYS,
+                                &format!("delete_on_close[{idx}]"),
+                            )?;
+                            let r = parse_root_field(obj, "root", "game")?;
+                            let f = obj
+                                .get("file")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    format!("delete_on_close[{idx}] missing string 'file'")
+                                })?;
+                            (r, f)
+                        }
+                        _ => {
+                            return Err(format!(
+                                "delete_on_close[{idx}] must be a string or {{root, file}} object"
+                            ));
+                        }
+                    };
+                    let rel_r = render_vars_strict(rel_raw, ctx)?;
+                    let rel_clean = validate_rel_path(&rel_r)?;
+                    if rel_clean.as_os_str().is_empty() {
+                        return Err(format!("Empty path in handler delete_on_close[{idx}]"));
+                    }
+                    let roots_to_clean: Vec<PathBuf> = if root_name == "game" {
+                        let mut v = vec![upperdir_real.clone()];
+                        if let Some(ref gd) = gen_dir_real
+                            && gd != &upperdir_real
+                        {
+                            v.push(gd.clone());
+                        }
+                        v
+                    } else {
+                        vec![resolve_named_root(root_name, base_root, ctx)?]
+                    };
+                    for target_root in roots_to_clean {
+                        if let Some(par_rel) = rel_clean.parent()
+                            && !par_rel.as_os_str().is_empty()
+                        {
+                            ensure_no_symlink_components(&target_root, par_rel)?;
+                        }
+                        let tp = target_root.join(&rel_clean);
+                        if !tp.starts_with(&target_root) || tp == target_root {
+                            return Err(format!(
+                                "Path escapes root '{root_name}': {rel_r:?}"
+                            ));
+                        }
+                        if let Ok(meta) = fs::symlink_metadata(&tp) {
+                            if meta.file_type().is_symlink() || meta.is_file() {
+                                fs::remove_file(&tp).map_err(|e| e.to_string())?;
+                            } else if meta.is_dir() {
+                                fs::remove_dir_all(&tp).map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }
                 }
-                if let Ok(meta) = fs::symlink_metadata(&tp) {
-                    if meta.file_type().is_symlink() || meta.is_file() {
-                        let _ = fs::remove_file(&tp);
-                    } else if meta.is_dir() {
-                        let _ = fs::remove_dir_all(&tp);
+            }
+            if let Some(hooks_v) = h.get("post_hooks") {
+                let hooks = hooks_v
+                    .as_array()
+                    .ok_or_else(|| "Field 'post_hooks' must be an array".to_string())?;
+                if !allow_hooks && !hooks.is_empty() {
+                    eprintln!(
+                        "[split-handler] WARN: Skipping {} post_hook(s) in {} because allow_handler_hooks is disabled.",
+                        hooks.len(),
+                        handler_path.display()
+                    );
+                } else if allow_hooks {
+                    for (idx, cmd_v) in hooks.iter().enumerate() {
+                        let cmd_arr = cmd_v
+                            .as_array()
+                            .filter(|a| !a.is_empty())
+                            .ok_or_else(|| {
+                                format!("post_hooks[{idx}] must be a non-empty array")
+                            })?;
+                        let mut rendered = Vec::with_capacity(cmd_arr.len());
+                        for x in cmd_arr {
+                            rendered.push(render_vars_strict(&val_as_str(x), ctx)?);
+                        }
+                        let st = Command::new(&rendered[0])
+                            .args(&rendered[1..])
+                            .status()
+                            .map_err(|e| format!("post_hook {} failed: {e}", rendered[0]))?;
+                        if !st.success() {
+                            return Err(format!("post_hook {} exited with {st}", rendered[0]));
+                        }
                     }
                 }
             }
         }
-        if allow_hooks
-            && let Some(hooks) = h.get("post_hooks").and_then(Value::as_array)
-        {
-            for cmd_v in hooks {
-                if let Some(cmd_arr) = cmd_v.as_array()
-                    && !cmd_arr.is_empty()
-                {
-                    let rendered: Vec<String> = cmd_arr
-                        .iter()
-                        .map(|x| render_vars(&val_as_str(x), ctx))
-                        .collect();
-                    let _ = Command::new(&rendered[0]).args(&rendered[1..]).status();
-                }
-            }
-        }
-    } else {
-        return Err(format!("Invalid handler phase: {phase}"));
     }
-    Ok(())
+    Ok(written_game_rels)
 }
 
 fn val_as_str(v: &Value) -> String {
@@ -1174,6 +1674,236 @@ mod tests {
         let fp = dir.path().join("broken.ini");
         fs::write(&fp, [0xFF, 0xFE, b'a']).unwrap();
         assert!(apply_ini_patch(&fp, "S", "k", "v").is_err());
+    }
+
+    // --- P0-03 reproduction & regression tests (Section 2.1 findings #1..#8) ---
+
+    #[test]
+    fn p0_03_finding_1_generated_layer_separated_and_game_update_not_shadowed() {
+        let dir = tempfile::tempdir().expect("td");
+        let base_root = dir.path().join("game");
+        let upper = dir.path().join("gamesaves");
+        let gen_dir = dir.path().join("gen");
+        let state_file = dir.path().join("state/handler-demo-1.json");
+        fs::create_dir_all(&base_root).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+        fs::write(base_root.join("settings.ini"), "[Video]\nVersion=1\nWidth=1920\n").unwrap();
+
+        let hp = dir.path().join("h.json");
+        fs::write(
+            &hp,
+            serde_json::json!({
+                "patches": [
+                    {"type": "ini", "file": "settings.ini", "section": "Video", "key": "Width", "value": "{iw}"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("upperdir".into(), Value::String(upper.to_string_lossy().into_owned()));
+        ctx.insert("generated_dir".into(), Value::String(gen_dir.to_string_lossy().into_owned()));
+        ctx.insert("iw".into(), Value::Number(960.into()));
+
+        // Run 1: generated config goes to gen_dir, NOT gamesaves/upperdir.
+        let written = apply_handler_layered(&[hp.as_path()], &base_root, &ctx, "pre", false)
+            .expect("pre 1");
+        assert!(!upper.join("settings.ini").exists(), "generated config must not pollute gamesaves");
+        let g1 = fs::read_to_string(gen_dir.join("settings.ini")).unwrap();
+        assert!(g1.contains("Version=1") && g1.contains("Width=960"), "got: {g1}");
+        prune_stale_upper_copies(&upper, &gen_dir, &state_file, &written).expect("prune 1");
+
+        // Simulate legacy stale copy left in upperdir matching prior generated output.
+        fs::write(upper.join("settings.ini"), &g1).unwrap();
+
+        // Game updates base_root to Version=2.
+        fs::write(base_root.join("settings.ini"), "[Video]\nVersion=2\nWidth=1920\n").unwrap();
+        let written2 = apply_handler_layered(&[hp.as_path()], &base_root, &ctx, "pre", false)
+            .expect("pre 2");
+        let removed = prune_stale_upper_copies(&upper, &gen_dir, &state_file, &written2)
+            .expect("prune 2");
+        assert_eq!(removed, vec![PathBuf::from("settings.ini")]);
+        assert!(!upper.join("settings.ini").exists(), "unmodified stale copy must be pruned");
+        let g2 = fs::read_to_string(gen_dir.join("settings.ini")).unwrap();
+        assert!(g2.contains("Version=2") && g2.contains("Width=960"), "got: {g2}");
+
+        // User-modified file in upperdir must NOT be deleted.
+        fs::write(upper.join("settings.ini"), "[Video]\nVersion=2\nWidth=777\nUserFlag=1\n").unwrap();
+        let removed3 = prune_stale_upper_copies(&upper, &gen_dir, &state_file, &written2)
+            .expect("prune 3");
+        assert!(removed3.is_empty());
+        assert!(upper.join("settings.ini").exists());
+    }
+
+    #[test]
+    fn p0_03_finding_2_apply_twice_rebuilds_from_pristine_source() {
+        let dir = tempfile::tempdir().expect("td");
+        let base_root = dir.path().join("game");
+        let upper = dir.path().join("upper");
+        fs::create_dir_all(&base_root).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+        fs::write(base_root.join("cfg.txt"), "WIDTH=1920\nPLAYERS=1\n").unwrap();
+
+        let hp = dir.path().join("h.json");
+        fs::write(
+            &hp,
+            serde_json::json!({
+                "patches": [
+                    {"type": "text", "file": "cfg.txt", "find": "1920", "replace": "{iw}"},
+                    {"type": "text", "file": "cfg.txt", "find": "PLAYERS=1", "replace": "PLAYERS={players}"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // First launch: 2p, 960 wide.
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("upperdir".into(), Value::String(upper.to_string_lossy().into_owned()));
+        ctx.insert("iw".into(), Value::Number(960.into()));
+        ctx.insert("players".into(), Value::Number(2.into()));
+        apply_handler(&hp, &base_root, &ctx, "pre", false).expect("run 1");
+        assert_eq!(fs::read_to_string(upper.join("cfg.txt")).unwrap(), "WIDTH=960\nPLAYERS=2\n");
+
+        // Second launch with different layout/player count: 4p, 640 wide.
+        ctx.insert("iw".into(), Value::Number(640.into()));
+        ctx.insert("players".into(), Value::Number(4.into()));
+        apply_handler(&hp, &base_root, &ctx, "pre", false).expect("run 2");
+        assert_eq!(fs::read_to_string(upper.join("cfg.txt")).unwrap(), "WIDTH=640\nPLAYERS=4\n");
+    }
+
+    #[test]
+    fn p0_03_finding_3_and_6_multi_root_and_players_var() {
+        let dir = tempfile::tempdir().expect("td");
+        let base_root = dir.path().join("game");
+        let upper = dir.path().join("upper");
+        let windata = dir.path().join("windata");
+        let home = dir.path().join("home");
+        let prefix = dir.path().join("prefix");
+        for d in [&base_root, &upper, &windata, &home, &prefix] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::create_dir_all(windata.join("AppData/Local/Game")).unwrap();
+        fs::write(windata.join("AppData/Local/Game/video.ini"), "[Display]\nW=800\n").unwrap();
+        fs::write(home.join("prefs.txt"), "SLOTS=1\n").unwrap();
+        fs::write(prefix.join("user.reg"), "REG=old\n").unwrap();
+        fs::write(base_root.join("note.txt"), "ok").unwrap();
+
+        let hp = dir.path().join("h.json");
+        fs::write(
+            &hp,
+            serde_json::json!({
+                "patches": [
+                    {"type": "ini", "root": "windata", "file": "AppData/Local/Game/video.ini", "section": "Display", "key": "W", "value": "{iw}"},
+                    {"type": "text", "root": "home", "file": "prefs.txt", "find": "SLOTS=1", "replace": "SLOTS={players}"},
+                    {"type": "text", "root": "prefix", "file": "user.reg", "find": "old", "replace": "{player}"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("upperdir".into(), Value::String(upper.to_string_lossy().into_owned()));
+        ctx.insert("windata".into(), Value::String(windata.to_string_lossy().into_owned()));
+        ctx.insert("home".into(), Value::String(home.to_string_lossy().into_owned()));
+        ctx.insert("prefix".into(), Value::String(prefix.to_string_lossy().into_owned()));
+        ctx.insert("iw".into(), Value::Number(1280.into()));
+        ctx.insert("players".into(), Value::Number(3.into()));
+        ctx.insert("player".into(), Value::String("Player2".into()));
+
+        apply_handler(&hp, &base_root, &ctx, "pre", false).expect("multi-root pre");
+        assert!(fs::read_to_string(windata.join("AppData/Local/Game/video.ini")).unwrap().contains("W=1280"));
+        assert_eq!(fs::read_to_string(home.join("prefs.txt")).unwrap(), "SLOTS=3\n");
+        assert_eq!(fs::read_to_string(prefix.join("user.reg")).unwrap(), "REG=Player2\n");
+
+        // Unknown root fails closed.
+        let bad_hp = dir.path().join("bad_root.json");
+        fs::write(
+            &bad_hp,
+            serde_json::json!({
+                "patches": [{"type": "ini", "root": "windat", "file": "a.ini", "section": "S", "key": "k", "value": "v"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = apply_handler(&bad_hp, &base_root, &ctx, "pre", false).unwrap_err();
+        assert!(err.contains("Unknown root") && err.contains("windata"), "got: {err}");
+    }
+
+    #[test]
+    fn p0_03_finding_4_no_overlay_blocks_silent_skip() {
+        let hp = Path::new("/tmp/demo.json");
+        assert!(check_no_overlay_handler_conflict("demo", &[], true, false).unwrap().is_none());
+        assert!(check_no_overlay_handler_conflict("demo", &[hp], false, false).unwrap().is_none());
+        let err = check_no_overlay_handler_conflict("demo", &[hp], true, false).unwrap_err();
+        assert!(err.contains("no_overlay") && err.contains("ignore-handler"), "got: {err}");
+        let warn = check_no_overlay_handler_conflict("demo", &[hp], true, true)
+            .unwrap()
+            .expect("should return warning");
+        assert!(warn.contains("Skipping handler"));
+    }
+
+    #[test]
+    fn p0_03_finding_5_rejects_unknown_field_patch_type_missing_copy_and_placeholder() {
+        let dir = tempfile::tempdir().expect("td");
+        let base_root = dir.path().join("game");
+        let upper = dir.path().join("upper");
+        fs::create_dir_all(&base_root).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+        fs::write(base_root.join("cfg.ini"), "[S]\nk=1\n").unwrap();
+
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("upperdir".into(), Value::String(upper.to_string_lossy().into_owned()));
+        ctx.insert("players".into(), Value::Number(2.into()));
+
+        // Unknown top-level field
+        let hp = dir.path().join("h.json");
+        fs::write(&hp, r#"{"patche": []}"#).unwrap();
+        let e = apply_handler(&hp, &base_root, &ctx, "pre", false).unwrap_err();
+        assert!(e.contains("Unknown field") && e.contains("patches"), "got: {e}");
+
+        // Unknown patch field
+        fs::write(&hp, r#"{"patches": [{"type": "ini", "file": "cfg.ini", "seciton": "S", "key": "k", "value": "1"}]}"#).unwrap();
+        let e = apply_handler(&hp, &base_root, &ctx, "pre", false).unwrap_err();
+        assert!(e.contains("Unknown field") && e.contains("section"), "got: {e}");
+
+        // Unknown patch type
+        fs::write(&hp, r#"{"patches": [{"type": "toml_magic", "file": "cfg.ini"}]}"#).unwrap();
+        let e = apply_handler(&hp, &base_root, &ctx, "pre", false).unwrap_err();
+        assert!(e.contains("Unknown patch type"), "got: {e}");
+
+        // Missing copy source (non-optional)
+        fs::write(&hp, r#"{"copy_files": [{"src": "missing.bin", "dst": "out.bin"}]}"#).unwrap();
+        let e = apply_handler(&hp, &base_root, &ctx, "pre", false).unwrap_err();
+        assert!(e.contains("Missing copy source"), "got: {e}");
+
+        // Missing copy source with optional=true is allowed
+        fs::write(&hp, r#"{"copy_files": [{"src": "missing.bin", "dst": "out.bin", "optional": true}]}"#).unwrap();
+        apply_handler(&hp, &base_root, &ctx, "pre", false).expect("optional copy ok");
+
+        // Unknown {placeholder} with Levenshtein suggestion
+        fs::write(&hp, r#"{"patches": [{"type": "ini", "file": "cfg.ini", "section": "S", "key": "k", "value": "{playrs}"}]}"#).unwrap();
+        let e = apply_handler(&hp, &base_root, &ctx, "pre", false).unwrap_err();
+        assert!(e.contains("E_TEMPLATE_INVALID") && e.contains("players"), "got: {e}");
+    }
+
+    #[test]
+    fn p0_03_finding_8_post_hook_failure_is_not_silently_ignored() {
+        let dir = tempfile::tempdir().expect("td");
+        let base_root = dir.path().join("game");
+        let upper = dir.path().join("upper");
+        fs::create_dir_all(&base_root).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+
+        let hp = dir.path().join("h.json");
+        fs::write(&hp, r#"{"post_hooks": [["/bin/sh", "-c", "exit 7"]]}"#).unwrap();
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("upperdir".into(), Value::String(upper.to_string_lossy().into_owned()));
+
+        let err = apply_handler(&hp, &base_root, &ctx, "post", true).unwrap_err();
+        assert!(err.contains("post_hook"), "got: {err}");
     }
 }
 

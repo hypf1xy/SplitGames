@@ -927,9 +927,130 @@ pub fn match_catalog(catalog: &[(String, FixRecipe)], probe: &GameProbe) -> Vec<
     results
 }
 
+/// Concrete `ManifestImporter` converting `FixRecipe` JSON into canonical `GameManifest`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FixRecipeImporter;
+
+impl crate::traits::ManifestImporter for FixRecipeImporter {
+    fn can_import(&self, raw: &str) -> bool {
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+            return false;
+        };
+        v.get("id").and_then(Value::as_str).is_some()
+            && v.get("name").and_then(Value::as_str).is_some()
+            && (v.get("schema_ver").is_some() || v.get("match").is_some())
+    }
+
+    fn import(&self, raw: &str) -> Result<crate::manifest::GameManifest, crate::traits::ScanError> {
+        let recipe: FixRecipe = serde_json::from_str(raw)
+            .map_err(|e| crate::traits::ScanError::Parse(e.to_string()))?;
+        if recipe.schema_ver != FIX_SCHEMA_VER {
+            return Err(crate::traits::ScanError::UnsupportedSchema(recipe.schema_ver));
+        }
+        if !valid_fix_id(&recipe.id) {
+            return Err(crate::traits::ScanError::Parse(format!(
+                "Invalid fix recipe id: {}",
+                recipe.id
+            )));
+        }
+
+        let executable = recipe
+            .match_rule
+            .exe_names
+            .first()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let mut backends = Vec::new();
+        if let Some(&appid) = recipe.match_rule.steam_appids.first() {
+            let force_offline = recipe
+                .settings
+                .get("goldberg_mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m != "none");
+            backends.push(crate::manifest::BackendSpec::SteamLan {
+                app_id: u32::try_from(appid).ok(),
+                force_offline,
+            });
+        }
+        if recipe
+            .settings
+            .get("eos_mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m != "none")
+        {
+            backends.push(crate::manifest::BackendSpec::EosLan {
+                product_id: recipe.match_rule.epic_ids.first().cloned(),
+                sandbox_id: None,
+            });
+        }
+        if recipe
+            .settings
+            .get("galaxy_mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m != "none")
+        {
+            backends.push(crate::manifest::BackendSpec::GalaxyLan {
+                product_id: recipe.match_rule.gog_ids.first().cloned(),
+            });
+        }
+        let launch_args = recipe
+            .args
+            .as_deref()
+            .map(|s| s.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let env_overrides = recipe.env.into_iter().collect();
+        let notes = if recipe.notes.trim().is_empty() {
+            None
+        } else {
+            Some(recipe.notes)
+        };
+
+        Ok(crate::manifest::GameManifest {
+            schema_ver: crate::manifest::CURRENT_SCHEMA_VER,
+            id: recipe.id,
+            name: recipe.name,
+            executable,
+            arch: crate::manifest::BinaryArch::Unknown,
+            engine: crate::manifest::EngineKind::Unknown,
+            backends,
+            launch_args,
+            env_overrides,
+            save_rules: Vec::new(),
+            input: crate::manifest::InputProfile::default(),
+            notes,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fix_recipe_importer_converts_builtin_recipes_to_manifest() {
+        use crate::traits::ManifestImporter;
+        let importer = FixRecipeImporter;
+        let raw = include_str!("../../../recipes/dead-island-2.json");
+        assert!(importer.can_import(raw));
+        let manifest = importer.import(raw).expect("import dead-island-2");
+        assert_eq!(manifest.id, "dead-island-2");
+        assert_eq!(manifest.executable, PathBuf::from("deadisland-win64-shipping.exe"));
+        assert!(!manifest.launch_args.is_empty());
+        assert!(manifest.backends.iter().any(|b| matches!(
+            b,
+            crate::manifest::BackendSpec::SteamLan { app_id: Some(934700), force_offline: true }
+        )));
+        assert!(manifest.backends.iter().any(|b| matches!(
+            b,
+            crate::manifest::BackendSpec::EosLan { .. }
+        )));
+
+        let bad_schema = r#"{"schema_ver": 99, "id": "demo", "name": "Demo"}"#;
+        assert!(matches!(
+            importer.import(bad_schema),
+            Err(crate::traits::ScanError::UnsupportedSchema(99))
+        ));
+    }
 
     #[test]
     fn builtin_catalog_loads_cleanly() {

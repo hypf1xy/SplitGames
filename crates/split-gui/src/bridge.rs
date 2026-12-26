@@ -2584,6 +2584,7 @@ impl qobject::SplitApp {
             "eos_mode",
             "galaxy_mode",
             "no_overlay",
+            "ignore_handler",
             "isolate_tmp",
             "isolate_dbus",
             "expose_wayland",
@@ -2716,22 +2717,20 @@ impl qobject::SplitApp {
             .filter(|cv| !cv.delete_on_close.is_empty())
             .map(|cv| &cv.delete_on_close)
             .unwrap_or(&recipe.delete_on_close);
+        let mut preserved_user_handler = false;
+        let mut handler_file = String::new();
         if !copy_files.is_empty() || !patches.is_empty() || !delete_on_close.is_empty() {
             let handler = json!({
                 "copy_files": copy_files,
                 "patches": patches,
                 "delete_on_close": delete_on_close,
             });
-            let mut hbytes = serde_json::to_vec_pretty(&handler).unwrap_or_default();
-            hbytes.push(b'\n');
-            let handler_path = paths.handlers_dir().join(format!("{sg}.json"));
-            if let Err(e) =
-                atomic_backup_regular_file(&handler_path, &paths.handlers_dir(), &format!("{sg}.json"))
-            {
-                return QString::from(json!({"err": e.to_string()}).to_string().as_str());
-            }
-            if let Err(e) = split_core::atomic::atomic_write_bytes(&handler_path, &hbytes, 0o600) {
-                return QString::from(json!({"err": e.to_string()}).to_string().as_str());
+            match write_recipe_handler_layer(&paths.handlers_dir(), &sg, &handler) {
+                Ok((name, preserved)) => {
+                    handler_file = name;
+                    preserved_user_handler = preserved;
+                }
+                Err(e) => return QString::from(json!({"err": e}).to_string().as_str()),
             }
         }
 
@@ -2751,13 +2750,19 @@ impl qobject::SplitApp {
         }
         self.as_mut().refresh_all();
         let label = chosen_var.map_or(recipe.name.as_str(), |v| v.label.as_str());
-        let msg = format!("Applied fix '{label}' to {sg} (backup created).");
+        let msg = if preserved_user_handler {
+            format!("Applied fix '{label}' to {sg} ({handler_file}; existing {sg}.json preserved).")
+        } else {
+            format!("Applied fix '{label}' to {sg} (backup created).")
+        };
         self.as_mut().set_status_message(QString::from(msg.as_str()));
         self.as_mut().game_saved(slug.clone());
         QString::from(
             json!({
                 "ok": true,
                 "need_add": need_add,
+                "handler_file": handler_file,
+                "preserved_user_handler": preserved_user_handler,
                 "notes": chosen_var.filter(|v| !v.notes.is_empty()).map_or(recipe.notes.as_str(), |v| v.notes.as_str()),
             })
             .to_string()
@@ -3329,6 +3334,30 @@ fn atomic_backup_regular_file(
     ))
 }
 
+/// Writes recipe-derived handler rules to `<slug>.fix.json` without overwriting
+/// the user-managed `<slug>.json` (preserving manual edits and hooks).
+fn write_recipe_handler_layer(
+    handlers_dir: &Path,
+    sg: &str,
+    handler: &Value,
+) -> Result<(String, bool), String> {
+    if !valid_slug(sg) {
+        return Err("Invalid game slug.".into());
+    }
+    fs::create_dir_all(handlers_dir).map_err(|e| e.to_string())?;
+    let user_path = handlers_dir.join(format!("{sg}.json"));
+    let preserved = fs::symlink_metadata(&user_path).is_ok();
+    let fix_name = format!("{sg}.fix.json");
+    let fix_path = handlers_dir.join(&fix_name);
+    atomic_backup_regular_file(&fix_path, handlers_dir, &fix_name)
+        .map_err(|e| e.to_string())?;
+    let mut hbytes = serde_json::to_vec_pretty(handler).unwrap_or_default();
+    hbytes.push(b'\n');
+    split_core::atomic::atomic_write_bytes(&fix_path, &hbytes, 0o600)
+        .map_err(|e| e.to_string())?;
+    Ok((fix_name, preserved))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3410,6 +3439,28 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(first.is_file());
+    }
+
+    #[test]
+    fn p0_03_finding_9_apply_fix_preserves_user_handler() {
+        let td = TestDir::new();
+        let hdir = td.path().join("handlers");
+        fs::create_dir_all(&hdir).unwrap();
+        let user_fp = hdir.join("demo.json");
+        let user_raw = r#"{"pre_hooks":[["echo","hi"]],"patches":[]}"#;
+        fs::write(&user_fp, user_raw).unwrap();
+
+        let recipe_layer = json!({
+            "copy_files": [],
+            "patches": [{"type": "ini", "file": "cfg.ini", "section": "Video", "key": "W", "value": "{iw}"}],
+            "delete_on_close": [],
+        });
+        let (fname, preserved) = write_recipe_handler_layer(&hdir, "demo", &recipe_layer).unwrap();
+        assert_eq!(fname, "demo.fix.json");
+        assert!(preserved);
+        assert_eq!(fs::read_to_string(&user_fp).unwrap(), user_raw);
+        let written: Value = serde_json::from_slice(&fs::read(hdir.join("demo.fix.json")).unwrap()).unwrap();
+        assert_eq!(written["patches"].as_array().unwrap().len(), 1);
     }
 
     #[test]
