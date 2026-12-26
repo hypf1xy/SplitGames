@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Split-screen game launcher for Linux Wayland (Rust + CXX-Qt / Qt Quick + TUI)"
 arch=('x86_64')
 url="https://github.com/hypf1xy/SplitGames"
-license=('MIT')
+license=('GPL-3.0-or-later')
 depends=(
   'glibc'
   'libstdc++'
@@ -116,5 +116,8 @@ package() {
   install -Dm644 SECURITY.md "$pkgdir/usr/share/doc/splitgames/SECURITY.md"
   if [ -f LICENSE ]; then
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+  if [ -d LICENSES ]; then
+    install -Dm644 LICENSES/*.txt -t "$pkgdir/usr/share/licenses/$pkgname/LICENSES/"
   fi
 }

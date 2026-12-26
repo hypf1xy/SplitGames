@@ -53,7 +53,7 @@ jobs:
       - name: ShellCheck scripts
         run: |
           command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck)
-          shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag install.sh scripts/build-appimage.sh scripts/split-update scripts/check.sh scripts/check.sh
+          shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag install.sh scripts/build-appimage.sh scripts/split-update scripts/check.sh
 
   gui:
     if: github.event_name != 'schedule'
@@ -133,6 +133,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
-          tool: cargo-audit
+          tool: cargo-audit,cargo-deny
       - name: Security and unsoundness audit
         run: cargo audit --deny unsound
+      - name: License, advisory, ban, and source gate (cargo-deny)
+        run: cargo deny check licenses advisories bans sources
+
+  reuse:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: REUSE compliance lint
+        run: |
+          command -v reuse >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends reuse)
+          reuse lint

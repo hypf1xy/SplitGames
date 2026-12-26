@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+version = 1
+
+[[annotations]]
+path = ["*", "**/*"]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 SplitGames Contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# Unmodified assets and recipes from the v3.x MIT baseline retain MIT (referenced for LICENSES/MIT.txt).
+[[annotations]]
+path = ["assets/**", "recipes/**"]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 SplitGames Contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [".agents/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 SplitGames Contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"

@@ -16,7 +16,8 @@ members = [
 [workspace.package]
 version = "3.4.15"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-or-later"
+publish = false
 
 [workspace.lints.cargo]
 unused_dependencies = "warn"
