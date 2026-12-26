@@ -1469,9 +1469,12 @@ fn val_as_str(v: &Value) -> String {
 }
 
 pub fn cli_main(args: &[String]) -> i32 {
+    if let Some(code) = crate::handler_plan::cli_subcommand(args) {
+        return code;
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "Usage: split-handler <handler.json> <base_root> <ctx.json> <pre|post> [--allow-hooks] | --import-zip <archive.zip> <slug>"
+            "Usage:\n  split-handler plan <recipe.toml> [--players N] [--tile WxH] [--out plan.lock] [--state-dir DIR] [--root k=v] [--opt k=v] [--json]\n  split-handler diff <plan_a.lock> <plan_b.lock> [--json]\n  split-handler apply <plan.lock> [--state-dir DIR] [--recipe recipe.toml] [--root k=v] [--force] [--json]\n  split-handler rollback <slug|snapshot.tar.zst> [--state-dir DIR] [--root k=v] [--json]\n  split-handler <handler.json> <base_root> <ctx.json> <pre|post> [--allow-hooks] | --import-zip <archive.zip> <slug>"
         );
         return 0;
     }

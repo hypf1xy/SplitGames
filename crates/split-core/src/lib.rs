@@ -8,6 +8,7 @@ pub mod config;
 pub mod deps;
 pub mod emu_cfg;
 pub mod handler;
+pub mod handler_plan;
 pub mod layout;
 pub mod modpack;
 pub mod paths;

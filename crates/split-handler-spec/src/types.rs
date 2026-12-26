@@ -30,6 +30,13 @@ impl Timestamp {
     pub fn to_offset_datetime(&self) -> OffsetDateTime {
         OffsetDateTime::parse(&self.0, &Rfc3339).expect("Timestamp is validated on construction")
     }
+
+    pub fn now_utc() -> Result<Self, String> {
+        let formatted = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .map_err(|e| format!("failed to format UTC timestamp: {e}"))?;
+        Ok(Self(formatted))
+    }
 }
 
 impl fmt::Display for Timestamp {
