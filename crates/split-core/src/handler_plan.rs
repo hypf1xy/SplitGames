@@ -23,9 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use split_handler_spec::{
     CliErrorEnvelope, ConfigDiffAction, ConfigFormat, ConfigKeyDiff, ConfigMergeMode, ConfigRoot,
-    ErrorCode, HostSummary, NetworkStrategy, OptionType, PLAN_LOCK_SCHEMA, PlanLock, RecipeV2,
-    SeatPlan, SpecError, Timestamp, VfsStrategy, parse_plan_lock_json, parse_recipe_toml,
-    suggest_closest, validate_plan_lock, validate_safe_rel_path,
+    ErrorCode, HostSummary, MixinRegistry, NetworkStrategy, OptionType, PLAN_LOCK_SCHEMA, PlanLock,
+    RecipeV2, SeatPlan, SpecError, Timestamp, VfsStrategy, parse_plan_lock_json,
+    resolve_recipe_toml, suggest_closest, validate_plan_lock, validate_safe_rel_path,
 };
 
 use crate::archive::{ensure_no_symlink_components, safe_join, validate_rel_path};
@@ -918,6 +918,16 @@ pub fn compile_plan(
     opts: &PlanOptions,
     doctor: &SystemDoctorReport,
 ) -> Result<PlanLock, PlanError> {
+    compile_plan_with_registry(recipe_path, opts, doctor, &MixinRegistry::builtin())
+}
+
+/// Compiles a deterministic `plan.lock` using an explicit [`MixinRegistry`].
+pub fn compile_plan_with_registry(
+    recipe_path: &Path,
+    opts: &PlanOptions,
+    doctor: &SystemDoctorReport,
+    registry: &MixinRegistry,
+) -> Result<PlanLock, PlanError> {
     let raw = read_regular_capped(recipe_path, MAX_RECIPE_BYTES, "load_recipe")?;
     let recipe_str = String::from_utf8(raw).map_err(|e| {
         PlanError::new(
@@ -927,7 +937,11 @@ pub fn compile_plan(
             None,
         )
     })?;
-    let recipe = parse_recipe_toml(&recipe_str).map_err(|e| PlanError::from_spec("parse_recipe", &e))?;
+    let resolved = resolve_recipe_toml(&recipe_str, registry)
+        .map_err(|e| PlanError::from_spec("resolve_mixins", &e))?;
+    let recipe = resolved.recipe;
+    let mixins_resolved = resolved.mixins_resolved;
+    let computed_tier = resolved.computed_tier;
     let recipe_sha256 = sha256_hex(recipe_str.as_bytes());
 
     if opts.players < 1 || opts.players > 16 {
@@ -946,12 +960,6 @@ pub fn compile_plan(
             opts.players, recipe.meta.min_players, recipe.meta.max_players
         ));
     }
-    if !recipe.extends.is_empty() {
-        warnings.push(format!(
-            "Mixin resolution for {:?} is scheduled for P1-03; plan compiled from base recipe only.",
-            recipe.extends
-        ));
-    }
 
     let state_dir = match &opts.state_dir {
         Some(p) => p.clone(),
@@ -967,7 +975,6 @@ pub fn compile_plan(
         .copied()
         .unwrap_or(NetworkStrategy::NativeLan);
     let vfs_backend = select_vfs_backend(&recipe, doctor);
-    let computed_tier = recipe.compute_base_tier();
 
     let host = HostSummary {
         kernel: if doctor.kernel_version.is_empty() {
@@ -1052,7 +1059,7 @@ pub fn compile_plan(
         recipe_version: recipe.meta.version,
         recipe_sha256: Some(recipe_sha256),
         players: opts.players,
-        mixins_resolved: Vec::new(),
+        mixins_resolved,
         computed_tier,
         network_provider,
         vfs_backend,
@@ -2762,5 +2769,152 @@ format = "ini"
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn compile_plan_resolves_mixins_and_enforces_security_locks() {
+        use split_handler_spec::{CapabilityTier, MIXIN_V1_SCHEMA};
+
+        let td = tempdir().unwrap();
+        let state_dir = td.path().join("state");
+        let ok_rp = td.path().join("ue5.toml");
+        fs::write(
+            &ok_rp,
+            r#"
+schema = "splitgames.recipe/v2"
+extends = ["engine:unreal5@2", "net:gbe-coldclient@2026", "input:xinput-isolated@1", "runtime:proton-umu@1"]
+
+[meta]
+slug = "ue5-coop"
+name = "UE5 Coop"
+version = "1.0.0"
+min_players = 2
+max_players = 4
+
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES", "$WINDATA"]
+network = "virtual_lan_only"
+
+[launch]
+exe = "Game.exe"
+umu_gameid = "123456"
+umu_store = "steam"
+args = ["-NoSplash"]
+"#,
+        )
+        .unwrap();
+
+        let plan = compile_plan(
+            &ok_rp,
+            &PlanOptions {
+                players: 2,
+                tile_width: 960,
+                tile_height: 1080,
+                state_dir: Some(state_dir.clone()),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect("plan with mixins");
+        assert_eq!(
+            plan.mixins_resolved,
+            vec![
+                "engine:unreal5@2",
+                "net:gbe-coldclient@2026",
+                "input:xinput-isolated@1",
+                "runtime:proton-umu@1",
+            ]
+        );
+        assert_eq!(plan.computed_tier, CapabilityTier::Tier3);
+        assert_eq!(plan.network_provider, NetworkStrategy::ColdClientLoader);
+        assert_eq!(
+            plan.seats[0].launch_args,
+            vec!["-windowed", "-ResX=960", "-ResY=1080", "-NoSplash"]
+        );
+        assert_eq!(plan.seats[0].env.get("PROTON_ENABLE_NVAPI").map(String::as_str), Some("0"));
+        assert!(plan.seats[0].vfs_layers.iter().any(|l| l.contains("gbe-coldclient")));
+
+        // Escalation error returns exit code 21.
+        let esc_rp = td.path().join("esc.toml");
+        fs::write(
+            &esc_rp,
+            r#"
+schema = "splitgames.recipe/v2"
+extends = ["net:gbe-coldclient@2026"]
+
+[meta]
+slug = "esc-coop"
+name = "Esc Coop"
+version = "1.0.0"
+min_players = 2
+max_players = 2
+
+[capabilities]
+network = "none"
+
+[launch]
+exe = "Game.exe"
+umu_gameid = "123456"
+umu_store = "steam"
+ready_when = "gamescope_ready_fd"
+"#,
+        )
+        .unwrap();
+        let esc_err = compile_plan(
+            &esc_rp,
+            &PlanOptions {
+                state_dir: Some(state_dir.clone()),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect_err("must reject escalation");
+        assert_eq!(esc_err.envelope.code, ErrorCode::CapabilityEscalation);
+        assert_eq!(esc_err.exit_code(), 21);
+
+        // Cycle error returns exit code 22.
+        let mut reg = MixinRegistry::empty();
+        reg.insert_toml(&format!(
+            "schema = \"{MIXIN_V1_SCHEMA}\"\nid = \"cyc:a@1\"\nextends = [\"cyc:b@1\"]\n"
+        ))
+        .unwrap();
+        reg.insert_toml(&format!(
+            "schema = \"{MIXIN_V1_SCHEMA}\"\nid = \"cyc:b@1\"\nextends = [\"cyc:a@1\"]\n"
+        ))
+        .unwrap();
+        let cyc_rp = td.path().join("cyc.toml");
+        fs::write(
+            &cyc_rp,
+            r#"
+schema = "splitgames.recipe/v2"
+extends = ["cyc:a@1"]
+[meta]
+slug = "cyc-coop"
+name = "Cycle Coop"
+version = "1.0.0"
+min_players = 2
+max_players = 2
+[capabilities]
+network = "none"
+[launch]
+exe = "game"
+runner = "native-linux"
+ready_when = "gamescope_ready_fd"
+"#,
+        )
+        .unwrap();
+        let cyc_err = compile_plan_with_registry(
+            &cyc_rp,
+            &PlanOptions {
+                state_dir: Some(state_dir),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+            &reg,
+        )
+        .expect_err("must reject cycle");
+        assert_eq!(cyc_err.envelope.code, ErrorCode::MixinConflict);
+        assert_eq!(cyc_err.exit_code(), 22);
     }
 }

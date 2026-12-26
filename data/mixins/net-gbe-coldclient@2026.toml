@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+schema = "splitgames.mixin/v1"
+id = "net:gbe-coldclient@2026"
+description = "Goldberg ColdClientLoader virtual LAN isolation helper"
+tier = "tier3"
+
+[needs]
+distinct_identity = true
+single_instance_lock = "bypass"
+
+[capabilities]
+network = "virtual_lan_only"
+
+[vfs]
+layers = [{ kind = "emulator", id = "gbe-coldclient" }]
+
+[network]
+strategy = ["cold-client-loader"]
+
+[network.identity]
+steam_id = "profile_deterministic"
+hwid_mode = "virtual_per_seat"

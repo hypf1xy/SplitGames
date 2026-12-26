@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+schema = "splitgames.mixin/v1"
+id = "game:minecraft-java@1"
+description = "Minecraft Java Edition native LAN multi-instance archetype"
+tier = "tier0"
+
+[needs]
+distinct_identity = true
+lan_discovery = { protocol = "udp", ports = [4445] }
+input_without_focus = true
+
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "lan"
+
+[launch]
+runner = "native-linux"
+ntsync = "off"
+ready_when = { all_of = ["gamescope_ready_fd", { window_mapped = { timeout_ms = 30000 } }] }
+
+[network]
+strategy = ["native-lan"]
+
+[lifecycle]
+boot_policy = "sequential_until_ready"

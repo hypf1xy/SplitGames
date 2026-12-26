@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+schema = "splitgames.mixin/v1"
+id = "net:gbe-fork-invites@2026"
+description = "Goldberg Emulator (gbe_fork) regular Steam LAN + invite helper"
+tier = "tier2"
+
+[needs]
+distinct_identity = true
+
+[capabilities]
+network = "lan"
+
+[vfs]
+layers = [{ kind = "emulator", id = "gbe-fork-regular" }]
+
+[network]
+strategy = ["gbe-fork-regular"]
+
+[network.identity]
+steam_id = "profile_deterministic"
+hwid_mode = "host"

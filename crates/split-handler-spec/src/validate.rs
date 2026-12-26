@@ -54,6 +54,10 @@ pub fn parse_plan_lock_json(input: &str) -> Result<PlanLock, SpecError> {
     Ok(plan)
 }
 
+pub fn is_valid_mixin_ref(raw: &str) -> bool {
+    EXTENDS_RE.is_match(raw)
+}
+
 /// Checks whether a filename ends with an extension forbidden inside `.sgh` archives.
 pub fn has_forbidden_binary_ext(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();

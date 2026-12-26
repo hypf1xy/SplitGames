@@ -5,6 +5,7 @@
 
 pub mod error;
 pub mod lock;
+pub mod mixin;
 pub mod plan;
 pub mod recipe;
 pub mod schema;
@@ -13,6 +14,13 @@ pub mod validate;
 
 pub use error::{CliErrorEnvelope, ErrorCode, SpecError, levenshtein, suggest_closest};
 pub use lock::{ArtifactRole, ArtifactTargetLayer, LockArtifact, RECIPE_LOCK_SCHEMA, RecipeLock};
+pub use mixin::{
+    MIXIN_V1_SCHEMA, MixinRegistry, MixinSpec, PartialAudioSpec, PartialCapabilitiesSpec,
+    PartialInputRoutingSpec, PartialLaunchSpec, PartialLifecycleSpec, PartialMatchSpec,
+    PartialNeedsSpec, PartialNetworkIdentitySpec, PartialNetworkSpec, PartialPerformanceSpec,
+    PartialRemotePlaySpec, PartialVfsSpec, ResolvedRecipe, parse_mixin_toml, resolve_recipe,
+    resolve_recipe_toml, validate_mixin,
+};
 pub use plan::{ConfigDiffAction, ConfigKeyDiff, HostSummary, PLAN_LOCK_SCHEMA, PlanLock, SeatPlan};
 pub use recipe::{
     AudioProfile, AudioSpec, BootPolicy, CapabilitiesSpec, ConfigFormat, ConfigMergeMode, ConfigOp,

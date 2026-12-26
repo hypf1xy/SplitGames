@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+schema = "splitgames.mixin/v1"
+id = "net:eos-nemirtingas@2026"
+description = "Nemirtingas Epic Online Services LAN emulator helper"
+tier = "tier2"
+
+[needs]
+distinct_identity = true
+
+[capabilities]
+network = "lan"
+
+[vfs]
+layers = [{ kind = "emulator", id = "eos-nemirtingas" }]
+
+[network]
+strategy = ["eos-nemirtingas"]
+
+[network.identity]
+steam_id = "profile_deterministic"
+hwid_mode = "virtual_per_seat"

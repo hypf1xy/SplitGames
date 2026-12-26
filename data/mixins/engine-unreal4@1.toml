@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+schema = "splitgames.mixin/v1"
+id = "engine:unreal4@1"
+description = "Unreal Engine 4 Windows/Proton multi-instance archetype"
+tier = "tier0"
+
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "none"
+
+[launch]
+runner = "umu"
+ntsync = "auto"
+args = ["-windowed", "-ResX={tile.w}", "-ResY={tile.h}"]
+ready_when = { all_of = ["gamescope_ready_fd", { window_mapped = { timeout_ms = 30000 } }] }
+
+[lifecycle]
+boot_policy = "sequential_until_ready"
+on_resize = "restart_seat"
+
+[performance]
+default_upscaler = "fsr"
+sharpness = 0.2

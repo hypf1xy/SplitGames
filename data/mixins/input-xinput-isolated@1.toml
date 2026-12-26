@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+schema = "splitgames.mixin/v1"
+id = "input:xinput-isolated@1"
+description = "Per-seat isolated XInput controller + hidraw masking helper"
+tier = "tier0"
+
+[needs]
+input_without_focus = true
+
+[capabilities]
+hide_unassigned_hidraw = true
+
+[input_routing]
+exit_chord = "L3+R3"
+pad_identity = "xinput"

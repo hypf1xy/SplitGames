@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+schema = "splitgames.mixin/v1"
+id = "engine:godot4@1"
+description = "Godot 4 native Linux split-screen archetype"
+tier = "tier0"
+
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "none"
+
+[launch]
+runner = "native-linux"
+ntsync = "off"
+args = ["--windowed", "--resolution", "{tile.w}x{tile.h}"]
+ready_when = { all_of = ["gamescope_ready_fd", { window_mapped = { timeout_ms = 15000 } }] }
+
+[launch.env]
+SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS = "0"
+
+[lifecycle]
+boot_policy = "sequential_until_ready"

@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+schema = "splitgames.mixin/v1"
+id = "engine:unity-il2cpp@1"
+description = "Unity IL2CPP Windows/Proton multi-instance archetype"
+tier = "tier0"
+
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "none"
+
+[launch]
+runner = "umu"
+ntsync = "auto"
+args = ["-screen-fullscreen", "0", "-screen-width", "{tile.w}", "-screen-height", "{tile.h}"]
+ready_when = { all_of = ["gamescope_ready_fd", { window_mapped = { timeout_ms = 30000 } }] }
+
+[launch.env]
+UNITY_DISABLE_CRASH_DIALOG = "1"
+
+[lifecycle]
+boot_policy = "sequential_until_ready"
