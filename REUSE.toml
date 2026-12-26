@@ -21,3 +21,9 @@ path = [".agents/**"]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 SplitGames Contributors"
 SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
+path = ["docs/specs/SplitGames-Handler-Rework.md"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 SplitGames Contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"

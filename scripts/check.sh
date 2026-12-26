@@ -14,7 +14,7 @@ tmp="$(mktemp -d)"
 smoke=""
 cleanup() {
   rm -rf "$tmp"
-  [ -n "$smoke" ] && rm -rf "$smoke"
+  if [ -n "$smoke" ]; then rm -rf "$smoke"; fi
 }
 trap cleanup EXIT
 
