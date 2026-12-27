@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 split-core.workspace = true
+split-handler-spec = { path = "../split-handler-spec" }
 ratatui.workspace = true
 crossterm.workspace = true
 

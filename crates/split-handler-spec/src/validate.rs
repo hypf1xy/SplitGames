@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SplitGames Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::error::{ErrorCode, SpecError, suggest_closest};
 use crate::lock::{RECIPE_LOCK_SCHEMA, RecipeLock};
 use crate::plan::{PLAN_LOCK_SCHEMA, PlanLock};
-use crate::recipe::{OptionType, RECIPE_V2_SCHEMA, ReadyExpr, RecipeV2};
+use crate::recipe::{OptionSpec, OptionType, RECIPE_V2_SCHEMA, ReadyExpr, RecipeV2};
 use crate::types::RunnerKind;
 
 static SLUG_RE: LazyLock<Regex> =
@@ -636,4 +636,176 @@ fn validate_concrete_hex_bytes(field: &str, raw: &str) -> Result<(), SpecError> 
         });
     }
     Ok(())
+}
+
+/// Converts an `OptionSpec` default `Value` to its canonical string form.
+pub fn option_default_string(opt: &OptionSpec) -> String {
+    match &opt.default {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Validates a single user-supplied `[[options]]` value against its `OptionSpec`.
+pub fn validate_option_value(spec: &OptionSpec, raw: &str) -> Result<String, SpecError> {
+    if raw.contains('\0') {
+        return Err(SpecError::schema(format!(
+            "Option '{}' must not contain NUL bytes",
+            spec.id
+        )));
+    }
+    match spec.option_type {
+        OptionType::Bool => match raw {
+            "true" | "false" => Ok(raw.to_string()),
+            _ => Err(SpecError::schema_with_suggestion(
+                format!("Option '{}' expects bool (true|false), got {raw:?}", spec.id),
+                "use 'true' or 'false'",
+            )),
+        },
+        OptionType::Int => {
+            let val = raw.trim().parse::<i64>().map_err(|_| {
+                SpecError::schema(format!(
+                    "Option '{}' expects integer, got {raw:?}",
+                    spec.id
+                ))
+            })?;
+            if let Some(lo) = spec.min
+                && val < lo
+            {
+                return Err(SpecError::schema_with_suggestion(
+                    format!("Option '{}' value {val} is below minimum {lo}", spec.id),
+                    format!("choose an integer >= {lo}"),
+                ));
+            }
+            if let Some(hi) = spec.max
+                && val > hi
+            {
+                return Err(SpecError::schema_with_suggestion(
+                    format!("Option '{}' value {val} exceeds maximum {hi}", spec.id),
+                    format!("choose an integer <= {hi}"),
+                ));
+            }
+            Ok(val.to_string())
+        }
+        OptionType::Enum => {
+            if !spec.choices.is_empty() && !spec.choices.iter().any(|c| c == raw) {
+                let sug = suggest_closest(raw, spec.choices.iter().map(String::as_str))
+                    .map(|s| format!("did you mean `{s}`?"))
+                    .unwrap_or_else(|| format!("valid choices: {}", spec.choices.join(", ")));
+                return Err(SpecError::schema_with_suggestion(
+                    format!(
+                        "Option '{}' must be one of {:?}, got {raw:?}",
+                        spec.id, spec.choices
+                    ),
+                    sug,
+                ));
+            }
+            Ok(raw.to_string())
+        }
+        OptionType::String => {
+            if let Some(pat) = &spec.pattern {
+                let re = Regex::new(pat).map_err(|e| {
+                    SpecError::schema(format!(
+                        "options[{}].pattern invalid regex {pat:?}: {e}",
+                        spec.id
+                    ))
+                })?;
+                if !re.is_match(raw) {
+                    return Err(SpecError::schema_with_suggestion(
+                        format!(
+                            "Option '{}' value {raw:?} does not match pattern {pat:?}",
+                            spec.id
+                        ),
+                        format!("provide a value matching {pat}"),
+                    ));
+                }
+            }
+            Ok(raw.to_string())
+        }
+    }
+}
+
+/// Resolves all `[[options]]` values from defaults + validated `--opt` overrides.
+pub fn resolve_recipe_options(
+    recipe: &RecipeV2,
+    overrides: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, SpecError> {
+    let mut out = BTreeMap::new();
+    for opt in &recipe.options {
+        out.insert(opt.id.clone(), option_default_string(opt));
+    }
+    for (k, v) in overrides {
+        let Some(spec) = recipe.options.iter().find(|o| &o.id == k) else {
+            let cands: Vec<&str> = recipe.options.iter().map(|o| o.id.as_str()).collect();
+            let sug = suggest_closest(k, cands).map(|s| format!("did you mean `{s}`?"));
+            return Err(SpecError::template(format!("Unknown option '{k}'"), sug));
+        };
+        let normalized = validate_option_value(spec, v)?;
+        out.insert(k.clone(), normalized);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validate_option_value_enforces_types_bounds_choices_and_regex() {
+        let b = OptionSpec {
+            id: "lowres".into(),
+            option_type: OptionType::Bool,
+            default: json!(false),
+            label: "Lowres".into(),
+            choices: Vec::new(),
+            min: None,
+            max: None,
+            pattern: None,
+        };
+        assert_eq!(validate_option_value(&b, "true").unwrap(), "true");
+        assert!(validate_option_value(&b, "yes").is_err());
+
+        let i = OptionSpec {
+            id: "port_base".into(),
+            option_type: OptionType::Int,
+            default: json!(4980),
+            label: "Port Base".into(),
+            choices: Vec::new(),
+            min: Some(1024),
+            max: Some(60000),
+            pattern: None,
+        };
+        assert_eq!(validate_option_value(&i, "4990").unwrap(), "4990");
+        assert!(validate_option_value(&i, "80").is_err());
+        assert!(validate_option_value(&i, "70000").is_err());
+
+        let e = OptionSpec {
+            id: "mode".into(),
+            option_type: OptionType::Enum,
+            default: json!("mp"),
+            label: "Mode".into(),
+            choices: vec!["mp".into(), "zm".into()],
+            min: None,
+            max: None,
+            pattern: None,
+        };
+        assert_eq!(validate_option_value(&e, "zm").unwrap(), "zm");
+        assert!(validate_option_value(&e, "sp").is_err());
+
+        let s = OptionSpec {
+            id: "tag".into(),
+            option_type: OptionType::String,
+            default: json!("lan1"),
+            label: "Tag".into(),
+            choices: Vec::new(),
+            min: None,
+            max: None,
+            pattern: Some("^[a-z0-9_]{1,12}$".into()),
+        };
+        assert_eq!(validate_option_value(&s, "room_2").unwrap(), "room_2");
+        assert!(validate_option_value(&s, "BAD SPACE!").is_err());
+    }
 }

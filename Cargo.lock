@@ -3179,6 +3179,7 @@ dependencies = [
  "serde",
  "serde_json",
  "split-core",
+ "split-handler-spec",
  "split-scan",
 ]
 
@@ -3254,6 +3255,7 @@ dependencies = [
  "crossterm",
  "ratatui",
  "split-core",
+ "split-handler-spec",
 ]
 
 [[package]]

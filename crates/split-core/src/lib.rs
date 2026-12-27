@@ -9,6 +9,7 @@ pub mod config_patch;
 pub mod deps;
 pub mod emu_cfg;
 pub mod handler;
+pub mod handler_migrate;
 pub mod handler_plan;
 pub mod layout;
 pub mod modpack;

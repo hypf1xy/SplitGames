@@ -23,10 +23,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use split_handler_spec::{
     CliErrorEnvelope, ConfigDiffAction, ConfigFormat, ConfigKeyDiff, ConfigMergeMode, ConfigRoot,
-    ErrorCode, HostSummary, MixinRegistry, OptionType, PLAN_LOCK_SCHEMA, PatchKind, PatchOp,
-    PlannedPatch, PlanLock, RecipeV2, SeatPlan, SpecError, Timestamp, VfsStrategy,
-    parse_plan_lock_json, resolve_recipe_toml, suggest_closest, validate_plan_lock,
-    validate_safe_rel_path,
+    ErrorCode, HostSummary, MixinRegistry, PLAN_LOCK_SCHEMA, PatchKind, PatchOp, PlannedPatch,
+    PlanLock, RecipeV2, ResolvedRecipe, SeatPlan, SpecError, Timestamp, VfsStrategy,
+    parse_plan_lock_json, resolve_recipe_options, resolve_recipe_toml, suggest_closest,
+    validate_plan_lock, validate_safe_rel_path,
 };
 
 use crate::archive::{ensure_no_symlink_components, safe_join, validate_rel_path};
@@ -35,6 +35,7 @@ use crate::build_guard::evaluate_build_match;
 use crate::config_patch::{
     ConfigPatchOp, ParsedConfigDoc, apply_config_ops, normalize_value_for_format,
 };
+use crate::paths::SplitPaths;
 use crate::provider::{
     NetIsolationBackend, ProviderAvailability, derive_seat_identity, plan_provider, strategy_id,
 };
@@ -47,6 +48,7 @@ pub const PLANS_DIR_NAME: &str = "plans";
 pub const PLAN_LOCK_FILE: &str = "plan.lock";
 pub const OWNED_STATE_FILE: &str = "owned-state.json";
 pub const LATEST_FILE: &str = "latest.json";
+pub const OPTIONS_FILE: &str = "options.json";
 pub const SNAPSHOTS_DIR_NAME: &str = "snapshots";
 pub const SNAPSHOT_FORMAT: &str = "splitgames-handler-snapshot-v1";
 pub const OWNED_STATE_SCHEMA: &str = "splitgames.owned-state/v1";
@@ -493,57 +495,141 @@ fn resolve_option_values(
     recipe: &RecipeV2,
     overrides: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, PlanError> {
-    let mut out = BTreeMap::new();
-    for opt in &recipe.options {
-        let def_str = match &opt.default {
-            Value::String(s) => s.clone(),
-            Value::Bool(b) => b.to_string(),
-            Value::Number(n) => n.to_string(),
-            other => other.to_string(),
-        };
-        out.insert(opt.id.clone(), def_str);
+    resolve_recipe_options(recipe, overrides).map_err(|e| PlanError::from_spec("resolve_options", &e))
+}
+
+/// Searches user handler/recipe directories for a v2 `recipe.toml` matching `slug`.
+pub fn find_recipe_v2_for_slug(paths: &SplitPaths, slug: &str) -> Option<PathBuf> {
+    if !valid_slug(slug) {
+        return None;
     }
-    for (k, v) in overrides {
-        let Some(spec) = recipe.options.iter().find(|o| &o.id == k) else {
-            let cands: Vec<&str> = recipe.options.iter().map(|o| o.id.as_str()).collect();
-            let sug = suggest_closest(k, cands).map(|s| format!("did you mean `{s}`?"));
-            return Err(PlanError::new(
-                ErrorCode::TemplateInvalid,
-                "resolve_options",
-                format!("Unknown option '{k}'"),
-                sug,
-            ));
-        };
-        match spec.option_type {
-            OptionType::Bool if !matches!(v.as_str(), "true" | "false") => {
-                return Err(PlanError::new(
-                    ErrorCode::SchemaInvalid,
-                    "resolve_options",
-                    format!("Option '{k}' expects bool (true|false), got {v:?}"),
-                    None,
-                ));
-            }
-            OptionType::Int if v.parse::<i64>().is_err() => {
-                return Err(PlanError::new(
-                    ErrorCode::SchemaInvalid,
-                    "resolve_options",
-                    format!("Option '{k}' expects integer, got {v:?}"),
-                    None,
-                ));
-            }
-            OptionType::Enum if !spec.choices.is_empty() && !spec.choices.iter().any(|c| c == v) => {
-                return Err(PlanError::new(
-                    ErrorCode::SchemaInvalid,
-                    "resolve_options",
-                    format!("Option '{k}' must be one of {:?}, got {v:?}", spec.choices),
-                    None,
-                ));
-            }
-            _ => {}
+    let candidates = [
+        paths.handlers_dir().join(slug).join("recipe.toml"),
+        paths.split_root().join("recipes").join(format!("{slug}.toml")),
+        paths
+            .split_root()
+            .join("recipes")
+            .join(format!("{slug}.recipe.toml")),
+        paths.split_root().join("recipes").join(slug).join("recipe.toml"),
+    ];
+    for p in candidates {
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            return Some(p);
         }
-        out.insert(k.clone(), v.clone());
     }
-    Ok(out)
+    None
+}
+
+/// Loads and resolves a `recipe.toml` v2 for `slug` from user directories (or optional fallback TOML).
+pub fn load_recipe_v2_for_slug_with_builtin(
+    paths: &SplitPaths,
+    slug: &str,
+    builtin_toml: Option<&str>,
+) -> Result<Option<(Option<PathBuf>, ResolvedRecipe)>, PlanError> {
+    if !valid_slug(slug) {
+        return Ok(None);
+    }
+    let reg = MixinRegistry::builtin();
+    if let Some(path) = find_recipe_v2_for_slug(paths, slug) {
+        let raw = read_regular_capped(&path, MAX_RECIPE_BYTES, "load_recipe")?;
+        let text = String::from_utf8(raw).map_err(|e| {
+            PlanError::new(
+                ErrorCode::SchemaInvalid,
+                "load_recipe",
+                format!("Recipe is not valid UTF-8: {e}"),
+                None,
+            )
+        })?;
+        let resolved = resolve_recipe_toml(&text, &reg)
+            .map_err(|e| PlanError::from_spec("resolve_mixins", &e))?;
+        return Ok(Some((Some(path), resolved)));
+    }
+    if let Some(raw_builtin) = builtin_toml {
+        let resolved = resolve_recipe_toml(raw_builtin, &reg)
+            .map_err(|e| PlanError::from_spec("resolve_mixins", &e))?;
+        return Ok(Some((None, resolved)));
+    }
+    Ok(None)
+}
+
+/// Loads a `recipe.toml` v2 for `slug` from user directories or built-in v2 recipes.
+pub fn load_recipe_v2_for_slug(
+    paths: &SplitPaths,
+    slug: &str,
+) -> Result<Option<(Option<PathBuf>, ResolvedRecipe)>, PlanError> {
+    load_recipe_v2_for_slug_with_builtin(
+        paths,
+        slug,
+        crate::handler_migrate::builtin_recipe_v2_toml(slug),
+    )
+}
+
+/// Reads persisted per-slug `[[options]]` overrides from `plans/<slug>/options.json`.
+pub fn load_saved_recipe_options(paths: &SplitPaths, slug: &str) -> BTreeMap<String, String> {
+    if !valid_slug(slug) {
+        return BTreeMap::new();
+    }
+    let p = paths
+        .split_root()
+        .join(PLANS_DIR_NAME)
+        .join(slug)
+        .join(OPTIONS_FILE);
+    let Ok(bytes) = read_regular_capped(&p, 256 * 1024, "load_options") else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice::<BTreeMap<String, String>>(&bytes).unwrap_or_default()
+}
+
+/// Validates and atomically persists `[[options]]` values under `plans/<slug>/options.json`.
+pub fn save_recipe_options(
+    paths: &SplitPaths,
+    slug: &str,
+    recipe: &RecipeV2,
+    values: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, PlanError> {
+    if !valid_slug(slug) {
+        return Err(PlanError::new(
+            ErrorCode::SchemaInvalid,
+            "save_options",
+            format!("Invalid slug: {slug:?}"),
+            None,
+        ));
+    }
+    let resolved = resolve_option_values(recipe, values)?;
+    let dir = paths.split_root().join(PLANS_DIR_NAME).join(slug);
+    if let Ok(meta) = fs::symlink_metadata(&dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PlanError::new(
+            ErrorCode::CapabilityDenied,
+            "save_options",
+            format!("Refusing symlink plans directory: {}", dir.display()),
+            None,
+        ));
+    }
+    fs::create_dir_all(&dir).map_err(|e| {
+        PlanError::new(ErrorCode::VfsFailed, "save_options", e.to_string(), None)
+    })?;
+    let mut json_bytes = serde_json::to_vec_pretty(&resolved).map_err(|e| {
+        PlanError::new(ErrorCode::SchemaInvalid, "save_options", e.to_string(), None)
+    })?;
+    json_bytes.push(b'\n');
+    write_atomic(&dir.join(OPTIONS_FILE), &json_bytes, 0o600).map_err(|e| {
+        PlanError::new(ErrorCode::VfsFailed, "save_options", e.to_string(), None)
+    })?;
+    Ok(resolved)
+}
+
+/// Resets persisted `[[options]]` values for `slug` back to recipe defaults.
+pub fn reset_recipe_options(
+    paths: &SplitPaths,
+    slug: &str,
+    recipe: &RecipeV2,
+) -> Result<BTreeMap<String, String>, PlanError> {
+    save_recipe_options(paths, slug, recipe, &BTreeMap::new())
 }
 
 fn render_template(
@@ -1923,6 +2009,27 @@ fn parse_kv_arg(raw: &str, flag: &str) -> Result<(String, String), PlanError> {
     Ok((k.trim().to_string(), v.trim().to_string()))
 }
 
+fn parse_opt_kv(raw: &str) -> Result<(String, String), PlanError> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(PlanError::new(
+            ErrorCode::SchemaInvalid,
+            "parse_args",
+            format!("Expected k=v for --opt, got {raw:?}"),
+            None,
+        ));
+    };
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(PlanError::new(
+            ErrorCode::SchemaInvalid,
+            "parse_args",
+            format!("Empty option key in --opt {raw:?}"),
+            None,
+        ));
+    }
+    Ok((key.to_string(), v.to_string()))
+}
+
 fn apply_root_kv(roots: &mut RootPaths, key: &str, val: &str) -> Result<(), PlanError> {
     let p = PathBuf::from(val);
     match key {
@@ -1957,11 +2064,11 @@ fn emit_err(err: &PlanError, json_mode: bool) -> i32 {
     err.exit_code()
 }
 
-/// Dispatches `split-handler <plan|diff|apply|rollback>` subcommands.
+/// Dispatches `split-handler <plan|diff|apply|rollback|migrate>` subcommands.
 /// Returns `None` when the invocation belongs to the legacy handler CLI.
 pub fn cli_subcommand(args: &[String]) -> Option<i32> {
     let cmd = args.first().map(String::as_str)?;
-    if !matches!(cmd, "plan" | "diff" | "apply" | "rollback") {
+    if !matches!(cmd, "plan" | "diff" | "apply" | "rollback" | "migrate") {
         return None;
     }
     let rest = &args[1..];
@@ -1972,6 +2079,7 @@ pub fn cli_subcommand(args: &[String]) -> Option<i32> {
         "diff" => cli_diff(rest, json_mode),
         "apply" => cli_apply(rest, json_mode),
         "rollback" => cli_rollback(rest, json_mode),
+        "migrate" => crate::handler_migrate::cli_migrate(rest, json_mode),
         _ => unreachable!(),
     };
     Some(code)
@@ -2096,13 +2204,23 @@ fn cli_plan(args: &[String], json_mode: bool) -> i32 {
                         json_mode,
                     );
                 };
-                match parse_kv_arg(val, "--opt") {
+                match parse_opt_kv(val) {
                     Ok((k, v)) => {
                         opts.options.insert(k, v);
                     }
                     Err(e) => return emit_err(&e, json_mode),
                 }
                 i += 2;
+            }
+            opt_eq if opt_eq.starts_with("--opt=") => {
+                let val = &opt_eq[6..];
+                match parse_opt_kv(val) {
+                    Ok((k, v)) => {
+                        opts.options.insert(k, v);
+                    }
+                    Err(e) => return emit_err(&e, json_mode),
+                }
+                i += 1;
             }
             flag if flag.starts_with('-') => {
                 return emit_err(
@@ -3542,5 +3660,75 @@ exe_sha256 = ["{expected_sha}"]
         .expect_err("strict compile_plan must fail with E_BUILD_MISMATCH");
         assert_eq!(strict_err.envelope.code, ErrorCode::BuildMismatch);
         assert_eq!(strict_err.exit_code(), 11);
+    }
+
+    #[test]
+    fn options_persistence_validates_bounds_and_regex_and_roundtrips() {
+        let td = tempdir().unwrap();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        let recipe_toml = r#"
+schema = "splitgames.recipe/v2"
+[meta]
+slug = "opts-demo"
+name = "Options Demo"
+version = "1.0.0"
+min_players = 2
+max_players = 4
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "none"
+[launch]
+exe = "Game.exe"
+runner = "umu"
+umu_gameid = "480"
+umu_store = "steam"
+args = ["-mode", "{opt.mode}", "-port", "{opt.port}", "-tag", "{opt.tag}"]
+ready_when = "gamescope_ready_fd"
+[[options]]
+id = "mode"
+type = "enum"
+default = "mp"
+label = "Mode"
+choices = ["mp", "zm"]
+[[options]]
+id = "port"
+type = "int"
+default = 4980
+label = "Base Port"
+min = 1024
+max = 60000
+[[options]]
+id = "tag"
+type = "string"
+default = "lan"
+label = "Room Tag"
+pattern = "^[a-z0-9_]{1,12}$"
+"#;
+        let resolved = resolve_recipe_toml(recipe_toml, &MixinRegistry::builtin()).unwrap();
+        let mut bad = BTreeMap::new();
+        bad.insert("port".into(), "80".into());
+        assert!(save_recipe_options(&paths, "opts-demo", &resolved.recipe, &bad).is_err());
+
+        let mut bad_tag = BTreeMap::new();
+        bad_tag.insert("tag".into(), "invalid space!".into());
+        assert!(save_recipe_options(&paths, "opts-demo", &resolved.recipe, &bad_tag).is_err());
+
+        let mut good = BTreeMap::new();
+        good.insert("mode".into(), "zm".into());
+        good.insert("port".into(), "5000".into());
+        good.insert("tag".into(), "coop_1".into());
+        let saved = save_recipe_options(&paths, "opts-demo", &resolved.recipe, &good).unwrap();
+        assert_eq!(saved["mode"], "zm");
+        assert_eq!(saved["port"], "5000");
+        assert_eq!(saved["tag"], "coop_1");
+
+        let reloaded = load_saved_recipe_options(&paths, "opts-demo");
+        assert_eq!(reloaded, saved);
+
+        let reset = reset_recipe_options(&paths, "opts-demo", &resolved.recipe).unwrap();
+        assert_eq!(reset["mode"], "mp");
+        assert_eq!(reset["port"], "4980");
+        assert_eq!(reset["tag"], "lan");
     }
 }

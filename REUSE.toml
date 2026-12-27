@@ -17,6 +17,12 @@ SPDX-FileCopyrightText = "2026 SplitGames Contributors"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
+path = ["recipes/*/*.toml"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 SplitGames Contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
 path = [".agents/**"]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 SplitGames Contributors"

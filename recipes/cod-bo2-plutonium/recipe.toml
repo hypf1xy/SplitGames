@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema = "splitgames.recipe/v2"
+extends = ["runtime:proton-umu@1", "input:xinput-isolated@1"]
+options = [
+  { id = "mode", type = "enum", default = "t6zm", label = "Plutonium mode", choices = ["t6mp", "t6zm"] },
+  { id = "base_port", type = "int", default = 4981, label = "Base LAN port", min = 1024, max = 60000 },
+]
+[meta]
+slug = "cod-bo2-plutonium"
+name = "Call of Duty: Black Ops II (Plutonium)"
+version = "2.0.0"
+min_players = 2
+max_players = 4
+[match]
+steam_appid = 202970
+store = "steam"
+exe_names = ["plutonium-bootstrapper-win32.exe", "t6mp.exe", "t6zm.exe"]
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES", "$WINDATA"]
+network = "lan"
+[launch]
+exe = "plutonium-bootstrapper-win32.exe"
+umu_gameid = "umu-202970"
+umu_store = "steam"
+args = ["{opt.mode}", "-lan", "+set", "r_fullscreen", "0", "+set", "r_noborder", "1", "+set", "net_port", "{opt.base_port}", "+set", "zombies_minplayers", "{players}"]
+ready_when = { all_of = ["gamescope_ready_fd", { window_mapped = { timeout_ms = 30000 } }] }
+[[config]]
+root = "game"
+file = "players/splitgames.cfg"
+format = "cfg"
+set = { r_fullscreen = "0", r_noborder = "1", r_vsync = "0" }

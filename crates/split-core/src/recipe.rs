@@ -372,7 +372,7 @@ fn expand_user(p: &str) -> PathBuf {
 pub fn cli_main(args: &[String]) -> i32 {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "Usage: split-recipe check <recipe.toml> --matrix [--json] [--opt k=v] [--profile NAME] [--legacy-netns] [--game-dir DIR] [--build-id ID] [--strict-build] | --list | --import <json|zip> <slug> [--keep-hooks] | --export <slug> <out.zip> | --fetch-index <https://...> | --install-remote <https://...> <slug> [--sha256 HEX]"
+            "Usage: split-recipe validate <recipe.toml> [--opt k=v] [--json] | check <recipe.toml> --matrix [--json] [--opt k=v] [--profile NAME] [--legacy-netns] [--game-dir DIR] [--build-id ID] [--strict-build] | --list | --import <json|zip> <slug> [--keep-hooks] | --export <slug> <out.zip> | --fetch-index <https://...> | --install-remote <https://...> <slug> [--sha256 HEX]"
         );
         return 0;
     }
@@ -380,6 +380,7 @@ pub fn cli_main(args: &[String]) -> i32 {
     let hdir = base.join("handlers");
     let cmd = args[0].as_str();
     match cmd {
+        "validate" | "--validate" => cli_validate(&args[1..]),
         "check" | "--check" => cli_check(&args[1..]),
         "--list" => {
             let _ = fs::create_dir_all(&hdir);
@@ -531,30 +532,22 @@ fn cli_check(args: &[String]) -> i32 {
                         json_mode,
                     );
                 };
-                let Some((k, v)) = kv.split_once('=') else {
-                    return emit_check_error(
-                        &PlanError::new(
-                            ErrorCode::SchemaInvalid,
-                            "parse_args",
-                            format!("Invalid --opt value {kv:?}; expected k=v"),
-                            None,
-                        ),
-                        json_mode,
-                    );
-                };
-                if k.trim().is_empty() {
-                    return emit_check_error(
-                        &PlanError::new(
-                            ErrorCode::SchemaInvalid,
-                            "parse_args",
-                            format!("Empty option key in --opt {kv:?}"),
-                            None,
-                        ),
-                        json_mode,
-                    );
+                match parse_opt_pair(kv) {
+                    Ok((k, v)) => {
+                        opts.options.insert(k, v);
+                    }
+                    Err(e) => return emit_check_error(&e, json_mode),
                 }
-                opts.options.insert(k.trim().to_string(), v.to_string());
                 i += 2;
+            }
+            opt_eq if opt_eq.starts_with("--opt=") => {
+                match parse_opt_pair(&opt_eq[6..]) {
+                    Ok((k, v)) => {
+                        opts.options.insert(k, v);
+                    }
+                    Err(e) => return emit_check_error(&e, json_mode),
+                }
+                i += 1;
             }
             "--profile" => {
                 let Some(val) = args.get(i + 1) else {
@@ -694,6 +687,166 @@ fn cli_check(args: &[String]) -> i32 {
     }
 }
 
+fn parse_opt_pair(kv: &str) -> Result<(String, String), PlanError> {
+    let Some((k, v)) = kv.split_once('=') else {
+        return Err(PlanError::new(
+            ErrorCode::SchemaInvalid,
+            "parse_args",
+            format!("Invalid --opt value {kv:?}; expected k=v"),
+            None,
+        ));
+    };
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(PlanError::new(
+            ErrorCode::SchemaInvalid,
+            "parse_args",
+            format!("Empty option key in --opt {kv:?}"),
+            None,
+        ));
+    }
+    Ok((key.to_string(), v.to_string()))
+}
+
+fn cli_validate(args: &[String]) -> i32 {
+    let json_mode = args.iter().any(|a| a == "--json");
+    let mut recipe_path: Option<PathBuf> = None;
+    let mut overrides = std::collections::BTreeMap::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--opt" => {
+                let Some(kv) = args.get(i + 1) else {
+                    return emit_check_error(
+                        &PlanError::new(
+                            ErrorCode::SchemaInvalid,
+                            "parse_args",
+                            "Missing k=v after --opt",
+                            None,
+                        ),
+                        json_mode,
+                    );
+                };
+                match parse_opt_pair(kv) {
+                    Ok((k, v)) => {
+                        overrides.insert(k, v);
+                    }
+                    Err(e) => return emit_check_error(&e, json_mode),
+                }
+                i += 2;
+            }
+            opt_eq if opt_eq.starts_with("--opt=") => {
+                match parse_opt_pair(&opt_eq[6..]) {
+                    Ok((k, v)) => {
+                        overrides.insert(k, v);
+                    }
+                    Err(e) => return emit_check_error(&e, json_mode),
+                }
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return emit_check_error(
+                    &PlanError::new(
+                        ErrorCode::SchemaInvalid,
+                        "parse_args",
+                        format!("Unknown flag: {flag}"),
+                        None,
+                    ),
+                    json_mode,
+                );
+            }
+            pos => {
+                if recipe_path.is_none() {
+                    recipe_path = Some(expand_user(pos));
+                } else {
+                    return emit_check_error(
+                        &PlanError::new(
+                            ErrorCode::SchemaInvalid,
+                            "parse_args",
+                            format!("Unexpected argument: {pos}"),
+                            None,
+                        ),
+                        json_mode,
+                    );
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let Some(rp) = recipe_path else {
+        return emit_check_error(
+            &PlanError::new(
+                ErrorCode::SchemaInvalid,
+                "parse_args",
+                "Usage: split-recipe validate <recipe.toml> [--opt k=v] [--json]",
+                None,
+            ),
+            json_mode,
+        );
+    };
+
+    let raw = match read_capped_regular(&rp, 4 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(e) => {
+            return emit_check_error(
+                &PlanError::new(ErrorCode::SchemaInvalid, "load_recipe", e, None),
+                json_mode,
+            );
+        }
+    };
+    let text = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) => {
+            return emit_check_error(
+                &PlanError::new(
+                    ErrorCode::SchemaInvalid,
+                    "load_recipe",
+                    format!("Recipe is not valid UTF-8: {e}"),
+                    None,
+                ),
+                json_mode,
+            );
+        }
+    };
+    let resolved = match split_handler_spec::resolve_recipe_toml(
+        &text,
+        &split_handler_spec::MixinRegistry::builtin(),
+    ) {
+        Ok(r) => r,
+        Err(e) => return emit_check_error(&PlanError::from_spec("validate", &e), json_mode),
+    };
+    let opts = match split_handler_spec::resolve_recipe_options(&resolved.recipe, &overrides) {
+        Ok(o) => o,
+        Err(e) => return emit_check_error(&PlanError::from_spec("resolve_options", &e), json_mode),
+    };
+
+    if json_mode {
+        let out = serde_json::json!({
+            "ok": true,
+            "schema": split_handler_spec::RECIPE_V2_SCHEMA,
+            "slug": resolved.recipe.meta.slug,
+            "version": resolved.recipe.meta.version.to_string(),
+            "computed_tier": resolved.computed_tier,
+            "mixins_resolved": resolved.mixins_resolved,
+            "options": opts,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!(
+            "[split-recipe] Valid {} v{} (tier={:?}, mixins={}, options={})",
+            resolved.recipe.meta.slug,
+            resolved.recipe.meta.version,
+            resolved.computed_tier,
+            resolved.mixins_resolved.len(),
+            opts.len(),
+        );
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,5 +977,81 @@ ready_when = "gamescope_ready_fd"
         .map(str::to_string)
         .collect();
         assert_eq!(cli_main(&args_bad), 11);
+    }
+
+    #[test]
+    fn cli_validate_checks_opt_bounds_and_regex() {
+        let td = tempfile::tempdir().unwrap();
+        let rp = td.path().join("recipe.toml");
+        fs::write(
+            &rp,
+            r#"
+schema = "splitgames.recipe/v2"
+[meta]
+slug = "opt-validate-demo"
+name = "Opt Validate Demo"
+version = "1.0.0"
+min_players = 2
+max_players = 4
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "none"
+[launch]
+exe = "Game.exe"
+runner = "umu"
+umu_gameid = "480"
+umu_store = "steam"
+args = ["-port", "{opt.port}", "-tag", "{opt.tag}"]
+ready_when = "gamescope_ready_fd"
+[[options]]
+id = "port"
+type = "int"
+default = 4980
+label = "Port"
+min = 1024
+max = 60000
+[[options]]
+id = "tag"
+type = "string"
+default = "coop"
+label = "Tag"
+pattern = "^[a-z0-9_]{1,12}$"
+"#,
+        )
+        .unwrap();
+
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            cli_main(&s(&[
+                "validate",
+                rp.to_str().unwrap(),
+                "--opt",
+                "port=5000",
+                "--opt=tag=room_1",
+                "--json"
+            ])),
+            0
+        );
+        assert_eq!(
+            cli_main(&s(&[
+                "validate",
+                rp.to_str().unwrap(),
+                "--opt",
+                "port=80",
+                "--json"
+            ])),
+            10
+        );
+        assert_eq!(
+            cli_main(&s(&[
+                "validate",
+                rp.to_str().unwrap(),
+                "--opt",
+                "tag=BAD!",
+                "--json"
+            ])),
+            10
+        );
     }
 }

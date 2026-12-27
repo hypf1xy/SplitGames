@@ -1,5 +1,6 @@
 use cxx_qt::CxxQtType;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -41,11 +42,52 @@ pub struct ProfileRow {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecipeOptionRow {
+    pub id: String,
+    pub opt_type: String,
+    pub label: String,
+    pub value: String,
+    pub default_value: String,
+    pub choices: Vec<String>,
+    pub has_min: bool,
+    pub min_val: i32,
+    pub has_max: bool,
+    pub max_val: i32,
+    pub pattern: String,
+}
+
+impl RecipeOptionRow {
+    fn same_shape(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.opt_type == other.opt_type
+            && self.label == other.label
+            && self.default_value == other.default_value
+            && self.choices == other.choices
+            && self.has_min == other.has_min
+            && self.min_val == other.min_val
+            && self.has_max == other.has_max
+            && self.max_val == other.max_val
+            && self.pattern == other.pattern
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecipeOptionsBundle {
+    pub slug: String,
+    pub recipe_name: String,
+    pub recipe_version: String,
+    pub tier: String,
+    pub source_kind: String,
+    pub rows: Vec<RecipeOptionRow>,
+}
+
 #[derive(Default)]
 struct ModelStore {
     games: Arc<Vec<GameRow>>,
     pads: Arc<Vec<PadRow>>,
     profiles: Arc<Vec<ProfileRow>>,
+    recipe_options: BTreeMap<String, Arc<RecipeOptionsBundle>>,
 }
 
 fn store() -> &'static RwLock<ModelStore> {
@@ -168,6 +210,41 @@ fn read_profiles() -> Arc<Vec<ProfileRow>> {
         .unwrap_or_default()
 }
 
+pub fn publish_recipe_options(bundle: RecipeOptionsBundle) {
+    if bundle.slug.is_empty() {
+        return;
+    }
+    if let Ok(mut s) = store().write() {
+        s.recipe_options
+            .insert(bundle.slug.clone(), Arc::new(bundle));
+    }
+}
+
+pub fn clear_recipe_options(slug: &str) {
+    if slug.is_empty() {
+        return;
+    }
+    if let Ok(mut s) = store().write() {
+        s.recipe_options.remove(slug);
+    }
+}
+
+fn read_recipe_options(slug: &str) -> Arc<RecipeOptionsBundle> {
+    if slug.is_empty() {
+        return Arc::new(RecipeOptionsBundle::default());
+    }
+    store()
+        .read()
+        .ok()
+        .and_then(|s| s.recipe_options.get(slug).cloned())
+        .unwrap_or_else(|| {
+            Arc::new(RecipeOptionsBundle {
+                slug: slug.to_string(),
+                ..Default::default()
+            })
+        })
+}
+
 #[cxx_qt::bridge]
 pub mod qobject {
     unsafe extern "C++" {
@@ -185,6 +262,9 @@ pub mod qobject {
 
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
+
+        include!("cxx-qt-lib/qstringlist.h");
+        type QStringList = cxx_qt_lib::QStringList;
 
         include!("cxx-qt-lib/qvariant.h");
         type QVariant = cxx_qt_lib::QVariant;
@@ -361,10 +441,93 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "pathAt"]
         fn path_at(self: &ProfileListModel, row: i32) -> QString;
+
+        // ---- RecipeOptionsModel ----
+        #[qobject]
+        #[qml_element]
+        #[base = QAbstractListModel]
+        #[qproperty(i32, count)]
+        #[qproperty(QString, slug)]
+        #[qproperty(QString, recipe_name, cxx_name = "recipeName")]
+        #[qproperty(QString, recipe_version, cxx_name = "recipeVersion")]
+        #[qproperty(QString, tier)]
+        #[qproperty(QString, source_kind, cxx_name = "sourceKind")]
+        type RecipeOptionsModel = super::RecipeOptionsModelRust;
+
+        #[inherit]
+        #[cxx_name = "beginResetModel"]
+        fn begin_reset_model(self: Pin<&mut RecipeOptionsModel>);
+
+        #[inherit]
+        #[cxx_name = "endResetModel"]
+        fn end_reset_model(self: Pin<&mut RecipeOptionsModel>);
+
+        #[inherit]
+        fn index(
+            self: &RecipeOptionsModel,
+            row: i32,
+            column: i32,
+            parent: &QModelIndex,
+        ) -> QModelIndex;
+
+        #[inherit]
+        #[qsignal]
+        #[cxx_name = "dataChanged"]
+        fn data_changed(
+            self: Pin<&mut RecipeOptionsModel>,
+            top_left: &QModelIndex,
+            bottom_right: &QModelIndex,
+            roles: &QVector_i32,
+        );
+
+        #[cxx_override]
+        #[cxx_name = "rowCount"]
+        fn row_count(self: &RecipeOptionsModel, parent: &QModelIndex) -> i32;
+
+        #[cxx_override]
+        fn data(self: &RecipeOptionsModel, index: &QModelIndex, role: i32) -> QVariant;
+
+        #[cxx_override]
+        #[cxx_name = "roleNames"]
+        fn role_names(self: &RecipeOptionsModel) -> QHash_i32_QByteArray;
+
+        #[qinvokable]
+        #[cxx_name = "syncForSlug"]
+        fn sync_for_slug(self: Pin<&mut RecipeOptionsModel>, slug: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "syncFromStore"]
+        fn sync_from_store(self: Pin<&mut RecipeOptionsModel>);
+
+        #[qinvokable]
+        #[cxx_name = "idAt"]
+        fn id_at(self: &RecipeOptionsModel, row: i32) -> QString;
+
+        #[qinvokable]
+        #[cxx_name = "typeAt"]
+        fn type_at(self: &RecipeOptionsModel, row: i32) -> QString;
+
+        #[qinvokable]
+        #[cxx_name = "valueAt"]
+        fn value_at(self: &RecipeOptionsModel, row: i32) -> QString;
+
+        #[qinvokable]
+        #[cxx_name = "choicesAt"]
+        fn choices_at(self: &RecipeOptionsModel, row: i32) -> QStringList;
+
+        #[qinvokable]
+        #[cxx_name = "minAt"]
+        fn min_at(self: &RecipeOptionsModel, row: i32) -> i32;
+
+        #[qinvokable]
+        #[cxx_name = "maxAt"]
+        fn max_at(self: &RecipeOptionsModel, row: i32) -> i32;
     }
 }
 
-use qobject::{QByteArray, QHash_i32_QByteArray, QModelIndex, QString, QVariant, QVector_i32};
+use qobject::{
+    QByteArray, QHash_i32_QByteArray, QModelIndex, QString, QStringList, QVariant, QVector_i32,
+};
 
 const GAME_ROLE_SLUG: i32 = 257;
 const GAME_ROLE_NAME: i32 = 258;
@@ -388,6 +551,18 @@ const PROF_ROLE_NAME: i32 = 257;
 const PROF_ROLE_STEAMID: i32 = 258;
 const PROF_ROLE_SAVES_TEXT: i32 = 259;
 const PROF_ROLE_PATH: i32 = 260;
+
+const OPT_ROLE_ID: i32 = 257;
+const OPT_ROLE_TYPE: i32 = 258;
+const OPT_ROLE_LABEL: i32 = 259;
+const OPT_ROLE_VALUE: i32 = 260;
+const OPT_ROLE_DEFAULT: i32 = 261;
+const OPT_ROLE_HAS_MIN: i32 = 262;
+const OPT_ROLE_MIN: i32 = 263;
+const OPT_ROLE_HAS_MAX: i32 = 264;
+const OPT_ROLE_MAX: i32 = 265;
+const OPT_ROLE_PATTERN: i32 = 266;
+const OPT_ROLE_CHOICES_TEXT: i32 = 267;
 
 #[derive(Default)]
 pub struct GameListModelRust {
@@ -760,5 +935,179 @@ impl qobject::ProfileListModel {
             .and_then(|i| self.rust().rows.get(i))
             .map(|p| QString::from(p.path.as_str()))
             .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+pub struct RecipeOptionsModelRust {
+    count: i32,
+    slug: QString,
+    recipe_name: QString,
+    recipe_version: QString,
+    tier: QString,
+    source_kind: QString,
+    bundle: Arc<RecipeOptionsBundle>,
+}
+
+impl qobject::RecipeOptionsModel {
+    fn row_count(&self, parent: &QModelIndex) -> i32 {
+        if parent.is_valid() {
+            return 0;
+        }
+        self.rust().bundle.rows.len() as i32
+    }
+
+    fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
+        let Ok(idx) = usize::try_from(index.row()) else {
+            return QVariant::default();
+        };
+        let Some(o) = self.rust().bundle.rows.get(idx) else {
+            return QVariant::default();
+        };
+        match role {
+            OPT_ROLE_ID => QVariant::from(&QString::from(o.id.as_str())),
+            OPT_ROLE_TYPE => QVariant::from(&QString::from(o.opt_type.as_str())),
+            OPT_ROLE_LABEL => QVariant::from(&QString::from(o.label.as_str())),
+            OPT_ROLE_VALUE => QVariant::from(&QString::from(o.value.as_str())),
+            OPT_ROLE_DEFAULT => QVariant::from(&QString::from(o.default_value.as_str())),
+            OPT_ROLE_HAS_MIN => QVariant::from(&o.has_min),
+            OPT_ROLE_MIN => QVariant::from(&o.min_val),
+            OPT_ROLE_HAS_MAX => QVariant::from(&o.has_max),
+            OPT_ROLE_MAX => QVariant::from(&o.max_val),
+            OPT_ROLE_PATTERN => QVariant::from(&QString::from(o.pattern.as_str())),
+            OPT_ROLE_CHOICES_TEXT => {
+                let txt = o.choices.join(" / ");
+                QVariant::from(&QString::from(txt.as_str()))
+            }
+            _ => QVariant::default(),
+        }
+    }
+
+    fn role_names(&self) -> QHash_i32_QByteArray {
+        let mut h = QHash_i32_QByteArray::default();
+        h.insert(OPT_ROLE_ID, QByteArray::from("optId"));
+        h.insert(OPT_ROLE_TYPE, QByteArray::from("optType"));
+        h.insert(OPT_ROLE_LABEL, QByteArray::from("optLabel"));
+        h.insert(OPT_ROLE_VALUE, QByteArray::from("optValue"));
+        h.insert(OPT_ROLE_DEFAULT, QByteArray::from("optDefault"));
+        h.insert(OPT_ROLE_HAS_MIN, QByteArray::from("optHasMin"));
+        h.insert(OPT_ROLE_MIN, QByteArray::from("optMin"));
+        h.insert(OPT_ROLE_HAS_MAX, QByteArray::from("optHasMax"));
+        h.insert(OPT_ROLE_MAX, QByteArray::from("optMax"));
+        h.insert(OPT_ROLE_PATTERN, QByteArray::from("optPattern"));
+        h.insert(OPT_ROLE_CHOICES_TEXT, QByteArray::from("optChoicesText"));
+        h
+    }
+
+    pub fn sync_for_slug(mut self: Pin<&mut Self>, slug: &QString) {
+        let sg = slug.to_string();
+        let next = read_recipe_options(&sg);
+        if *self.rust().bundle == *next && self.slug().to_string() == sg {
+            return;
+        }
+        let same_shape = {
+            let cur = &self.rust().bundle;
+            cur.slug == next.slug
+                && cur.rows.len() == next.rows.len()
+                && cur
+                    .rows
+                    .iter()
+                    .zip(next.rows.iter())
+                    .all(|(a, b)| a.same_shape(b))
+        };
+
+        self.as_mut().set_slug(QString::from(sg.as_str()));
+        self.as_mut()
+            .set_recipe_name(QString::from(next.recipe_name.as_str()));
+        self.as_mut()
+            .set_recipe_version(QString::from(next.recipe_version.as_str()));
+        self.as_mut().set_tier(QString::from(next.tier.as_str()));
+        self.as_mut()
+            .set_source_kind(QString::from(next.source_kind.as_str()));
+
+        if same_shape {
+            let changed_rows: Vec<i32> = self
+                .rust()
+                .bundle
+                .rows
+                .iter()
+                .zip(next.rows.iter())
+                .enumerate()
+                .filter_map(|(i, (a, b))| (a != b).then_some(i as i32))
+                .collect();
+            self.as_mut().rust_mut().bundle = next;
+            if !changed_rows.is_empty() {
+                let root = QModelIndex::default();
+                let mut roles = QVector_i32::default();
+                roles.append(OPT_ROLE_VALUE);
+                for row in changed_rows {
+                    let idx = self.as_ref().index(row, 0, &root);
+                    self.as_mut().data_changed(&idx, &idx, &roles);
+                }
+            }
+            return;
+        }
+
+        self.as_mut().begin_reset_model();
+        let new_count = next.rows.len() as i32;
+        self.as_mut().rust_mut().bundle = next;
+        self.as_mut().set_count(new_count);
+        self.as_mut().end_reset_model();
+    }
+
+    pub fn sync_from_store(self: Pin<&mut Self>) {
+        let sg = self.slug().clone();
+        self.sync_for_slug(&sg);
+    }
+
+    pub fn id_at(&self, row: i32) -> QString {
+        usize::try_from(row)
+            .ok()
+            .and_then(|i| self.rust().bundle.rows.get(i))
+            .map(|o| QString::from(o.id.as_str()))
+            .unwrap_or_default()
+    }
+
+    pub fn type_at(&self, row: i32) -> QString {
+        usize::try_from(row)
+            .ok()
+            .and_then(|i| self.rust().bundle.rows.get(i))
+            .map(|o| QString::from(o.opt_type.as_str()))
+            .unwrap_or_default()
+    }
+
+    pub fn value_at(&self, row: i32) -> QString {
+        usize::try_from(row)
+            .ok()
+            .and_then(|i| self.rust().bundle.rows.get(i))
+            .map(|o| QString::from(o.value.as_str()))
+            .unwrap_or_default()
+    }
+
+    pub fn choices_at(&self, row: i32) -> QStringList {
+        let mut list = cxx_qt_lib::QList::<QString>::default();
+        if let Some(o) = usize::try_from(row)
+            .ok()
+            .and_then(|i| self.rust().bundle.rows.get(i))
+        {
+            for c in &o.choices {
+                list.append(QString::from(c.as_str()));
+            }
+        }
+        QStringList::from(&list)
+    }
+
+    pub fn min_at(&self, row: i32) -> i32 {
+        usize::try_from(row)
+            .ok()
+            .and_then(|i| self.rust().bundle.rows.get(i))
+            .map_or(-100_000_000, |o| if o.has_min { o.min_val } else { -100_000_000 })
+    }
+
+    pub fn max_at(&self, row: i32) -> i32 {
+        usize::try_from(row)
+            .ok()
+            .and_then(|i| self.rust().bundle.rows.get(i))
+            .map_or(100_000_000, |o| if o.has_max { o.max_val } else { 100_000_000 })
     }
 }

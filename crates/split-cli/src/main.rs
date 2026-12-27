@@ -66,6 +66,15 @@ fn scan_cli_main(args: &[String]) -> i32 {
     }
 }
 
+const LEGACY_HANDLER_PY_DEPRECATION: &str = "[split-handler.py] DEPRECATED: `split-handler.py` is deprecated and kept only as a compatibility shim; migrate to `split-handler` / `split-recipe` (`recipe.toml` v2).";
+
+fn dispatch_handler_invocation(bn: &str, args: &[String]) -> i32 {
+    if bn == "split-handler.py" {
+        eprintln!("{LEGACY_HANDLER_PY_DEPRECATION}");
+    }
+    handler::cli_main(args)
+}
+
 fn main() -> ExitCode {
     let mut raw_args = std::env::args();
     let argv0 = raw_args.next().unwrap_or_default();
@@ -83,7 +92,7 @@ fn main() -> ExitCode {
         "split-register" => register::cli_main(&rest),
         "split-remove" => remove::cli_main(&rest),
         "split-upgrade" => upgrade::cli_main(&rest),
-        "split-handler" | "split-handler.py" => handler::cli_main(&rest),
+        "split-handler" | "split-handler.py" => dispatch_handler_invocation(bn, &rest),
         "split-steam-shortcut" => steam_shortcut::cli_main(&rest),
         "split-emu-cfg" => emu_cfg::cli_main(&rest),
         "split-modpack" => modpack::cli_main(&rest),
@@ -106,7 +115,9 @@ fn main() -> ExitCode {
             Some("register" | "split-register") => register::cli_main(&rest[1..]),
             Some("remove" | "split-remove") => remove::cli_main(&rest[1..]),
             Some("upgrade" | "split-upgrade") => upgrade::cli_main(&rest[1..]),
-            Some("handler" | "split-handler" | "split-handler.py") => handler::cli_main(&rest[1..]),
+            Some(sub @ ("handler" | "split-handler" | "split-handler.py")) => {
+                dispatch_handler_invocation(sub, &rest[1..])
+            }
             Some("steam-shortcut" | "split-steam-shortcut") => steam_shortcut::cli_main(&rest[1..]),
             Some("emu-cfg" | "split-emu-cfg") => emu_cfg::cli_main(&rest[1..]),
             Some("modpack" | "split-modpack") => modpack::cli_main(&rest[1..]),
@@ -136,4 +147,18 @@ fn main() -> ExitCode {
 
     let exit = if code < 0 { 1 } else { code.min(255) as u8 };
     ExitCode::from(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_handler_py_deprecation_warning_is_explicit_and_dispatches() {
+        assert!(LEGACY_HANDLER_PY_DEPRECATION.contains("DEPRECATED"));
+        assert!(LEGACY_HANDLER_PY_DEPRECATION.contains("split-handler.py"));
+        let help = vec!["--help".to_string()];
+        assert_eq!(dispatch_handler_invocation("split-handler.py", &help), 0);
+        assert_eq!(dispatch_handler_invocation("split-handler", &help), 0);
+    }
 }

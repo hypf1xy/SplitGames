@@ -33,6 +33,8 @@ Item {
     property string selDev: "Default"
     property string selWm: "auto"
     property int selMon: 0
+    property bool recipePadActive: false
+    property int recipePadRow: 0
     signal clearPickRequested()
 
     readonly property bool narrowMode: lib.width < 880
@@ -47,6 +49,7 @@ Item {
     }
 
     GameListModel { id: filteredGamesModel }
+    RecipeOptionsModel { id: libRecipeOpts }
     function syncFiltered() { filteredGamesModel.syncFromStore() }
 
     function refreshSelectedMeta(sg) {
@@ -74,8 +77,14 @@ Item {
             return
         }
         const sg = lib.gameModel.slugAt(row)
-        if (!forceReload && sg === lastSlug) { refreshSelectedMeta(sg); return }
+        if (!forceReload && sg === lastSlug) {
+            refreshSelectedMeta(sg)
+            libRecipeOpts.syncForSlug(sg)
+            return
+        }
         lastSlug = sg
+        lib.recipePadActive = false
+        lib.recipePadRow = 0
         selMon = 0
         selDbus = "Default"
         selWl = "Default"
@@ -89,6 +98,7 @@ Item {
         selNetns = lib.gameModel.netnsAt(row)
 
         refreshSelectedMeta(sg)
+        lib.backend.loadRecipeOptions(sg)
 
         lib.clearPickRequested()
         lib.backend.updatePreview(selPlayers, selVert, selForceSplit)
@@ -130,6 +140,13 @@ Item {
         function onGameSaved(savedSlug) {
             if (savedSlug === lib.backend.selectedSlug) lib.syncControlsFromSelected(true)
         }
+        function onRecipeOptionsModelUpdated(updatedSlug) {
+            if (!updatedSlug || updatedSlug === lib.backend.selectedSlug) {
+                libRecipeOpts.syncForSlug(lib.backend.selectedSlug)
+                if (lib.recipePadRow >= libRecipeOpts.count) lib.recipePadRow = Math.max(0, libRecipeOpts.count - 1)
+                if (libRecipeOpts.count === 0) lib.recipePadActive = false
+            }
+        }
     }
     function doLaunch() {
         if (lib.selectedRow < 0) return
@@ -154,6 +171,20 @@ Item {
         if (act === "layout" && selPlayers === 2) { selVert = !selVert; lib.backend.updatePreview(selPlayers, selVert, selForceSplit); return true }
         if (act === "swap" && selPlayers >= 2) { lib.backend.swapPreviewPads(0, 1, selPlayers, selVert, selForceSplit); return true }
         if (act === "options") { lib.rootWin.openEditorForSelected(); return true }
+        if (lib.recipePadActive && libRecipeOpts.count > 0) {
+            const cnt = libRecipeOpts.count
+            if (act === "back") { lib.recipePadActive = false; return true }
+            if (act === "up") { lib.recipePadRow = (lib.recipePadRow + cnt - 1) % cnt; return true }
+            if (act === "down") { lib.recipePadRow = (lib.recipePadRow + 1) % cnt; return true }
+            if (act === "left") {
+                lib.backend.stepRecipeOption(lib.backend.selectedSlug, libRecipeOpts.idAt(lib.recipePadRow), -1)
+                return true
+            }
+            if (act === "right" || act === "confirm") {
+                lib.backend.stepRecipeOption(lib.backend.selectedSlug, libRecipeOpts.idAt(lib.recipePadRow), 1)
+                return true
+            }
+        }
         if (act === "back") {
             if (lib.drawerOpen) { lib.drawerOpen = false; return true }
             if (lib.moreOpen) { lib.moreOpen = false; return true }
@@ -667,6 +698,23 @@ Item {
                             }
                             MouseArea { id: fpsMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
                             SgToolTip { visible: fpsMa.containsMouse; text: I18n.helpBody("fps_limit") }
+                        }
+                    }
+
+                    // Dynamic Recipe v2 [[options]] section (shown only when recipe declares options)
+                    RecipeOptionsSection {
+                        backend: lib.backend
+                        slug: lib.backend.selectedSlug
+                        optionsModel: libRecipeOpts
+                        compact: true
+                        padActive: lib.recipePadActive
+                        padRow: lib.recipePadRow
+                        onPadToggleRequested: {
+                            lib.recipePadActive = !lib.recipePadActive
+                            lib.recipePadRow = 0
+                        }
+                        onPadRowSelected: (r) => {
+                            lib.recipePadRow = r
                         }
                     }
 

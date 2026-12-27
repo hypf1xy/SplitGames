@@ -6,8 +6,15 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use split_core::config::{GameConfig, load_all_games_with_warnings};
+use split_core::handler_plan::{
+    load_recipe_v2_for_slug, load_saved_recipe_options, reset_recipe_options, save_recipe_options,
+};
 use split_core::paths::SplitPaths;
-use std::collections::BTreeSet;
+use split_handler_spec::{
+    CapabilityTier, OptionType, RecipeV2, option_default_string,
+    resolve_recipe_options, validate_option_value,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -44,6 +51,12 @@ fn bin_path(paths: &SplitPaths, name: &str) -> PathBuf {
     }
 }
 
+struct RecipeUiState {
+    recipe: RecipeV2,
+    tier: CapabilityTier,
+    values: BTreeMap<String, String>,
+}
+
 struct App {
     paths: SplitPaths,
     games: Vec<(String, GameConfig)>,
@@ -55,9 +68,17 @@ struct App {
     netns: bool,
     wm_i: usize,
     swap_p: bool,
+    recipe_state: Option<RecipeUiState>,
+    opt_mode: bool,
+    opt_sel: usize,
+    opt_editing_text: bool,
+    opt_text_buf: String,
     msg: String,
     quit: bool,
 }
+
+const DEFAULT_HELP: &str = "j/k sel | 1-4 P | v layout | s split | g gs | n netns | w wm | p swap | o opts | Enter launch | x stop | X all | t tile-swap | r ref | q quit";
+const OPTS_HELP: &str = "j/k opt | Space/Enter toggle/edit | Left/Right -/+ | d reset defaults | o/Esc back";
 
 impl App {
     fn new(paths: SplitPaths) -> Self {
@@ -76,7 +97,12 @@ impl App {
             netns: false,
             wm_i: 0,
             swap_p: false,
-            msg: "j/k sel | 1-4 P | v layout | s split | g gs | n netns | w wm | p swap | Enter launch | x stop | X all | t tile-swap | r ref | q quit".to_string(),
+            recipe_state: None,
+            opt_mode: false,
+            opt_sel: 0,
+            opt_editing_text: false,
+            opt_text_buf: String::new(),
+            msg: DEFAULT_HELP.to_string(),
             quit: false,
         };
         app.sync_from_selected();
@@ -84,16 +110,211 @@ impl App {
     }
 
     fn sync_from_selected(&mut self) {
-        if let Some((_, cfg)) = self.games.get(self.sel) {
+        self.opt_mode = false;
+        self.opt_sel = 0;
+        self.opt_editing_text = false;
+        self.opt_text_buf.clear();
+        self.recipe_state = None;
+        if let Some((sg, cfg)) = self.games.get(self.sel) {
             self.netns = cfg.netns.unwrap_or(false);
             self.players = cfg.players.unwrap_or(2).clamp(1, 4);
             self.vertical = cfg.vertical_2p.unwrap_or(true);
+            if let Ok(Some((_, resolved))) = load_recipe_v2_for_slug(&self.paths, sg) {
+                let saved = load_saved_recipe_options(&self.paths, sg);
+                let values = resolve_recipe_options(&resolved.recipe, &saved)
+                    .unwrap_or_else(|_| {
+                        resolved
+                            .recipe
+                            .options
+                            .iter()
+                            .map(|o| (o.id.clone(), option_default_string(o)))
+                            .collect()
+                    });
+                self.recipe_state = Some(RecipeUiState {
+                    recipe: resolved.recipe,
+                    tier: resolved.computed_tier,
+                    values,
+                });
+            }
+        }
+    }
+
+    fn selected_slug(&self) -> Option<&str> {
+        self.games.get(self.sel).map(|(s, _)| s.as_str())
+    }
+
+    fn persist_option(&mut self, id: &str, new_val: String) {
+        let Some(sg) = self.selected_slug().map(str::to_string) else {
+            return;
+        };
+        let Some(st) = &mut self.recipe_state else {
+            return;
+        };
+        let Some(spec) = st.recipe.options.iter().find(|o| o.id == id).cloned() else {
+            return;
+        };
+        let normalized = match validate_option_value(&spec, &new_val) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("Invalid '{}': {e}", spec.id);
+                return;
+            }
+        };
+        let mut next = st.values.clone();
+        next.insert(spec.id.clone(), normalized.clone());
+        match save_recipe_options(&self.paths, &sg, &st.recipe, &next) {
+            Ok(saved) => {
+                st.values = saved;
+                self.msg = format!("Saved {} = {normalized}", spec.id);
+            }
+            Err(e) => {
+                self.msg = format!("Save failed: {e}");
+            }
+        }
+    }
+
+    fn step_selected_option(&mut self, dir: i64, start_text_edit: bool) {
+        let Some((spec, cur)) = self.recipe_state.as_ref().and_then(|st| {
+            let opt = st.recipe.options.get(self.opt_sel)?;
+            let val = st
+                .values
+                .get(&opt.id)
+                .cloned()
+                .unwrap_or_else(|| option_default_string(opt));
+            Some((opt.clone(), val))
+        }) else {
+            return;
+        };
+
+        match spec.option_type {
+            OptionType::Bool => {
+                let next = if cur == "true" { "false" } else { "true" };
+                self.persist_option(&spec.id, next.to_string());
+            }
+            OptionType::Enum => {
+                if spec.choices.is_empty() {
+                    return;
+                }
+                let pos = spec.choices.iter().position(|c| c == &cur).unwrap_or(0);
+                let len = spec.choices.len();
+                let next_idx = if dir < 0 {
+                    (pos + len - 1) % len
+                } else {
+                    (pos + 1) % len
+                };
+                self.persist_option(&spec.id, spec.choices[next_idx].clone());
+            }
+            OptionType::Int => {
+                let cur_n = cur.parse::<i64>().unwrap_or(0);
+                let delta = if dir == 0 { 1 } else { dir };
+                let mut next = cur_n.saturating_add(delta);
+                if let Some(lo) = spec.min {
+                    next = next.max(lo);
+                }
+                if let Some(hi) = spec.max {
+                    next = next.min(hi);
+                }
+                self.persist_option(&spec.id, next.to_string());
+            }
+            OptionType::String => {
+                if start_text_edit {
+                    self.opt_editing_text = true;
+                    self.opt_text_buf = cur;
+                    self.msg = format!("Editing '{}' (Enter=save, Esc=cancel)", spec.id);
+                }
+            }
+        }
+    }
+
+    fn handle_opt_key(&mut self, code: KeyCode) {
+        if self.opt_editing_text {
+            match code {
+                KeyCode::Esc => {
+                    self.opt_editing_text = false;
+                    self.opt_text_buf.clear();
+                    self.msg = OPTS_HELP.to_string();
+                }
+                KeyCode::Enter => {
+                    let id = self
+                        .recipe_state
+                        .as_ref()
+                        .and_then(|st| st.recipe.options.get(self.opt_sel))
+                        .map(|o| o.id.clone());
+                    let val = std::mem::take(&mut self.opt_text_buf);
+                    self.opt_editing_text = false;
+                    if let Some(id) = id {
+                        self.persist_option(&id, val);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.opt_text_buf.pop();
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.opt_text_buf.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let count = self
+            .recipe_state
+            .as_ref()
+            .map_or(0, |st| st.recipe.options.len());
+        match code {
+            KeyCode::Char('q') | KeyCode::Char('o') | KeyCode::Esc => {
+                self.opt_mode = false;
+                self.msg = DEFAULT_HELP.to_string();
+            }
+            KeyCode::Char('j') | KeyCode::Down if count > 0 => {
+                self.opt_sel = (self.opt_sel + 1) % count;
+            }
+            KeyCode::Char('k') | KeyCode::Up if count > 0 => {
+                self.opt_sel = (self.opt_sel + count - 1) % count;
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => self.step_selected_option(1, true),
+            KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.step_selected_option(1, false);
+            }
+            KeyCode::Left | KeyCode::Char('-') => self.step_selected_option(-1, false),
+            KeyCode::Char('d') => {
+                if let (Some(sg), Some(st)) = (
+                    self.selected_slug().map(str::to_string),
+                    self.recipe_state.as_mut(),
+                ) {
+                    match reset_recipe_options(&self.paths, &sg, &st.recipe) {
+                        Ok(defaults) => {
+                            st.values = defaults;
+                            self.msg = format!("Reset {sg} recipe options to defaults.");
+                        }
+                        Err(e) => self.msg = format!("Reset failed: {e}"),
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
     fn handle_key(&mut self, code: KeyCode) {
+        if self.opt_mode {
+            self.handle_opt_key(code);
+            return;
+        }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('o') => {
+                let has_opts = self
+                    .recipe_state
+                    .as_ref()
+                    .is_some_and(|st| !st.recipe.options.is_empty());
+                if has_opts {
+                    self.opt_mode = true;
+                    self.opt_sel = 0;
+                    self.msg = OPTS_HELP.to_string();
+                } else {
+                    self.msg = "No recipe.toml v2 [[options]] for selected game.".to_string();
+                }
+            }
             KeyCode::Char('j') | KeyCode::Down if !self.games.is_empty() => {
                 self.sel = (self.sel + 1) % self.games.len();
                 self.sync_from_selected();
@@ -250,7 +471,63 @@ fn main() -> ExitCode {
                 .block(Block::default().borders(Borders::ALL));
                 f.render_widget(header, chunks[0]);
 
-                if app.games.is_empty() {
+                if app.opt_mode
+                    && let Some(st) = &app.recipe_state
+                {
+                    let title = format!(
+                        "Recipe Options — {} ({}) [{}]",
+                        st.recipe.meta.name, st.recipe.meta.version, st.tier
+                    );
+                    let items: Vec<ListItem> = st
+                        .recipe
+                        .options
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, opt)| {
+                            let val = if app.opt_editing_text && idx == app.opt_sel {
+                                format!("{}|", app.opt_text_buf)
+                            } else {
+                                st.values
+                                    .get(&opt.id)
+                                    .cloned()
+                                    .unwrap_or_else(|| option_default_string(opt))
+                            };
+                            let meta = match opt.option_type {
+                                OptionType::Bool => "[bool]".to_string(),
+                                OptionType::Enum => {
+                                    format!("[enum: {}]", opt.choices.join("/"))
+                                }
+                                OptionType::Int => format!(
+                                    "[int {}..{}]",
+                                    opt.min.map_or("-inf".into(), |m| m.to_string()),
+                                    opt.max.map_or("+inf".into(), |m| m.to_string())
+                                ),
+                                OptionType::String => opt
+                                    .pattern
+                                    .as_deref()
+                                    .map_or_else(|| "[string]".into(), |p| format!("[re:{p}]")),
+                            };
+                            ListItem::new(format!(
+                                "{} ({}) = {}   {}",
+                                opt.label, opt.id, val, meta
+                            ))
+                        })
+                        .collect();
+                    let list = List::new(items)
+                        .block(Block::default().borders(Borders::ALL).title(title))
+                        .highlight_symbol("> ")
+                        .highlight_style(
+                            Style::default()
+                                .bg(Color::Blue)
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        );
+                    let mut state = ListState::default();
+                    if !st.recipe.options.is_empty() {
+                        state.select(Some(app.opt_sel.min(st.recipe.options.len() - 1)));
+                    }
+                    f.render_stateful_widget(list, chunks[1], &mut state);
+                } else if app.games.is_empty() {
                     let empty = Paragraph::new("No configured games.")
                         .block(Block::default().borders(Borders::ALL).title("Games"));
                     f.render_widget(empty, chunks[1]);
@@ -283,15 +560,38 @@ fn main() -> ExitCode {
                     f.render_stateful_widget(list, chunks[1], &mut state);
                 }
 
+                let recipe_summary = app
+                    .recipe_state
+                    .as_ref()
+                    .filter(|st| !st.recipe.options.is_empty())
+                    .map(|st| {
+                        let pairs: Vec<String> = st
+                            .recipe
+                            .options
+                            .iter()
+                            .take(3)
+                            .map(|o| {
+                                let v = st
+                                    .values
+                                    .get(&o.id)
+                                    .map(String::as_str)
+                                    .unwrap_or("");
+                                format!("{}={v}", o.id)
+                            })
+                            .collect();
+                        format!("  |  Recipe[{}]: {}", st.tier, pairs.join(", "))
+                    })
+                    .unwrap_or_default();
                 let opts_line = format!(
-                    "P:{}  Layout:{}  Split:{}  GS:{}  Netns:{}  WM:{}  SwapPads:{}",
+                    "P:{}  Layout:{}  Split:{}  GS:{}  Netns:{}  WM:{}  SwapPads:{}{}",
                     app.players,
                     if app.vertical { "vert" } else { "horiz" },
                     app.fsplit,
                     app.use_gs,
                     app.netns,
                     WMS[app.wm_i],
-                    app.swap_p
+                    app.swap_p,
+                    recipe_summary
                 );
                 let opts = Paragraph::new(opts_line)
                     .style(Style::default().add_modifier(Modifier::BOLD))
@@ -390,5 +690,116 @@ mod tests {
         }
         app.handle_key(KeyCode::Char('X'));
         assert!(app.msg.contains("failed (rc=2)"), "got: {}", app.msg);
+    }
+
+    #[test]
+    fn recipe_options_editor_toggles_validates_persists_and_resets() {
+        let td = TestDir::new();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        fs::create_dir_all(paths.games_dir()).unwrap();
+        fs::write(
+            paths.game_json("cod-bo2-plutonium"),
+            r#"{"name":"BO2","players":2,"vertical_2p":true}"#,
+        )
+        .unwrap();
+        let handler_dir = paths.handlers_dir().join("custom-opts");
+        fs::create_dir_all(&handler_dir).unwrap();
+        fs::write(
+            paths.game_json("custom-opts"),
+            r#"{"name":"Custom Opts","players":2}"#,
+        )
+        .unwrap();
+        fs::write(
+            handler_dir.join("recipe.toml"),
+            r#"
+schema = "splitgames.recipe/v2"
+options = [
+  { id = "ui_scale", type = "bool", default = true, label = "Large UI" },
+  { id = "mode", type = "enum", default = "coop", label = "Mode", choices = ["coop", "versus"] },
+  { id = "port", type = "int", default = 4981, label = "Port", min = 4980, max = 4982 },
+  { id = "tag", type = "string", default = "room1", label = "Tag", pattern = "^[a-z0-9_]{1,8}$" },
+]
+[meta]
+slug = "custom-opts"
+name = "Custom Opts"
+version = "2.0.0"
+min_players = 2
+max_players = 4
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "none"
+[launch]
+exe = "Game.exe"
+runner = "umu"
+umu_gameid = "480"
+umu_store = "steam"
+args = ["-mode", "{opt.mode}", "-port", "{opt.port}", "-tag", "{opt.tag}"]
+ready_when = "gamescope_ready_fd"
+"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(paths.clone());
+        let custom_idx = app
+            .games
+            .iter()
+            .position(|(s, _)| s == "custom-opts")
+            .unwrap();
+        app.sel = custom_idx;
+        app.sync_from_selected();
+        assert!(app.recipe_state.is_some());
+
+        app.handle_key(KeyCode::Char('o'));
+        assert!(app.opt_mode);
+
+        // Option 0: bool toggle true -> false
+        app.handle_key(KeyCode::Char(' '));
+        assert_eq!(
+            app.recipe_state.as_ref().unwrap().values["ui_scale"],
+            "false"
+        );
+
+        // Option 1: enum coop -> versus
+        app.handle_key(KeyCode::Char('j'));
+        app.handle_key(KeyCode::Right);
+        assert_eq!(app.recipe_state.as_ref().unwrap().values["mode"], "versus");
+
+        // Option 2: int 4981 -> 4982 -> clamped at max 4982
+        app.handle_key(KeyCode::Char('j'));
+        app.handle_key(KeyCode::Right);
+        app.handle_key(KeyCode::Right);
+        assert_eq!(app.recipe_state.as_ref().unwrap().values["port"], "4982");
+
+        // Option 3: string invalid regex rejected, valid regex persisted
+        app.handle_key(KeyCode::Char('j'));
+        app.handle_key(KeyCode::Enter);
+        assert!(app.opt_editing_text);
+        app.opt_text_buf = "BAD!".to_string();
+        app.handle_key(KeyCode::Enter);
+        assert!(app.msg.contains("Invalid 'tag'"), "got: {}", app.msg);
+        assert_eq!(app.recipe_state.as_ref().unwrap().values["tag"], "room1");
+
+        app.handle_key(KeyCode::Enter);
+        app.opt_text_buf = "lan_2".to_string();
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.recipe_state.as_ref().unwrap().values["tag"], "lan_2");
+
+        // Reload persisted options from disk
+        let reloaded = load_saved_recipe_options(&paths, "custom-opts");
+        assert_eq!(reloaded["ui_scale"], "false");
+        assert_eq!(reloaded["mode"], "versus");
+        assert_eq!(reloaded["port"], "4982");
+        assert_eq!(reloaded["tag"], "lan_2");
+
+        // Reset defaults
+        app.handle_key(KeyCode::Char('d'));
+        assert_eq!(
+            app.recipe_state.as_ref().unwrap().values["ui_scale"],
+            "true"
+        );
+        assert_eq!(app.recipe_state.as_ref().unwrap().values["mode"], "coop");
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.opt_mode);
     }
 }

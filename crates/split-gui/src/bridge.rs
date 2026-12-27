@@ -119,6 +119,9 @@ pub mod qobject {
         #[cxx_name = "profilesModelUpdated"]
         fn profiles_model_updated(self: Pin<&mut SplitApp>);
         #[qsignal]
+        #[cxx_name = "recipeOptionsModelUpdated"]
+        fn recipe_options_model_updated(self: Pin<&mut SplitApp>, slug: QString);
+        #[qsignal]
         #[cxx_name = "nativePicked"]
         fn native_picked(self: Pin<&mut SplitApp>, token: QString, path: QString);
         #[qsignal]
@@ -356,6 +359,28 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "importFixFile"]
         fn import_fix_file(self: Pin<&mut SplitApp>, path_or_url: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "loadRecipeOptions"]
+        fn load_recipe_options(self: Pin<&mut SplitApp>, slug: &QString);
+        #[qinvokable]
+        #[cxx_name = "setRecipeOption"]
+        fn set_recipe_option(
+            self: Pin<&mut SplitApp>,
+            slug: &QString,
+            opt_id: &QString,
+            value: &QString,
+        ) -> QString;
+        #[qinvokable]
+        #[cxx_name = "stepRecipeOption"]
+        fn step_recipe_option(
+            self: Pin<&mut SplitApp>,
+            slug: &QString,
+            opt_id: &QString,
+            dir: i32,
+        ) -> QString;
+        #[qinvokable]
+        #[cxx_name = "resetRecipeOptions"]
+        fn reset_recipe_options_cmd(self: Pin<&mut SplitApp>, slug: &QString) -> QString;
         #[qinvokable]
         #[cxx_name = "pickNative"]
         fn pick_native(
@@ -970,6 +995,7 @@ impl qobject::SplitApp {
         );
         self.as_mut().update_selected_state();
         self.as_mut().refresh_log_sources();
+        self.as_mut().load_recipe_options(slug);
     }
 
     fn update_selected_state(mut self: Pin<&mut Self>) {
@@ -2825,6 +2851,93 @@ impl qobject::SplitApp {
         QString::default()
     }
 
+    pub fn load_recipe_options(mut self: Pin<&mut Self>, slug: &QString) {
+        let sg = slug.to_string();
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        match build_recipe_options_bundle(&paths, &sg) {
+            Ok(bundle) => {
+                crate::models::publish_recipe_options(bundle);
+            }
+            Err(e) => {
+                crate::models::clear_recipe_options(&sg);
+                let msg = format!("Recipe options error ({sg}): {e}");
+                self.as_mut()
+                    .set_status_message(QString::from(msg.as_str()));
+            }
+        }
+        self.as_mut().recipe_options_model_updated(slug.clone());
+    }
+
+    pub fn set_recipe_option(
+        mut self: Pin<&mut Self>,
+        slug: &QString,
+        opt_id: &QString,
+        value: &QString,
+    ) -> QString {
+        let sg = slug.to_string();
+        let id = opt_id.to_string();
+        let val = value.to_string();
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths unavailable.");
+        };
+        match set_recipe_option_for_slug(&paths, &sg, &id, &val) {
+            Ok((normalized, bundle)) => {
+                crate::models::publish_recipe_options(bundle);
+                let msg = format!("Saved {sg} option {id} = {normalized}");
+                self.as_mut()
+                    .set_status_message(QString::from(msg.as_str()));
+                self.as_mut().recipe_options_model_updated(slug.clone());
+                QString::default()
+            }
+            Err(e) => QString::from(e.as_str()),
+        }
+    }
+
+    pub fn step_recipe_option(
+        mut self: Pin<&mut Self>,
+        slug: &QString,
+        opt_id: &QString,
+        dir: i32,
+    ) -> QString {
+        let sg = slug.to_string();
+        let id = opt_id.to_string();
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths unavailable.");
+        };
+        match step_recipe_option_for_slug(&paths, &sg, &id, i64::from(dir)) {
+            Ok(Some((normalized, bundle))) => {
+                crate::models::publish_recipe_options(bundle);
+                let msg = format!("Saved {sg} option {id} = {normalized}");
+                self.as_mut()
+                    .set_status_message(QString::from(msg.as_str()));
+                self.as_mut().recipe_options_model_updated(slug.clone());
+                QString::default()
+            }
+            Ok(None) => QString::default(),
+            Err(e) => QString::from(e.as_str()),
+        }
+    }
+
+    pub fn reset_recipe_options_cmd(mut self: Pin<&mut Self>, slug: &QString) -> QString {
+        let sg = slug.to_string();
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths unavailable.");
+        };
+        match reset_recipe_options_for_slug(&paths, &sg) {
+            Ok(bundle) => {
+                crate::models::publish_recipe_options(bundle);
+                let msg = format!("Reset {sg} recipe options to defaults.");
+                self.as_mut()
+                    .set_status_message(QString::from(msg.as_str()));
+                self.as_mut().recipe_options_model_updated(slug.clone());
+                QString::default()
+            }
+            Err(e) => QString::from(e.as_str()),
+        }
+    }
+
     pub fn on_cli_done_refresh(mut self: Pin<&mut Self>, kind: &str, code: i32) {
         match kind {
             "launch" => {
@@ -3358,6 +3471,234 @@ fn write_recipe_handler_layer(
     Ok((fix_name, preserved))
 }
 
+fn clamp_i64_to_spin_bound(v: i64) -> i32 {
+    v.clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2)) as i32
+}
+
+fn collect_effective_recipe_options(
+    paths: &SplitPaths,
+    slug: &str,
+    recipe: &split_handler_spec::RecipeV2,
+) -> BTreeMap<String, String> {
+    let saved = split_core::handler_plan::load_saved_recipe_options(paths, slug);
+    split_handler_spec::resolve_recipe_options(recipe, &saved).unwrap_or_else(|_| {
+        recipe
+            .options
+            .iter()
+            .map(|o| {
+                let v = saved
+                    .get(&o.id)
+                    .and_then(|raw| split_handler_spec::validate_option_value(o, raw).ok())
+                    .unwrap_or_else(|| split_handler_spec::option_default_string(o));
+                (o.id.clone(), v)
+            })
+            .collect()
+    })
+}
+
+fn bundle_from_resolved(
+    slug: &str,
+    has_user_recipe: bool,
+    resolved: &split_handler_spec::ResolvedRecipe,
+    values: &BTreeMap<String, String>,
+) -> crate::models::RecipeOptionsBundle {
+    let rows = resolved
+        .recipe
+        .options
+        .iter()
+        .map(|opt| {
+            let default_value = split_handler_spec::option_default_string(opt);
+            let value = values
+                .get(&opt.id)
+                .cloned()
+                .unwrap_or_else(|| default_value.clone());
+            let opt_type = match opt.option_type {
+                split_handler_spec::OptionType::Bool => "bool",
+                split_handler_spec::OptionType::Enum => "enum",
+                split_handler_spec::OptionType::Int => "int",
+                split_handler_spec::OptionType::String => "string",
+            }
+            .to_string();
+            crate::models::RecipeOptionRow {
+                id: opt.id.clone(),
+                opt_type,
+                label: opt.label.clone(),
+                value,
+                default_value,
+                choices: opt.choices.clone(),
+                has_min: opt.min.is_some(),
+                min_val: opt.min.map_or(-100_000_000, clamp_i64_to_spin_bound),
+                has_max: opt.max.is_some(),
+                max_val: opt.max.map_or(100_000_000, clamp_i64_to_spin_bound),
+                pattern: opt.pattern.clone().unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    crate::models::RecipeOptionsBundle {
+        slug: slug.to_string(),
+        recipe_name: resolved.recipe.meta.name.clone(),
+        recipe_version: resolved.recipe.meta.version.to_string(),
+        tier: resolved.computed_tier.to_string(),
+        source_kind: if has_user_recipe {
+            "user".to_string()
+        } else {
+            "builtin".to_string()
+        },
+        rows,
+    }
+}
+
+fn build_recipe_options_bundle(
+    paths: &SplitPaths,
+    slug: &str,
+) -> Result<crate::models::RecipeOptionsBundle, String> {
+    if !valid_slug(slug) {
+        return Ok(crate::models::RecipeOptionsBundle {
+            slug: slug.to_string(),
+            ..Default::default()
+        });
+    }
+    let Some((src_path, resolved)) =
+        split_core::handler_plan::load_recipe_v2_for_slug(paths, slug)
+            .map_err(|e| e.to_string())?
+    else {
+        return Ok(crate::models::RecipeOptionsBundle {
+            slug: slug.to_string(),
+            ..Default::default()
+        });
+    };
+    let values = collect_effective_recipe_options(paths, slug, &resolved.recipe);
+    Ok(bundle_from_resolved(
+        slug,
+        src_path.is_some(),
+        &resolved,
+        &values,
+    ))
+}
+
+fn set_recipe_option_for_slug(
+    paths: &SplitPaths,
+    slug: &str,
+    opt_id: &str,
+    raw_value: &str,
+) -> Result<(String, crate::models::RecipeOptionsBundle), String> {
+    if !valid_slug(slug) {
+        return Err("Invalid game slug.".to_string());
+    }
+    let Some((src_path, resolved)) =
+        split_core::handler_plan::load_recipe_v2_for_slug(paths, slug)
+            .map_err(|e| e.to_string())?
+    else {
+        return Err(format!("No recipe.toml v2 found for '{slug}'."));
+    };
+    let Some(spec) = resolved.recipe.options.iter().find(|o| o.id == opt_id) else {
+        return Err(format!("Unknown recipe option '{opt_id}'."));
+    };
+    let normalized = split_handler_spec::validate_option_value(spec, raw_value)
+        .map_err(|e| e.to_string())?;
+    let mut next = collect_effective_recipe_options(paths, slug, &resolved.recipe);
+    next.insert(spec.id.clone(), normalized.clone());
+    let saved = split_core::handler_plan::save_recipe_options(paths, slug, &resolved.recipe, &next)
+        .map_err(|e| e.to_string())?;
+    Ok((
+        normalized,
+        bundle_from_resolved(slug, src_path.is_some(), &resolved, &saved),
+    ))
+}
+
+fn step_recipe_option_for_slug(
+    paths: &SplitPaths,
+    slug: &str,
+    opt_id: &str,
+    dir: i64,
+) -> Result<Option<(String, crate::models::RecipeOptionsBundle)>, String> {
+    if !valid_slug(slug) {
+        return Err("Invalid game slug.".to_string());
+    }
+    let Some((src_path, resolved)) =
+        split_core::handler_plan::load_recipe_v2_for_slug(paths, slug)
+            .map_err(|e| e.to_string())?
+    else {
+        return Err(format!("No recipe.toml v2 found for '{slug}'."));
+    };
+    let Some(spec) = resolved.recipe.options.iter().find(|o| o.id == opt_id) else {
+        return Err(format!("Unknown recipe option '{opt_id}'."));
+    };
+    let mut next = collect_effective_recipe_options(paths, slug, &resolved.recipe);
+    let cur = next
+        .get(&spec.id)
+        .cloned()
+        .unwrap_or_else(|| split_handler_spec::option_default_string(spec));
+    let next_val = match spec.option_type {
+        split_handler_spec::OptionType::Bool => {
+            if cur == "true" {
+                "false".to_string()
+            } else {
+                "true".to_string()
+            }
+        }
+        split_handler_spec::OptionType::Enum => {
+            if spec.choices.is_empty() {
+                return Ok(None);
+            }
+            let pos = spec.choices.iter().position(|c| c == &cur).unwrap_or(0);
+            let len = spec.choices.len();
+            let idx = if dir < 0 {
+                (pos + len - 1) % len
+            } else {
+                (pos + 1) % len
+            };
+            spec.choices[idx].clone()
+        }
+        split_handler_spec::OptionType::Int => {
+            let cur_n = cur.parse::<i64>().unwrap_or(0);
+            let delta = if dir == 0 { 1 } else { dir };
+            let mut val = cur_n.saturating_add(delta);
+            if let Some(lo) = spec.min {
+                val = val.max(lo);
+            }
+            if let Some(hi) = spec.max {
+                val = val.min(hi);
+            }
+            val.to_string()
+        }
+        split_handler_spec::OptionType::String => return Ok(None),
+    };
+    let normalized = split_handler_spec::validate_option_value(spec, &next_val)
+        .map_err(|e| e.to_string())?;
+    next.insert(spec.id.clone(), normalized.clone());
+    let saved = split_core::handler_plan::save_recipe_options(paths, slug, &resolved.recipe, &next)
+        .map_err(|e| e.to_string())?;
+    Ok(Some((
+        normalized,
+        bundle_from_resolved(slug, src_path.is_some(), &resolved, &saved),
+    )))
+}
+
+fn reset_recipe_options_for_slug(
+    paths: &SplitPaths,
+    slug: &str,
+) -> Result<crate::models::RecipeOptionsBundle, String> {
+    if !valid_slug(slug) {
+        return Err("Invalid game slug.".to_string());
+    }
+    let Some((src_path, resolved)) =
+        split_core::handler_plan::load_recipe_v2_for_slug(paths, slug)
+            .map_err(|e| e.to_string())?
+    else {
+        return Err(format!("No recipe.toml v2 found for '{slug}'."));
+    };
+    let saved = split_core::handler_plan::reset_recipe_options(paths, slug, &resolved.recipe)
+        .map_err(|e| e.to_string())?;
+    Ok(bundle_from_resolved(
+        slug,
+        src_path.is_some(),
+        &resolved,
+        &saved,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3495,5 +3836,92 @@ mod tests {
             compute_gamepad_effective_state(true, true, true, 3, true, false, false, false),
             (false, false, false)
         );
+    }
+
+    #[test]
+    fn recipe_options_bridge_helpers_load_validate_step_and_reset() {
+        let td = TestDir::new();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        let hdir = paths.handlers_dir().join("gui-opts");
+        fs::create_dir_all(&hdir).unwrap();
+        fs::write(
+            hdir.join("recipe.toml"),
+            r#"
+schema = "splitgames.recipe/v2"
+options = [
+  { id = "fullscreen_hud", type = "bool", default = false, label = "Fullscreen HUD" },
+  { id = "mode", type = "enum", default = "coop", label = "Mode", choices = ["coop", "zm"] },
+  { id = "port", type = "int", default = 4981, label = "LAN Port", min = 4980, max = 4983 },
+  { id = "tag", type = "string", default = "room1", label = "Room Tag", pattern = "^[a-z0-9_]{1,8}$" },
+]
+[meta]
+slug = "gui-opts"
+name = "GUI Opts Demo"
+version = "2.0.0"
+min_players = 2
+max_players = 4
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "lan"
+[launch]
+exe = "Game.exe"
+runner = "umu"
+umu_gameid = "umu-480"
+umu_store = "steam"
+args = ["-mode", "{opt.mode}", "-port", "{opt.port}"]
+ready_when = "gamescope_ready_fd"
+"#,
+        )
+        .unwrap();
+
+        let initial = build_recipe_options_bundle(&paths, "gui-opts").unwrap();
+        assert_eq!(initial.rows.len(), 4);
+        assert_eq!(initial.source_kind, "user");
+        assert_eq!(initial.rows[0].value, "false");
+        assert_eq!(initial.rows[1].value, "coop");
+        assert_eq!(initial.rows[2].value, "4981");
+        assert_eq!(initial.rows[3].value, "room1");
+
+        // Step bool and enum
+        let (v, b) = step_recipe_option_for_slug(&paths, "gui-opts", "fullscreen_hud", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v, "true");
+        assert_eq!(b.rows[0].value, "true");
+
+        let (v, _) = step_recipe_option_for_slug(&paths, "gui-opts", "mode", -1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v, "zm");
+
+        // Step int clamped at max 4983
+        let (v, _) = step_recipe_option_for_slug(&paths, "gui-opts", "port", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v, "4983");
+
+        // Reject invalid string regex and out-of-bounds int
+        assert!(set_recipe_option_for_slug(&paths, "gui-opts", "tag", "BAD!").is_err());
+        assert!(set_recipe_option_for_slug(&paths, "gui-opts", "port", "9999").is_err());
+
+        // Accept valid string and persist
+        let (v, b) = set_recipe_option_for_slug(&paths, "gui-opts", "tag", "team_a").unwrap();
+        assert_eq!(v, "team_a");
+        assert_eq!(b.rows[3].value, "team_a");
+
+        // Reload from disk via build_recipe_options_bundle
+        let reloaded = build_recipe_options_bundle(&paths, "gui-opts").unwrap();
+        assert_eq!(reloaded.rows[0].value, "true");
+        assert_eq!(reloaded.rows[1].value, "zm");
+        assert_eq!(reloaded.rows[2].value, "4983");
+        assert_eq!(reloaded.rows[3].value, "team_a");
+
+        // Reset restores defaults
+        let reset = reset_recipe_options_for_slug(&paths, "gui-opts").unwrap();
+        assert_eq!(reset.rows[0].value, "false");
+        assert_eq!(reset.rows[1].value, "coop");
+        assert_eq!(reset.rows[2].value, "4981");
+        assert_eq!(reset.rows[3].value, "room1");
     }
 }

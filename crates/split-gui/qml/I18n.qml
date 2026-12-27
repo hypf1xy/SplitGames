@@ -99,6 +99,10 @@ QtObject {
         "dlg.unsaved_title": "Unsaved Changes", "dlg.unsaved_body": "Discard unsaved changes and leave this page?",
         "dlg.quit_title": "Tasks Running", "dlg.quit_body": "{count} background task(s) are still running. Quit anyway?",
         "dlg.tray_hint": "Minimized to tray. Right-click the tray icon and choose Quit to exit.",
+        "recopts.title": "Recipe Options",
+        "recopts.subtitle": "Custom recipe parameters saved in plans/<slug>/options.json.",
+        "recopts.reset_tip": "Reset recipe options to their default values.",
+        "recopts.pad_tip": "Toggle gamepad focus for Recipe Options (D-Pad/Stick navigate & adjust, B exits).",
         "theme.obsidian": "Obsidian Peach", "theme.slate": "Nordic Slate", "theme.moss": "Mineral Moss",
         "theme.paper": "Warm Paper (Light)", "theme.system": "Follow System"
     })
@@ -142,6 +146,10 @@ QtObject {
         "dlg.unsaved_title": "Kaydedilmemiş Değişiklikler", "dlg.unsaved_body": "Kaydedilmemiş değişiklikler silinip çıkılsın mı?",
         "dlg.quit_title": "Görevler Çalışıyor", "dlg.quit_body": "{count} arka plan görevi hâlâ çalışıyor. Yine de çıkılsın mı?",
         "dlg.tray_hint": "Sistem tepsisine küçültüldü. Çıkmak için tepsi ikonuna sağ tıklayıp Çıkış'ı seçin.",
+        "recopts.title": "Tarif Seçenekleri",
+        "recopts.subtitle": "Özel tarif parametreleri plans/<slug>/options.json içine kaydedilir.",
+        "recopts.reset_tip": "Tarif seçeneklerini varsayılan değerlere sıfırla.",
+        "recopts.pad_tip": "Tarif Seçenekleri için gamepad odağını aç/kapat (Yön tuşları ile gezin/değiştir, B çıkar).",
         "theme.obsidian": "Obsidian Peach", "theme.slate": "Nordic Slate", "theme.moss": "Mineral Moss",
         "theme.paper": "Warm Paper (Açık)", "theme.system": "Sistemi Takip Et"
     })

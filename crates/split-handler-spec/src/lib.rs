@@ -43,7 +43,7 @@ pub use types::{
     Protocol, RunnerKind, SingleInstanceLock, StoreKind, Timestamp, VfsStrategy,
 };
 pub use validate::{
-    FORBIDDEN_BINARY_EXTS, has_forbidden_binary_ext, parse_plan_lock_json, parse_recipe_lock_toml,
-    parse_recipe_toml, validate_plan_lock, validate_recipe, validate_recipe_lock,
-    validate_safe_rel_path,
+    FORBIDDEN_BINARY_EXTS, has_forbidden_binary_ext, option_default_string, parse_plan_lock_json,
+    parse_recipe_lock_toml, parse_recipe_toml, resolve_recipe_options, validate_option_value,
+    validate_plan_lock, validate_recipe, validate_recipe_lock, validate_safe_rel_path,
 };

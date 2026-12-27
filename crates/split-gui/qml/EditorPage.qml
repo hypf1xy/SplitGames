@@ -23,6 +23,8 @@ Item {
     property string pickTarget: ""
     property int tabIdx: 0
 
+    RecipeOptionsModel { id: edRecipeOpts }
+
     readonly property bool wideNav: ed.width >= 860
     readonly property var runnersList: { try { const a = JSON.parse(backend.runnersJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
     readonly property var sinksList: { try { const a = JSON.parse(backend.audioSinksJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
@@ -82,6 +84,9 @@ Item {
             else if (k === "gptokeyb" || k === "exe") { fileDlg.currentFolder = (k === "exe" && edRoot.text) ? backend.pathToUrl(edRoot.text) : backend.homeUrl; fileDlg.open() }
             else { dirDlg.currentFolder = k === "proton" ? backend.runnersUrl : ((k === "gb_win" || k === "gb_lin") ? backend.goldbergUrl : backend.homeUrl); dirDlg.open() }
         }
+        function onRecipeOptionsModelUpdated(updatedSlug) {
+            if (!updatedSlug || updatedSlug === ed.slug) edRecipeOpts.syncForSlug(ed.slug)
+        }
     }
 
     function loadGame(targetSlug) {
@@ -138,6 +143,7 @@ Item {
         envModel.clear()
         if (d.env && typeof d.env === "object") { const keys = Object.keys(d.env); for (let i = 0; i < keys.length; i++) envModel.append({ envKey: keys[i], envVal: String(d.env[keys[i]] ?? "") }) }
         jsonEdit.text = JSON.stringify(d, null, 2); jsonDirty = false; loading = false; loadedSnap = JSON.stringify(collectDict(false)); loadEmuCfg()
+        backend.loadRecipeOptions(targetSlug)
     }
     function loadEmuCfg() {
         if (!slug) return
@@ -344,6 +350,12 @@ Item {
                         // TAB 0: Display & Perf
                         ColumnLayout {
                             visible: ed.tabIdx === 0; Layout.fillWidth: true; spacing: 20
+                            RecipeOptionsSection {
+                                backend: ed.backend
+                                slug: ed.slug
+                                optionsModel: edRecipeOpts
+                                compact: false
+                            }
                             SgSection {
                                 title: I18n.tr("General & Screen", "Genel ve Ekran")
                                 SgSettingRow { label: I18n.tr("Game Name", "Oyun Adı"); helpText: I18n.tr("Display name shown in Library.", "Kütüphanede görünen oyun adı."); SgTextField { id: edName; Layout.fillWidth: true } }

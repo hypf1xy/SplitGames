@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema = "splitgames.recipe/v2"
+extends = ["engine:unreal4@1", "net:eos-nemirtingas@2026", "input:xinput-isolated@1", "runtime:proton-umu@1"]
+options = [
+  { id = "skip_intro", type = "bool", default = true, label = "Skip startup intro movies" },
+]
+[meta]
+slug = "dead-island-2"
+name = "Dead Island 2 (EOS Virtual LAN)"
+version = "2.0.0"
+min_players = 2
+max_players = 4
+[match]
+steam_appid = 934700
+store = "steam"
+exe_names = ["DeadIsland-Win64-Shipping.exe"]
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES", "$WINDATA"]
+network = "virtual_lan_only"
+[launch]
+exe = "DeadIsland/Binaries/Win64/DeadIsland-Win64-Shipping.exe"
+umu_gameid = "umu-934700"
+umu_store = "steam"
+args = ["-windowed", "-ResX={tile.w}", "-ResY={tile.h}"]
+[[config]]
+root = "game"
+file = "DeadIsland/Saved/Config/WindowsNoEditor/GameUserSettings.ini"
+format = "ini"
+set = { "SystemSettings.FullscreenMode" = "2" }
