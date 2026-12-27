@@ -1,11 +1,14 @@
 //! Portable SplitGames recipe importer, exporter, and HTTPS catalog client.
 
 use crate::archive::safe_extract_zip;
+use crate::handler_plan::PlanError;
+use crate::recipe_matrix::{MatrixCheckOptions, format_matrix_report_text, run_matrix_check};
 use crate::sha256::sha256_hex;
 use crate::sysutil::{base_dir, home_dir, valid_slug, write_atomic};
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use serde_json::{Map, Value};
+use split_handler_spec::ErrorCode;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -369,7 +372,7 @@ fn expand_user(p: &str) -> PathBuf {
 pub fn cli_main(args: &[String]) -> i32 {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "Usage: split-recipe --list | --import <json|zip> <slug> [--keep-hooks] | --export <slug> <out.zip> | --fetch-index <https://...> | --install-remote <https://...> <slug> [--sha256 HEX]"
+            "Usage: split-recipe check <recipe.toml> --matrix [--json] [--opt k=v] [--profile NAME] [--legacy-netns] [--game-dir DIR] [--build-id ID] [--strict-build] | --list | --import <json|zip> <slug> [--keep-hooks] | --export <slug> <out.zip> | --fetch-index <https://...> | --install-remote <https://...> <slug> [--sha256 HEX]"
         );
         return 0;
     }
@@ -377,6 +380,7 @@ pub fn cli_main(args: &[String]) -> i32 {
     let hdir = base.join("handlers");
     let cmd = args[0].as_str();
     match cmd {
+        "check" | "--check" => cli_check(&args[1..]),
         "--list" => {
             let _ = fs::create_dir_all(&hdir);
             let mut names: Vec<String> = fs::read_dir(&hdir)
@@ -479,6 +483,217 @@ pub fn cli_main(args: &[String]) -> i32 {
     }
 }
 
+fn emit_check_error(err: &PlanError, json_mode: bool) -> i32 {
+    if json_mode {
+        if let Ok(s) = serde_json::to_string_pretty(&err.envelope) {
+            println!("{s}");
+        }
+    } else {
+        eprintln!("ERROR: {}", err.envelope.message);
+        if let Some(sug) = &err.envelope.suggestion {
+            eprintln!("HINT: {sug}");
+        }
+    }
+    err.exit_code()
+}
+
+fn cli_check(args: &[String]) -> i32 {
+    let json_mode = args.iter().any(|a| a == "--json");
+    let mut matrix_mode = false;
+    let mut recipe_path: Option<PathBuf> = None;
+    let mut opts = MatrixCheckOptions::default();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--matrix" => {
+                matrix_mode = true;
+                i += 1;
+            }
+            "--legacy-netns" => {
+                opts.legacy_netns_opt_in = true;
+                i += 1;
+            }
+            "--strict-build" => {
+                opts.strict_build_match = true;
+                i += 1;
+            }
+            "--opt" => {
+                let Some(kv) = args.get(i + 1) else {
+                    return emit_check_error(
+                        &PlanError::new(
+                            ErrorCode::SchemaInvalid,
+                            "parse_args",
+                            "Missing k=v after --opt",
+                            None,
+                        ),
+                        json_mode,
+                    );
+                };
+                let Some((k, v)) = kv.split_once('=') else {
+                    return emit_check_error(
+                        &PlanError::new(
+                            ErrorCode::SchemaInvalid,
+                            "parse_args",
+                            format!("Invalid --opt value {kv:?}; expected k=v"),
+                            None,
+                        ),
+                        json_mode,
+                    );
+                };
+                if k.trim().is_empty() {
+                    return emit_check_error(
+                        &PlanError::new(
+                            ErrorCode::SchemaInvalid,
+                            "parse_args",
+                            format!("Empty option key in --opt {kv:?}"),
+                            None,
+                        ),
+                        json_mode,
+                    );
+                }
+                opts.options.insert(k.trim().to_string(), v.to_string());
+                i += 2;
+            }
+            "--profile" => {
+                let Some(val) = args.get(i + 1) else {
+                    return emit_check_error(
+                        &PlanError::new(
+                            ErrorCode::SchemaInvalid,
+                            "parse_args",
+                            "Missing value after --profile",
+                            None,
+                        ),
+                        json_mode,
+                    );
+                };
+                opts.profiles.push(val.clone());
+                i += 2;
+            }
+            "--game-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    return emit_check_error(
+                        &PlanError::new(
+                            ErrorCode::SchemaInvalid,
+                            "parse_args",
+                            "Missing path after --game-dir",
+                            None,
+                        ),
+                        json_mode,
+                    );
+                };
+                opts.game_dir = Some(expand_user(val));
+                i += 2;
+            }
+            "--build-id" => {
+                let Some(val) = args.get(i + 1) else {
+                    return emit_check_error(
+                        &PlanError::new(
+                            ErrorCode::SchemaInvalid,
+                            "parse_args",
+                            "Missing value after --build-id",
+                            None,
+                        ),
+                        json_mode,
+                    );
+                };
+                opts.build_id = Some(val.clone());
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return emit_check_error(
+                    &PlanError::new(
+                        ErrorCode::SchemaInvalid,
+                        "parse_args",
+                        format!("Unknown flag: {flag}"),
+                        None,
+                    ),
+                    json_mode,
+                );
+            }
+            pos => {
+                if recipe_path.is_none() {
+                    recipe_path = Some(expand_user(pos));
+                } else {
+                    return emit_check_error(
+                        &PlanError::new(
+                            ErrorCode::SchemaInvalid,
+                            "parse_args",
+                            format!("Unexpected argument: {pos}"),
+                            None,
+                        ),
+                        json_mode,
+                    );
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let Some(rp) = recipe_path else {
+        return emit_check_error(
+            &PlanError::new(
+                ErrorCode::SchemaInvalid,
+                "parse_args",
+                "Usage: split-recipe check <recipe.toml> --matrix [--json] [--opt k=v] [--profile NAME] [--legacy-netns] [--game-dir DIR] [--build-id ID] [--strict-build]",
+                None,
+            ),
+            json_mode,
+        );
+    };
+
+    if !matrix_mode {
+        return emit_check_error(
+            &PlanError::new(
+                ErrorCode::SchemaInvalid,
+                "parse_args",
+                "Missing required --matrix flag for `split-recipe check`.",
+                Some("Pass `--matrix` to simulate [2p,3p,4p] x [1080p,1440p,4K,ultrawide,dual-monitor] x [kwin,hyprland,niri].".to_string()),
+            ),
+            json_mode,
+        );
+    }
+
+    match run_matrix_check(&rp, &opts) {
+        Ok(rep) => {
+            if rep.failed > 0 {
+                let first_fail = rep
+                    .cells
+                    .iter()
+                    .find(|c| c.status == crate::recipe_matrix::MatrixCellStatus::Failed);
+                let code = first_fail
+                    .and_then(|c| c.error_code)
+                    .unwrap_or(ErrorCode::SchemaInvalid);
+                if json_mode {
+                    let msg = first_fail
+                        .and_then(|c| c.error.clone())
+                        .unwrap_or_else(|| format!("{} matrix cell(s) failed", rep.failed));
+                    let env = PlanError::new(
+                        code,
+                        "matrix_check",
+                        format!(
+                            "Matrix check failed ({}/{} cells failed): {msg}",
+                            rep.failed, rep.total_cells
+                        ),
+                        None,
+                    );
+                    return emit_check_error(&env, true);
+                }
+                println!("{}", format_matrix_report_text(&rep));
+                return i32::from(code.exit_code());
+            }
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+            } else {
+                println!("{}", format_matrix_report_text(&rep));
+            }
+            0
+        }
+        Err(e) => emit_check_error(&e, json_mode),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +763,66 @@ mod tests {
         let err = import_recipe(&hdir, &zip_p, "demo", false).unwrap_err();
         assert!(err.contains("no recipe.json"));
         assert!(!hdir.join("demo.json").exists());
+    }
+
+    #[test]
+    fn cli_check_matrix_passes_and_strict_build_returns_exit_11() {
+        let td = tempfile::tempdir().unwrap();
+        let rp = td.path().join("recipe.toml");
+        fs::write(
+            &rp,
+            r#"
+schema = "splitgames.recipe/v2"
+[meta]
+slug = "cli-matrix-demo"
+name = "CLI Matrix Demo"
+version = "1.0.0"
+min_players = 2
+max_players = 4
+[match]
+steam_appid = 480
+tested_build_ids = ["16204910"]
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "lan"
+[launch]
+exe = "Game.exe"
+runner = "umu"
+umu_gameid = "480"
+umu_store = "steam"
+args = ["-w", "{tile.w}", "-h", "{tile.h}"]
+ready_when = "gamescope_ready_fd"
+"#,
+        )
+        .unwrap();
+
+        let args_ok: Vec<String> = [
+            "check",
+            rp.to_str().unwrap(),
+            "--matrix",
+            "--build-id",
+            "16204910",
+            "--strict-build",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(cli_main(&args_ok), 0);
+
+        let args_bad: Vec<String> = [
+            "check",
+            rp.to_str().unwrap(),
+            "--matrix",
+            "--build-id",
+            "99999999",
+            "--strict-build",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(cli_main(&args_bad), 11);
     }
 }

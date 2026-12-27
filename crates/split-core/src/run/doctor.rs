@@ -2,14 +2,19 @@
 
 use super::cfg_str;
 use super::prefix::{read_existing_steamid, stable_steamid};
-use crate::sysutil::{base_dir, run_with_timeout, split_run_dir, which};
-use serde::Serialize;
+use crate::build_guard::{BuildMatchStatus, evaluate_build_match};
+use crate::handler_plan::{PLAN_LOCK_FILE, PLANS_DIR_NAME, load_plan_lock};
+use crate::sha256::sha256_hex;
+use crate::sysutil::{base_dir, run_with_timeout, split_run_dir, valid_slug, which, write_atomic};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use split_handler_spec::{Timestamp, resolve_recipe_toml};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fs;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -18,11 +23,15 @@ pub const OVERLAYFS_SAFE_OPTS: &str = "userxattr,index=off,metacopy=off,nfs_expo
 pub const MIN_SAFE_FUSE_OVERLAYFS: (u32, u32, u32) = (1, 18, 0);
 pub const MIN_SAFE_BWRAP: (u32, u32, u32) = (0, 12, 0);
 pub const DEFAULT_KNOWN_ISSUES_TOML: &str = include_str!("../../../../data/known-issues.toml");
+pub const DOCTOR_SNAPSHOT_SCHEMA: &str = "splitgames.doctor-snapshot/v1";
+pub const DOCTOR_DIFF_SCHEMA: &str = "splitgames.doctor-diff/v1";
+pub const DOCTOR_SNAPSHOT_FILE: &str = "doctor-last-snapshot.json";
+const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 
 const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
 const EXFAT_SUPER_MAGIC: i64 = 0x2011_bab0;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KnownIssueMatch {
     pub id: String,
     pub severity: String,
@@ -39,7 +48,7 @@ pub struct KnownIssueRule {
     pub suggested_action: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemDoctorReport {
     pub kernel_version: String,
     pub userns: bool,
@@ -841,13 +850,633 @@ pub fn collect_system_report() -> SystemDoctorReport {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoctorSnapshotFile {
+    pub schema: String,
+    pub captured_at: String,
+    pub report: SystemDoctorReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoctorFieldDiff {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+    pub regression: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanUpdateDrift {
+    pub slug: String,
+    pub plan_path: String,
+    pub host_changes: Vec<String>,
+    pub recipe_changed: bool,
+    pub build_warnings: Vec<String>,
+    pub build_mismatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoctorUpdateDiffReport {
+    pub schema: String,
+    pub baseline_existed: bool,
+    pub baseline_path: String,
+    pub baseline_captured_at: Option<String>,
+    pub current_captured_at: String,
+    pub has_changes: bool,
+    pub system_changes: Vec<DoctorFieldDiff>,
+    pub new_known_issues: Vec<KnownIssueMatch>,
+    pub resolved_known_issues: Vec<KnownIssueMatch>,
+    pub new_warnings: Vec<String>,
+    pub resolved_warnings: Vec<String>,
+    pub plan_drifts: Vec<PlanUpdateDrift>,
+}
+
+fn read_doctor_snapshot(path: &Path) -> Result<Option<DoctorSnapshotFile>, String> {
+    let f = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open {}: {e}", path.display())),
+    };
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Refusing non-regular snapshot: {}", path.display()));
+    }
+    if meta.len() > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "Snapshot exceeds {MAX_SNAPSHOT_BYTES} byte limit: {}",
+            path.display()
+        ));
+    }
+    let mut raw = Vec::new();
+    f.take(MAX_SNAPSHOT_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "Snapshot exceeds {MAX_SNAPSHOT_BYTES} byte limit: {}",
+            path.display()
+        ));
+    }
+    let snap: DoctorSnapshotFile = serde_json::from_slice(&raw)
+        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+    Ok(Some(snap))
+}
+
+fn write_doctor_snapshot(path: &Path, report: &SystemDoctorReport, captured_at: &str) -> Result<(), String> {
+    let snap = DoctorSnapshotFile {
+        schema: DOCTOR_SNAPSHOT_SCHEMA.to_string(),
+        captured_at: captured_at.to_string(),
+        report: report.clone(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&snap).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    write_atomic(path, &bytes, 0o600).map_err(|e| e.to_string())
+}
+
+fn fmt_opt_str(v: Option<&str>) -> String {
+    v.unwrap_or("none").to_string()
+}
+
+fn version_regressed(before: Option<&str>, after: Option<&str>) -> bool {
+    match (before, after) {
+        (Some(_), None) => true,
+        (Some(b), Some(a)) => match (parse_semver_triplet(b), parse_semver_triplet(a)) {
+            (Some(vb), Some(va)) => va < vb,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemReportDiff {
+    pub system_changes: Vec<DoctorFieldDiff>,
+    pub new_known_issues: Vec<KnownIssueMatch>,
+    pub resolved_known_issues: Vec<KnownIssueMatch>,
+    pub new_warnings: Vec<String>,
+    pub resolved_warnings: Vec<String>,
+}
+
+/// Computes field-by-field system and known-issue diffs between two doctor reports.
+#[must_use]
+pub fn compute_system_report_diff(
+    prev: Option<&SystemDoctorReport>,
+    curr: &SystemDoctorReport,
+) -> SystemReportDiff {
+    let Some(old) = prev else {
+        return SystemReportDiff {
+            system_changes: Vec::new(),
+            new_known_issues: curr.known_issues.clone(),
+            resolved_known_issues: Vec::new(),
+            new_warnings: curr.warnings.clone(),
+            resolved_warnings: Vec::new(),
+        };
+    };
+
+    let mut changes = Vec::new();
+    fn push_str(
+        changes: &mut Vec<DoctorFieldDiff>,
+        field: &str,
+        before: String,
+        after: String,
+        regression: bool,
+    ) {
+        if before != after {
+            changes.push(DoctorFieldDiff {
+                field: field.to_string(),
+                before,
+                after,
+                regression,
+            });
+        }
+    }
+    fn push_bool(changes: &mut Vec<DoctorFieldDiff>, field: &str, before: bool, after: bool) {
+        if before != after {
+            changes.push(DoctorFieldDiff {
+                field: field.to_string(),
+                before: before.to_string(),
+                after: after.to_string(),
+                regression: before && !after,
+            });
+        }
+    }
+
+    push_str(
+        &mut changes,
+        "kernel_version",
+        old.kernel_version.clone(),
+        curr.kernel_version.clone(),
+        false,
+    );
+    push_bool(&mut changes, "userns", old.userns, curr.userns);
+    push_bool(&mut changes, "pivot_root", old.pivot_root, curr.pivot_root);
+    push_bool(
+        &mut changes,
+        "empty_mntns_supported",
+        old.empty_mntns_supported,
+        curr.empty_mntns_supported,
+    );
+    push_str(
+        &mut changes,
+        "bwrap_version",
+        fmt_opt_str(old.bwrap_version.as_deref()),
+        fmt_opt_str(curr.bwrap_version.as_deref()),
+        version_regressed(old.bwrap_version.as_deref(), curr.bwrap_version.as_deref()),
+    );
+    push_str(
+        &mut changes,
+        "bwrap_is_setuid",
+        format!("{:?}", old.bwrap_is_setuid),
+        format!("{:?}", curr.bwrap_is_setuid),
+        old.bwrap_is_setuid != Some(true) && curr.bwrap_is_setuid == Some(true),
+    );
+    push_bool(
+        &mut changes,
+        "bwrap_has_openat2",
+        old.bwrap_has_openat2,
+        curr.bwrap_has_openat2,
+    );
+    push_bool(
+        &mut changes,
+        "overlayfs_tmpfs_userxattr_probe",
+        old.overlayfs_tmpfs_userxattr_probe,
+        curr.overlayfs_tmpfs_userxattr_probe,
+    );
+    push_bool(&mut changes, "fuse_overlayfs", old.fuse_overlayfs, curr.fuse_overlayfs);
+    push_str(
+        &mut changes,
+        "fuse_overlayfs_version",
+        fmt_opt_str(old.fuse_overlayfs_version.as_deref()),
+        fmt_opt_str(curr.fuse_overlayfs_version.as_deref()),
+        version_regressed(
+            old.fuse_overlayfs_version.as_deref(),
+            curr.fuse_overlayfs_version.as_deref(),
+        ),
+    );
+    push_str(
+        &mut changes,
+        "umu_version",
+        fmt_opt_str(old.umu_version.as_deref()),
+        fmt_opt_str(curr.umu_version.as_deref()),
+        version_regressed(old.umu_version.as_deref(), curr.umu_version.as_deref()),
+    );
+    push_str(
+        &mut changes,
+        "landlock_abi",
+        old.landlock_abi.map_or_else(|| "none".to_string(), |v| v.to_string()),
+        curr.landlock_abi.map_or_else(|| "none".to_string(), |v| v.to_string()),
+        match (old.landlock_abi, curr.landlock_abi) {
+            (Some(_), None) => true,
+            (Some(a), Some(b)) => b < a,
+            _ => false,
+        },
+    );
+    push_bool(
+        &mut changes,
+        "reflink_supported",
+        old.reflink_supported,
+        curr.reflink_supported,
+    );
+    push_bool(&mut changes, "uinput", old.uinput, curr.uinput);
+    push_str(
+        &mut changes,
+        "pasta_version",
+        fmt_opt_str(old.pasta_version.as_deref()),
+        fmt_opt_str(curr.pasta_version.as_deref()),
+        version_regressed(old.pasta_version.as_deref(), curr.pasta_version.as_deref()),
+    );
+    push_bool(&mut changes, "netns", old.netns, curr.netns);
+    push_str(
+        &mut changes,
+        "systemd_version",
+        old.systemd_version.map_or_else(|| "none".to_string(), |v| v.to_string()),
+        curr.systemd_version.map_or_else(|| "none".to_string(), |v| v.to_string()),
+        false,
+    );
+    push_bool(&mut changes, "cgroup_v2", old.cgroup_v2, curr.cgroup_v2);
+    push_str(
+        &mut changes,
+        "gamescope_version",
+        fmt_opt_str(old.gamescope_version.as_deref()),
+        fmt_opt_str(curr.gamescope_version.as_deref()),
+        version_regressed(old.gamescope_version.as_deref(), curr.gamescope_version.as_deref()),
+    );
+    push_bool(&mut changes, "libei_ok", old.libei_ok, curr.libei_ok);
+    push_bool(&mut changes, "ntsync", old.ntsync, curr.ntsync);
+    push_str(
+        &mut changes,
+        "vram_total_mb",
+        old.vram_total_mb.map_or_else(|| "none".to_string(), |v| v.to_string()),
+        curr.vram_total_mb.map_or_else(|| "none".to_string(), |v| v.to_string()),
+        false,
+    );
+
+    let old_issue_ids: BTreeSet<&str> = old.known_issues.iter().map(|i| i.id.as_str()).collect();
+    let curr_issue_ids: BTreeSet<&str> = curr.known_issues.iter().map(|i| i.id.as_str()).collect();
+    let new_known_issues = curr
+        .known_issues
+        .iter()
+        .filter(|i| !old_issue_ids.contains(i.id.as_str()))
+        .cloned()
+        .collect();
+    let resolved_known_issues = old
+        .known_issues
+        .iter()
+        .filter(|i| !curr_issue_ids.contains(i.id.as_str()))
+        .cloned()
+        .collect();
+
+    let old_warn: BTreeSet<&str> = old.warnings.iter().map(String::as_str).collect();
+    let curr_warn: BTreeSet<&str> = curr.warnings.iter().map(String::as_str).collect();
+    let new_warnings = curr
+        .warnings
+        .iter()
+        .filter(|w| !old_warn.contains(w.as_str()))
+        .cloned()
+        .collect();
+    let resolved_warnings = old
+        .warnings
+        .iter()
+        .filter(|w| !curr_warn.contains(w.as_str()))
+        .cloned()
+        .collect();
+
+    SystemReportDiff {
+        system_changes: changes,
+        new_known_issues,
+        resolved_known_issues,
+        new_warnings,
+        resolved_warnings,
+    }
+}
+
+fn scan_plan_drifts(
+    data_root: &Path,
+    slug_filter: Option<&str>,
+    recipe_override: Option<&Path>,
+    game_dir_override: Option<&Path>,
+    curr: &SystemDoctorReport,
+) -> Vec<PlanUpdateDrift> {
+    let mut drifts = Vec::new();
+    let plans_dir = data_root.join(PLANS_DIR_NAME);
+    let mut slugs: Vec<String> = Vec::new();
+    if let Some(s) = slug_filter {
+        if valid_slug(s) {
+            slugs.push(s.to_string());
+        }
+    } else if let Ok(rd) = fs::read_dir(&plans_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if valid_slug(&name) && entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                slugs.push(name);
+            }
+        }
+        slugs.sort();
+    }
+
+    for slug in slugs {
+        let plan_path = plans_dir.join(&slug).join(PLAN_LOCK_FILE);
+        if !plan_path.is_file() {
+            continue;
+        }
+        let Ok(plan) = load_plan_lock(&plan_path) else {
+            continue;
+        };
+        let mut host_changes = Vec::new();
+        let curr_kernel = (!curr.kernel_version.is_empty()).then(|| curr.kernel_version.clone());
+        if plan.host.kernel != curr_kernel {
+            host_changes.push(format!("kernel: {:?} -> {:?}", plan.host.kernel, curr_kernel));
+        }
+        if plan.host.ntsync_available != curr.ntsync {
+            host_changes.push(format!(
+                "ntsync_available: {} -> {}",
+                plan.host.ntsync_available, curr.ntsync
+            ));
+        }
+        if plan.host.fuse_overlayfs_version != curr.fuse_overlayfs_version {
+            host_changes.push(format!(
+                "fuse_overlayfs_version: {:?} -> {:?}",
+                plan.host.fuse_overlayfs_version, curr.fuse_overlayfs_version
+            ));
+        }
+        let curr_ll = curr.landlock_abi.and_then(|v| u8::try_from(v).ok());
+        if plan.host.landlock_abi != curr_ll {
+            host_changes.push(format!(
+                "landlock_abi: {:?} -> {:?}",
+                plan.host.landlock_abi, curr_ll
+            ));
+        }
+
+        let mut recipe_changed = false;
+        let mut build_warnings = Vec::new();
+        let mut build_mismatch = false;
+
+        let default_recipe = data_root.join("handlers").join(&slug).join("recipe.toml");
+        let recipe_path = recipe_override
+            .filter(|_| slug_filter.is_some())
+            .or_else(|| default_recipe.is_file().then_some(default_recipe.as_path()));
+        if let Some(rp) = recipe_path
+            && let Some(raw) = read_small_regular_file(rp)
+        {
+            let actual_sha = sha256_hex(raw.as_bytes());
+            if let Some(ref locked_sha) = plan.recipe_sha256
+                && *locked_sha != actual_sha
+            {
+                recipe_changed = true;
+            }
+            if let Ok(resolved) =
+                resolve_recipe_toml(&raw, &split_handler_spec::MixinRegistry::builtin())
+            {
+                let game_json_dir = game_dir_override.map(Path::to_path_buf).or_else(|| {
+                    let gp = data_root.join("games").join(format!("{slug}.json"));
+                    read_small_regular_file(&gp)
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .and_then(|v| v.get("gameroot").and_then(Value::as_str).map(PathBuf::from))
+                });
+                if let Ok(bm) = evaluate_build_match(
+                    &resolved.recipe,
+                    game_json_dir.as_deref(),
+                    None,
+                    None,
+                    false,
+                ) {
+                    build_warnings = bm.warnings;
+                    build_mismatch = bm.status == BuildMatchStatus::Mismatch;
+                }
+            }
+        }
+
+        if !host_changes.is_empty() || recipe_changed || build_mismatch || !build_warnings.is_empty() {
+            drifts.push(PlanUpdateDrift {
+                slug,
+                plan_path: plan_path.display().to_string(),
+                host_changes,
+                recipe_changed,
+                build_warnings,
+                build_mismatch,
+            });
+        }
+    }
+    drifts
+}
+
+pub fn run_diff_last_update_with_report(
+    state_dir: &Path,
+    data_root: &Path,
+    curr: &SystemDoctorReport,
+    slug_filter: Option<&str>,
+    recipe_override: Option<&Path>,
+    game_dir_override: Option<&Path>,
+    save_baseline: bool,
+) -> Result<DoctorUpdateDiffReport, String> {
+    let snap_path = state_dir.join(DOCTOR_SNAPSHOT_FILE);
+    let prev = read_doctor_snapshot(&snap_path)?;
+    let now = Timestamp::now_utc()
+        .unwrap_or_else(|_| Timestamp::parse("1970-01-01T00:00:00Z").expect("valid epoch"));
+    let current_captured_at = now.as_str().to_string();
+
+    let SystemReportDiff {
+        system_changes,
+        new_known_issues,
+        resolved_known_issues,
+        new_warnings,
+        resolved_warnings,
+    } = compute_system_report_diff(prev.as_ref().map(|s| &s.report), curr);
+    let plan_drifts = scan_plan_drifts(
+        data_root,
+        slug_filter,
+        recipe_override,
+        game_dir_override,
+        curr,
+    );
+
+    let has_changes = !system_changes.is_empty()
+        || !new_known_issues.is_empty()
+        || !resolved_known_issues.is_empty()
+        || !new_warnings.is_empty()
+        || !resolved_warnings.is_empty()
+        || !plan_drifts.is_empty();
+
+    if save_baseline {
+        write_doctor_snapshot(&snap_path, curr, &current_captured_at)?;
+    }
+
+    Ok(DoctorUpdateDiffReport {
+        schema: DOCTOR_DIFF_SCHEMA.to_string(),
+        baseline_existed: prev.is_some(),
+        baseline_path: snap_path.display().to_string(),
+        baseline_captured_at: prev.map(|s| s.captured_at),
+        current_captured_at,
+        has_changes,
+        system_changes,
+        new_known_issues,
+        resolved_known_issues,
+        new_warnings,
+        resolved_warnings,
+        plan_drifts,
+    })
+}
+
 pub fn cli_main(args: &[String]) -> i32 {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        println!("Usage: splitgames doctor [--json]");
+        println!(
+            "Usage: splitgames doctor [--json] [--diff-last-update] [--state-dir DIR] [--slug SLUG] [--recipe PATH] [--game-dir DIR] [--no-save]"
+        );
         return 0;
     }
-    let json_mode = args.iter().any(|a| a == "--json");
+    let mut json_mode = false;
+    let mut diff_mode = false;
+    let mut no_save = false;
+    let mut state_dir_ovr: Option<PathBuf> = None;
+    let mut slug_filter: Option<String> = None;
+    let mut recipe_ovr: Option<PathBuf> = None;
+    let mut game_dir_ovr: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--diff-last-update" => {
+                diff_mode = true;
+                i += 1;
+            }
+            "--no-save" => {
+                no_save = true;
+                i += 1;
+            }
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[split-doctor] ERROR: Missing path after --state-dir");
+                    return 1;
+                };
+                state_dir_ovr = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--slug" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[split-doctor] ERROR: Missing slug after --slug");
+                    return 1;
+                };
+                slug_filter = Some(v.clone());
+                i += 2;
+            }
+            "--recipe" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[split-doctor] ERROR: Missing path after --recipe");
+                    return 1;
+                };
+                recipe_ovr = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--game-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[split-doctor] ERROR: Missing path after --game-dir");
+                    return 1;
+                };
+                game_dir_ovr = Some(PathBuf::from(v));
+                i += 2;
+            }
+            other => {
+                eprintln!("[split-doctor] ERROR: Unknown argument: {other}");
+                return 1;
+            }
+        }
+    }
+
     let report = collect_system_report();
+    let data_root = base_dir();
+    let state_dir = state_dir_ovr.unwrap_or_else(|| data_root.clone());
+
+    if diff_mode {
+        match run_diff_last_update_with_report(
+            &state_dir,
+            &data_root,
+            &report,
+            slug_filter.as_deref(),
+            recipe_ovr.as_deref(),
+            game_dir_ovr.as_deref(),
+            !no_save,
+        ) {
+            Ok(diff) => {
+                if json_mode {
+                    match serde_json::to_string_pretty(&diff) {
+                        Ok(s) => println!("{s}"),
+                        Err(e) => {
+                            eprintln!("[split-doctor] JSON serialization error: {e}");
+                            return 1;
+                        }
+                    }
+                } else if !diff.baseline_existed {
+                    println!(
+                        "[split-doctor] No previous snapshot found; saved baseline -> {}",
+                        diff.baseline_path
+                    );
+                    for p in &diff.plan_drifts {
+                        println!(
+                            "  PLAN DRIFT [{}]: host={:?} recipe_changed={} build_mismatch={}",
+                            p.slug, p.host_changes, p.recipe_changed, p.build_mismatch
+                        );
+                    }
+                } else if !diff.has_changes {
+                    println!(
+                        "[split-doctor] No system or game-plan changes since {}.",
+                        diff.baseline_captured_at.as_deref().unwrap_or("last snapshot")
+                    );
+                } else {
+                    println!(
+                        "[split-doctor] Changes since {}:",
+                        diff.baseline_captured_at.as_deref().unwrap_or("last snapshot")
+                    );
+                    for c in &diff.system_changes {
+                        let tag = if c.regression { " [REGRESSION]" } else { "" };
+                        println!("  {}{}: {} -> {}", c.field, tag, c.before, c.after);
+                    }
+                    for issue in &diff.new_known_issues {
+                        println!("  NEW ISSUE [{}]: {} {}", issue.id, issue.message, issue.suggested_action);
+                    }
+                    for issue in &diff.resolved_known_issues {
+                        println!("  RESOLVED ISSUE [{}]: {}", issue.id, issue.message);
+                    }
+                    for w in &diff.new_warnings {
+                        println!("  NEW WARN: {w}");
+                    }
+                    for p in &diff.plan_drifts {
+                        println!(
+                            "  PLAN DRIFT [{}]: host={:?} recipe_changed={} build_mismatch={}",
+                            p.slug, p.host_changes, p.recipe_changed, p.build_mismatch
+                        );
+                        for bw in &p.build_warnings {
+                            println!("    WARN: {bw}");
+                        }
+                    }
+                }
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("[split-doctor] ERROR: {e}");
+                return 1;
+            }
+        }
+    }
+
+    if !no_save {
+        let snap_path = state_dir.join(DOCTOR_SNAPSHOT_FILE);
+        if !snap_path.exists()
+            && let Ok(ts) = Timestamp::now_utc()
+        {
+            let _ = write_doctor_snapshot(&snap_path, &report, ts.as_str());
+        }
+    }
+
     if json_mode {
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{s}"),
@@ -1640,5 +2269,152 @@ mod tests {
         assert!(ovl_fail.iter().any(|w| w.contains("Unprivileged kernel overlayfs probe failed")));
         let ovl_ok = collect_warnings_inner(&mk_ctx(&cfg, &base, &game_dir, &profs, true), Some(true));
         assert!(ovl_ok.iter().all(|w| !w.contains("overlayfs")));
+    }
+
+    fn mk_sample_doctor_report(gamescope: &str, ntsync: bool) -> SystemDoctorReport {
+        let rules = parse_known_issues_toml(DEFAULT_KNOWN_ISSUES_TOML).unwrap();
+        let known_issues = match_known_issues(Some(gamescope), &rules);
+        let warnings = collect_version_warnings(Some("1.18.0"), Some("0.12.0"), Some(false), &known_issues);
+        SystemDoctorReport {
+            kernel_version: "7.2.0-test".to_string(),
+            userns: true,
+            pivot_root: true,
+            empty_mntns_supported: true,
+            bwrap_version: Some("0.12.0".to_string()),
+            bwrap_is_setuid: Some(false),
+            bwrap_has_openat2: true,
+            overlayfs_tmpfs_userxattr_probe: true,
+            overlayfs_safe_opts: OVERLAYFS_SAFE_OPTS.to_string(),
+            fuse_overlayfs: true,
+            fuse_overlayfs_version: Some("1.18.0".to_string()),
+            umu_version: Some("1.4.4".to_string()),
+            landlock_abi: Some(10),
+            reflink_supported: true,
+            uinput: true,
+            pasta_version: Some("2026_12_23.4f22a85".to_string()),
+            netns: true,
+            systemd_version: Some(257),
+            cgroup_v2: true,
+            gamescope_version: Some(gamescope.to_string()),
+            libei_ok: true,
+            ntsync,
+            vram_total_mb: Some(16384),
+            vram_used_mb: Some(1024),
+            known_issues,
+            warnings,
+        }
+    }
+
+    #[test]
+    fn doctor_diff_last_update_detects_regressions_and_plan_build_drift() {
+        let td = tempdir().unwrap();
+        let state_dir = td.path().join("state");
+        let data_root = td.path().join("data");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+
+        let prev_report = mk_sample_doctor_report("3.17.2", true);
+        let first = run_diff_last_update_with_report(
+            &state_dir,
+            &data_root,
+            &prev_report,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(!first.baseline_existed);
+        assert!(state_dir.join(DOCTOR_SNAPSHOT_FILE).is_file());
+
+        // Set up an existing plan.lock + recipe + updated Steam build to test plan drift detection.
+        let slug = "demo-diff";
+        let plan_dir = data_root.join(PLANS_DIR_NAME).join(slug);
+        let handler_dir = data_root.join("handlers").join(slug);
+        let steamapps = td.path().join("steamapps");
+        let game_dir = steamapps.join("common/DemoDiff");
+        fs::create_dir_all(&plan_dir).unwrap();
+        fs::create_dir_all(&handler_dir).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("Demo.exe"), b"new-binary-after-update").unwrap();
+        fs::write(
+            steamapps.join("appmanifest_480.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"480\"\n\t\"buildid\"\t\t\"20000000\"\n}\n",
+        )
+        .unwrap();
+
+        let recipe_path = handler_dir.join("recipe.toml");
+        fs::write(
+            &recipe_path,
+            r#"
+schema = "splitgames.recipe/v2"
+[meta]
+slug = "demo-diff"
+name = "Demo Diff"
+version = "1.0.0"
+min_players = 2
+max_players = 4
+[match]
+steam_appid = 480
+tested_build_ids = ["10000000"]
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "lan"
+[launch]
+exe = "Demo.exe"
+runner = "umu"
+umu_gameid = "480"
+umu_store = "steam"
+ready_when = "gamescope_ready_fd"
+"#,
+        )
+        .unwrap();
+
+        let plan = crate::handler_plan::compile_plan(
+            &recipe_path,
+            &crate::handler_plan::PlanOptions {
+                state_dir: Some(plan_dir.clone()),
+                ..Default::default()
+            },
+            &prev_report,
+        )
+        .unwrap();
+        let plan_json = serde_json::to_vec_pretty(&plan).unwrap();
+        fs::write(plan_dir.join(PLAN_LOCK_FILE), plan_json).unwrap();
+
+        // Simulate system update regressing gamescope 3.17.2 -> 3.17.0 and losing ntsync.
+        let curr_report = mk_sample_doctor_report("3.17.0", false);
+        let diff = run_diff_last_update_with_report(
+            &state_dir,
+            &data_root,
+            &curr_report,
+            Some(slug),
+            Some(&recipe_path),
+            Some(&game_dir),
+            true,
+        )
+        .unwrap();
+        assert!(diff.baseline_existed);
+        assert!(diff.has_changes);
+        assert!(
+            diff.system_changes
+                .iter()
+                .any(|c| c.field == "gamescope_version" && c.regression)
+        );
+        assert!(
+            diff.system_changes
+                .iter()
+                .any(|c| c.field == "ntsync" && c.regression)
+        );
+        assert!(!diff.new_known_issues.is_empty());
+        assert_eq!(diff.plan_drifts.len(), 1);
+        assert!(diff.plan_drifts[0].build_mismatch);
+        assert!(
+            diff.plan_drifts[0]
+                .host_changes
+                .iter()
+                .any(|h| h.contains("ntsync_available"))
+        );
     }
 }

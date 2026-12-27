@@ -48,11 +48,13 @@ pub use validate::{
     validate_profiles,
 };
 pub mod backup;
+pub mod build_guard;
 pub mod input_filter;
 pub mod mangohud;
 pub mod ns;
 pub mod pipewire_cfg;
 pub mod provider;
+pub mod recipe_matrix;
 pub mod sandbox;
 pub mod save_guard;
 pub mod sigpatch;

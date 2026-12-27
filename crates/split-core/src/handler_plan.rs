@@ -31,6 +31,7 @@ use split_handler_spec::{
 
 use crate::archive::{ensure_no_symlink_components, safe_join, validate_rel_path};
 use crate::backup::{export_snapshot_archive, read_snapshot_archive};
+use crate::build_guard::evaluate_build_match;
 use crate::config_patch::{
     ConfigPatchOp, ParsedConfigDoc, apply_config_ops, normalize_value_for_format,
 };
@@ -222,12 +223,16 @@ pub struct PlanOptions {
     pub players: u8,
     pub tile_width: u32,
     pub tile_height: u32,
+    pub seat_tiles: Vec<(u32, u32)>,
     pub roots: RootPaths,
     pub options: BTreeMap<String, String>,
     pub state_dir: Option<PathBuf>,
     pub legacy_netns_opt_in: bool,
     pub profiles: Vec<String>,
     pub provider_availability: Option<ProviderAvailability>,
+    pub build_id: Option<String>,
+    pub strict_build_match: bool,
+    pub skip_build_check: bool,
 }
 
 impl Default for PlanOptions {
@@ -236,12 +241,16 @@ impl Default for PlanOptions {
             players: 2,
             tile_width: 960,
             tile_height: 1080,
+            seat_tiles: Vec::new(),
             roots: RootPaths::default(),
             options: BTreeMap::new(),
             state_dir: None,
             legacy_netns_opt_in: false,
             profiles: Vec::new(),
             provider_availability: None,
+            build_id: None,
+            strict_build_match: false,
+            skip_build_check: false,
         }
     }
 }
@@ -896,6 +905,17 @@ pub fn compile_plan_with_registry(
         ));
     }
 
+    if !opts.skip_build_check {
+        let build_rep = evaluate_build_match(
+            &recipe,
+            opts.roots.game.as_deref(),
+            opts.build_id.as_deref(),
+            None,
+            opts.strict_build_match,
+        )?;
+        warnings.extend(build_rep.warnings);
+    }
+
     let state_dir = match &opts.state_dir {
         Some(p) => p.clone(),
         None => plan_dir_for(&recipe.meta.slug)?,
@@ -934,6 +954,11 @@ pub fn compile_plan_with_registry(
         .map(|l| format!("{:?}:{}", l.kind, l.id))
         .collect();
     for seat in 0..opts.players {
+        let (seat_tile_w, seat_tile_h) = opts
+            .seat_tiles
+            .get(usize::from(seat))
+            .copied()
+            .unwrap_or((opts.tile_width, opts.tile_height));
         let ip = format!("10.200.0.{}", u16::from(seat) + 1);
         let mut launch_args = Vec::with_capacity(recipe.launch.args.len());
         for arg in &recipe.launch.args {
@@ -941,8 +966,8 @@ pub fn compile_plan_with_registry(
                 arg,
                 seat,
                 opts.players,
-                opts.tile_width,
-                opts.tile_height,
+                seat_tile_w,
+                seat_tile_h,
                 &ip,
                 &opt_vals,
             )?);
@@ -955,8 +980,8 @@ pub fn compile_plan_with_registry(
                     v,
                     seat,
                     opts.players,
-                    opts.tile_width,
-                    opts.tile_height,
+                    seat_tile_w,
+                    seat_tile_h,
                     &ip,
                     &opt_vals,
                 )?,
@@ -1003,14 +1028,14 @@ pub fn compile_plan_with_registry(
         };
         seats.push(SeatPlan {
             seat,
-            tile_width: opts.tile_width,
-            tile_height: opts.tile_height,
+            tile_width: seat_tile_w,
+            tile_height: seat_tile_h,
             bwrap_args,
             gamescope_args: vec![
                 "-W".to_string(),
-                opts.tile_width.to_string(),
+                seat_tile_w.to_string(),
                 "-H".to_string(),
-                opts.tile_height.to_string(),
+                seat_tile_h.to_string(),
             ],
             netns,
             env,
@@ -1965,6 +1990,20 @@ fn cli_plan(args: &[String], json_mode: bool) -> i32 {
                 opts.legacy_netns_opt_in = true;
                 i += 1;
             }
+            "--strict-build" => {
+                opts.strict_build_match = true;
+                i += 1;
+            }
+            "--build-id" => {
+                let Some(val) = args.get(i + 1) else {
+                    return emit_err(
+                        &PlanError::new(ErrorCode::SchemaInvalid, "parse_args", "Missing value for --build-id", None),
+                        json_mode,
+                    );
+                };
+                opts.build_id = Some(val.clone());
+                i += 2;
+            }
             "--profile" => {
                 let Some(val) = args.get(i + 1) else {
                     return emit_err(
@@ -2090,7 +2129,7 @@ fn cli_plan(args: &[String], json_mode: bool) -> i32 {
             &PlanError::new(
                 ErrorCode::SchemaInvalid,
                 "parse_args",
-                "Usage: split-handler plan <recipe.toml> [--players N] [--tile WxH] [--out plan.lock] [--state-dir DIR] [--root k=v] [--opt k=v] [--profile NAME] [--legacy-netns] [--json]",
+                "Usage: split-handler plan <recipe.toml> [--players N] [--tile WxH] [--out plan.lock] [--state-dir DIR] [--root k=v] [--opt k=v] [--profile NAME] [--legacy-netns] [--build-id ID] [--strict-build] [--json]",
                 None,
             ),
             json_mode,
@@ -3430,5 +3469,78 @@ on_mismatch = "abort"
         .expect_err("SHA mismatch must abort");
         assert_eq!(err.envelope.code, ErrorCode::AobMismatch);
         assert_eq!(err.exit_code(), 13);
+    }
+
+    #[test]
+    fn compile_plan_enforces_tested_build_ids_and_exe_sha256() {
+        let td = tempdir().unwrap();
+        let state_dir = td.path().join("state");
+        let steamapps = td.path().join("steamapps");
+        let game = steamapps.join("common/Demo");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("Demo.exe"), b"exe-v2-after-update").unwrap();
+        fs::write(
+            steamapps.join("appmanifest_123456.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"123456\"\n\t\"buildid\"\t\t\"999999\"\n}\n",
+        )
+        .unwrap();
+
+        let rp = td.path().join("recipe_build.toml");
+        let expected_sha = sha256_hex(b"exe-v1");
+        fs::write(
+            &rp,
+            sample_recipe(&format!(
+                r#"
+[match]
+steam_appid = 123456
+tested_build_ids = ["100001"]
+exe_sha256 = ["{expected_sha}"]
+"#
+            )),
+        )
+        .unwrap();
+
+        let warn_plan = compile_plan(
+            &rp,
+            &PlanOptions {
+                roots: RootPaths {
+                    game: Some(game.clone()),
+                    ..RootPaths::default()
+                },
+                state_dir: Some(state_dir.clone()),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect("non-strict compile_plan warns on build mismatch");
+        assert!(
+            warn_plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("999999") && w.contains("tested_build_ids"))
+        );
+        assert!(
+            warn_plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("exe_sha256"))
+        );
+
+        let strict_err = compile_plan(
+            &rp,
+            &PlanOptions {
+                roots: RootPaths {
+                    game: Some(game),
+                    ..RootPaths::default()
+                },
+                state_dir: Some(state_dir),
+                strict_build_match: true,
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect_err("strict compile_plan must fail with E_BUILD_MISMATCH");
+        assert_eq!(strict_err.envelope.code, ErrorCode::BuildMismatch);
+        assert_eq!(strict_err.exit_code(), 11);
     }
 }
