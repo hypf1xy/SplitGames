@@ -438,7 +438,7 @@ fn looks_like_utf16(raw: &[u8]) -> Option<TextEncoding> {
     }
 }
 
-fn decode_text_bytes(raw: &[u8], hint: Option<TextEncoding>) -> Result<(String, TextEncoding), String> {
+pub(crate) fn decode_text_bytes(raw: &[u8], hint: Option<TextEncoding>) -> Result<(String, TextEncoding), String> {
     if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return Ok((String::from_utf8_lossy(rest).into_owned(), TextEncoding::Utf8Bom));
     }
@@ -468,7 +468,7 @@ fn decode_text_bytes(raw: &[u8], hint: Option<TextEncoding>) -> Result<(String, 
     Ok((String::from_utf8_lossy(raw).into_owned(), TextEncoding::Utf8))
 }
 
-fn encode_text(text: &str, enc: TextEncoding) -> Vec<u8> {
+pub(crate) fn encode_text(text: &str, enc: TextEncoding) -> Vec<u8> {
     match enc {
         TextEncoding::Utf8 => text.as_bytes().to_vec(),
         TextEncoding::Utf8Bom => {
@@ -595,7 +595,7 @@ fn copy_regular_capped(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), Str
     Ok(())
 }
 
-fn is_valid_xml_attr_name(name: &str) -> bool {
+pub(crate) fn is_valid_xml_attr_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -864,7 +864,7 @@ fn collect_attrs(bs: &BytesStart<'_>) -> Result<Vec<(String, String)>, String> {
     Ok(attrs)
 }
 
-fn contains_dtd_or_entity(xml: &str) -> bool {
+pub(crate) fn contains_dtd_or_entity(xml: &str) -> bool {
     let low = xml.to_ascii_lowercase();
     let mut rest = low.as_str();
     while let Some(pos) = rest.find("<!") {

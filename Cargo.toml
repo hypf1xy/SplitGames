@@ -60,6 +60,7 @@ evdev = "0.13.2"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 schemars = { version = "1.2.3", features = ["semver1"] }
 toml = "1.2.3"
+toml_edit = "0.25.22"
 semver = { version = "1.0.28", features = ["serde"] }
 time = { version = "0.3.55", features = ["parsing", "formatting"] }
 split-core = { path = "crates/split-core" }

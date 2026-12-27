@@ -206,6 +206,7 @@ fn sample_plan_lock_round_trips() {
             },
         ],
         config_diffs: vec![],
+        patches: vec![],
         warnings: vec![],
     };
     let json = serde_json::to_string_pretty(&plan).expect("serialize plan");
@@ -323,4 +324,25 @@ layers = [{layers}]
         CapabilityTier::Tier3
     );
     assert_eq!(minimal("none", false, true, ""), CapabilityTier::Legacy);
+}
+
+#[test]
+fn validates_aob_patterns_and_rfc6901_pointers() {
+    let bad_ptr = format!(
+        "{LETHAL_COMPANY_RECIPE}\n[[config]]\nroot = \"windata\"\nfile = \"cfg.json\"\nformat = \"json\"\n[config.set]\n\"/bad~2key\" = 1\n"
+    );
+    let err_ptr = parse_recipe_toml(&bad_ptr).unwrap_err();
+    assert_eq!(err_ptr.code(), ErrorCode::SchemaInvalid);
+
+    let bad_aob = format!(
+        "{LETHAL_COMPANY_RECIPE}\n[[patches]]\nkind = \"aob\"\nfile = \"game.exe\"\npattern = \"?? ??\"\nreplace_at = 0\nreplace_bytes = \"90\"\n"
+    );
+    let err_aob = parse_recipe_toml(&bad_aob).unwrap_err();
+    assert_eq!(err_aob.code(), ErrorCode::AobMismatch);
+    assert_eq!(err_aob.code().exit_code(), 13);
+
+    let ok_aob = format!(
+        "{LETHAL_COMPANY_RECIPE}\n[[patches]]\nkind = \"aob\"\nfile = \"game.exe\"\npattern = \"48 8B 4? ?? 74 10\"\nreplace_at = 4\nreplace_bytes = \"EB\"\n"
+    );
+    assert!(parse_recipe_toml(&ok_aob).is_ok());
 }

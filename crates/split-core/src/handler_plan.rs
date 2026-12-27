@@ -23,19 +23,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use split_handler_spec::{
     CliErrorEnvelope, ConfigDiffAction, ConfigFormat, ConfigKeyDiff, ConfigMergeMode, ConfigRoot,
-    ErrorCode, HostSummary, MixinRegistry, OptionType, PLAN_LOCK_SCHEMA, PlanLock, RecipeV2,
-    SeatPlan, SpecError, Timestamp, VfsStrategy, parse_plan_lock_json, resolve_recipe_toml,
-    suggest_closest, validate_plan_lock, validate_safe_rel_path,
+    ErrorCode, HostSummary, MixinRegistry, OptionType, PLAN_LOCK_SCHEMA, PatchKind, PatchOp,
+    PlannedPatch, PlanLock, RecipeV2, SeatPlan, SpecError, Timestamp, VfsStrategy,
+    parse_plan_lock_json, resolve_recipe_toml, suggest_closest, validate_plan_lock,
+    validate_safe_rel_path,
 };
 
 use crate::archive::{ensure_no_symlink_components, safe_join, validate_rel_path};
 use crate::backup::{export_snapshot_archive, read_snapshot_archive};
-use crate::emu_cfg::OrderedIni;
+use crate::config_patch::{
+    ConfigPatchOp, ParsedConfigDoc, apply_config_ops, normalize_value_for_format,
+};
 use crate::provider::{
     NetIsolationBackend, ProviderAvailability, derive_seat_identity, plan_provider, strategy_id,
 };
 use crate::run::doctor::{SystemDoctorReport, collect_system_report};
 use crate::sha256::sha256_hex;
+use crate::sigpatch::{apply_aob_patches_to_bytes, plan_aob_patch, read_target_regular};
 use crate::sysutil::{base_dir, valid_slug, write_atomic};
 
 pub const PLANS_DIR_NAME: &str = "plans";
@@ -104,14 +108,36 @@ pub struct RootPaths {
 }
 
 impl RootPaths {
-    fn read_root(&self, root: ConfigRoot) -> Option<&Path> {
+    fn read_candidates(&self, root: ConfigRoot) -> Vec<&Path> {
         match root {
             // Read generated layer first when present; fall back to read-only game dir.
-            ConfigRoot::Game => self.generated.as_deref().or(self.game.as_deref()),
-            ConfigRoot::Windata => self.windata.as_deref(),
-            ConfigRoot::Home => self.home.as_deref(),
-            ConfigRoot::Prefix => self.prefix.as_deref(),
+            ConfigRoot::Game => [self.generated.as_deref(), self.game.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            ConfigRoot::Windata => self.windata.as_deref().into_iter().collect(),
+            ConfigRoot::Home => self.home.as_deref().into_iter().collect(),
+            ConfigRoot::Prefix => self.prefix.as_deref().into_iter().collect(),
         }
+    }
+
+    fn resolve_read_file(&self, root: ConfigRoot, rel: &str) -> Result<Option<PathBuf>, String> {
+        let rel_path = validate_rel_path(rel)?;
+        for root_dir in self.read_candidates(root) {
+            ensure_no_symlink_components(root_dir, &rel_path)?;
+            let full = safe_join(root_dir, rel)?;
+            match fs::symlink_metadata(&full) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return Err(format!("Refusing non-regular file: {}", full.display()));
+                    }
+                    return Ok(Some(full));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("stat {}: {e}", full.display())),
+            }
+        }
+        Ok(None)
     }
 
     fn write_root(&self, root: ConfigRoot) -> Result<&Path, String> {
@@ -353,19 +379,10 @@ fn read_regular_capped(path: &Path, max_bytes: u64, stage: &str) -> Result<Vec<u
     Ok(buf)
 }
 
-fn read_text_if_regular(root: &Path, rel: &str) -> Result<Option<String>, String> {
-    let rel_path = validate_rel_path(rel)?;
-    ensure_no_symlink_components(root, &rel_path)?;
-    let full = safe_join(root, rel)?;
-    match fs::symlink_metadata(&full) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(format!("Refusing non-regular config file: {}", full.display()));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("stat {}: {e}", full.display())),
-    }
+fn read_bytes_if_regular(roots: &RootPaths, root: ConfigRoot, rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(full) = roots.resolve_read_file(root, rel)? else {
+        return Ok(None);
+    };
     let f = fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
@@ -378,9 +395,7 @@ fn read_text_if_regular(root: &Path, rel: &str) -> Result<Option<String>, String
     if buf.len() as u64 > MAX_CONFIG_BYTES {
         return Err(format!("Config file exceeds 16 MiB cap: {}", full.display()));
     }
-    let text = String::from_utf8(buf)
-        .map_err(|e| format!("Config file is not valid UTF-8 ({}): {e}", full.display()))?;
-    Ok(Some(text))
+    Ok(Some(buf))
 }
 
 fn root_name(root: ConfigRoot) -> &'static str {
@@ -413,139 +428,6 @@ fn archive_rel_for(root: ConfigRoot, file: &str) -> String {
 fn value_hash(val: &Value) -> String {
     let canonical = serde_json::to_string(val).unwrap_or_else(|_| "null".to_string());
     sha256_hex(canonical.as_bytes())
-}
-
-fn value_to_ini_string(val: &Value) -> String {
-    match val {
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-fn split_ini_key(key: &str) -> (&str, &str) {
-    if let Some((sec, k)) = key.split_once('.') {
-        (sec.trim(), k.trim())
-    } else if let Some((sec, k)) = key.split_once('/') {
-        (sec.trim(), k.trim())
-    } else {
-        ("", key.trim())
-    }
-}
-
-fn ini_get_value(ini: &OrderedIni, key: &str) -> Option<Value> {
-    let (sec, k) = split_ini_key(key);
-    let entries = if sec.is_empty() {
-        &ini.preamble
-    } else {
-        let (_, kvs) = ini.sections.iter().find(|(s, _)| s == sec)?;
-        kvs
-    };
-    for ent in entries {
-        if let crate::emu_cfg::IniEntry::Kv(ek, ev) = ent
-            && ek == k
-        {
-            return Some(Value::String(ev.clone()));
-        }
-    }
-    None
-}
-
-fn ini_remove_key(ini: &mut OrderedIni, key: &str) {
-    let (sec, k) = split_ini_key(key);
-    let entries = if sec.is_empty() {
-        &mut ini.preamble
-    } else if let Some((_, kvs)) = ini.sections.iter_mut().find(|(s, _)| s == sec) {
-        kvs
-    } else {
-        return;
-    };
-    entries.retain(|ent| !matches!(ent, crate::emu_cfg::IniEntry::Kv(ek, _) if ek == k));
-}
-
-fn unescape_json_pointer_seg(seg: &str) -> String {
-    seg.replace("~1", "/").replace("~0", "~")
-}
-
-fn json_key_segments(key: &str) -> Vec<String> {
-    if let Some(rest) = key.strip_prefix('/') {
-        if rest.is_empty() {
-            return Vec::new();
-        }
-        rest.split('/').map(unescape_json_pointer_seg).collect()
-    } else {
-        vec![key.to_string()]
-    }
-}
-
-fn json_get_value(root: &Value, key: &str) -> Option<Value> {
-    let segs = json_key_segments(key);
-    let mut cur = root;
-    for seg in segs {
-        match cur {
-            Value::Object(map) => cur = map.get(&seg)?,
-            Value::Array(arr) => {
-                let idx: usize = seg.parse().ok()?;
-                cur = arr.get(idx)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(cur.clone())
-}
-
-fn json_set_value(root: &mut Value, key: &str, value: Value) -> Result<(), String> {
-    let segs = json_key_segments(key);
-    if segs.is_empty() {
-        *root = value;
-        return Ok(());
-    }
-    if !root.is_object() {
-        *root = Value::Object(serde_json::Map::new());
-    }
-    let mut cur = root;
-    for seg in &segs[..segs.len() - 1] {
-        let obj = cur
-            .as_object_mut()
-            .ok_or_else(|| format!("JSON parent segment {seg:?} is not an object"))?;
-        cur = obj
-            .entry(seg.clone())
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if !cur.is_object() {
-            return Err(format!("JSON path conflict at {seg:?} (expected object)"));
-        }
-    }
-    let last = &segs[segs.len() - 1];
-    let obj = cur
-        .as_object_mut()
-        .ok_or_else(|| format!("JSON target parent for {key:?} is not an object"))?;
-    obj.insert(last.clone(), value);
-    Ok(())
-}
-
-fn json_remove_value(root: &mut Value, key: &str) {
-    let segs = json_key_segments(key);
-    if segs.is_empty() {
-        return;
-    }
-    let mut cur = root;
-    for seg in &segs[..segs.len() - 1] {
-        match cur {
-            Value::Object(map) => {
-                if let Some(next) = map.get_mut(seg) {
-                    cur = next;
-                } else {
-                    return;
-                }
-            }
-            _ => return,
-        }
-    }
-    if let Value::Object(map) = cur {
-        map.remove(&segs[segs.len() - 1]);
-    }
 }
 
 fn load_owned_state(state_dir: &Path, slug: &str) -> Result<OwnedState, PlanError> {
@@ -776,61 +658,41 @@ fn plan_config_diffs(
     for cfg in &recipe.config {
         validate_safe_rel_path("config[].file", &cfg.file)
             .map_err(|e| PlanError::from_spec("plan_config", &e))?;
-        let existing_text = if let Some(root_dir) = roots.read_root(cfg.root) {
-            read_text_if_regular(root_dir, &cfg.file).map_err(|e| {
-                PlanError::new(ErrorCode::SchemaInvalid, "plan_config", e, None)
-            })?
-        } else {
-            None
+        let existing_bytes = read_bytes_if_regular(roots, cfg.root, &cfg.file).map_err(|e| {
+            PlanError::new(ErrorCode::SchemaInvalid, "plan_config", e, None)
+        })?;
+
+        let parsed_doc = match existing_bytes.as_deref() {
+            Some(bytes) if !bytes.is_empty() => {
+                Some(ParsedConfigDoc::parse(cfg.format, bytes).map_err(|e| {
+                    PlanError::new(
+                        ErrorCode::SchemaInvalid,
+                        "plan_config",
+                        format!("Failed to parse {:?} file '{}': {e}", cfg.format, cfg.file),
+                        None,
+                    )
+                })?)
+            }
+            _ => None,
         };
 
-        let parsed_ini: Option<OrderedIni>;
-        let parsed_json: Option<Value>;
-        match cfg.format {
-            ConfigFormat::Ini => {
-                parsed_ini = existing_text.as_deref().map(OrderedIni::parse);
-                parsed_json = None;
-            }
-            ConfigFormat::Json => {
-                parsed_ini = None;
-                parsed_json = match existing_text.as_deref() {
-                    Some(t) if !t.trim().is_empty() => {
-                        let v: Value = serde_json::from_str(t).map_err(|e| {
-                            PlanError::new(
-                                ErrorCode::SchemaInvalid,
-                                "plan_config",
-                                format!("Invalid JSON in {}: {e}", cfg.file),
-                                None,
-                            )
-                        })?;
-                        Some(v)
-                    }
-                    _ => None,
-                };
-            }
-            other => {
-                warnings.push(format!(
-                    "Config format {other:?} for '{}' is planned for full AST support in P1-05; skipped in P1-02.",
-                    cfg.file
-                ));
-                continue;
-            }
-        }
-
-        let lookup = |key: &str| -> Option<Value> {
-            match cfg.format {
-                ConfigFormat::Ini => parsed_ini.as_ref().and_then(|ini| ini_get_value(ini, key)),
-                ConfigFormat::Json => parsed_json.as_ref().and_then(|v| json_get_value(v, key)),
-                _ => None,
+        let lookup = |key: &str| -> Result<Option<Value>, PlanError> {
+            match parsed_doc.as_ref() {
+                Some(doc) => doc.get(key).map_err(|e| {
+                    PlanError::new(
+                        ErrorCode::SchemaInvalid,
+                        "plan_config",
+                        format!("Invalid key {key:?} for '{}': {e}", cfg.file),
+                        None,
+                    )
+                }),
+                None => Ok(None),
             }
         };
 
         for (k, raw_v) in &cfg.set {
-            let desired = match cfg.format {
-                ConfigFormat::Ini => Value::String(value_to_ini_string(raw_v)),
-                _ => raw_v.clone(),
-            };
-            let current = lookup(k);
+            let desired = normalize_value_for_format(cfg.format, raw_v);
+            let current = lookup(k)?;
             let state_key = owned_key_id(cfg.root, &cfg.file, k);
             let last_hash = state.keys.get(&state_key).map(String::as_str);
             let (action, applied_hash) =
@@ -846,6 +708,7 @@ fn plan_config_diffs(
                 seat: 0,
                 root: cfg.root,
                 file: cfg.file.clone(),
+                format: Some(cfg.format),
                 key: k.clone(),
                 action,
                 before: current,
@@ -859,7 +722,7 @@ fn plan_config_diffs(
         }
 
         for op in &cfg.ops {
-            let current = lookup(&op.path);
+            let current = lookup(&op.path)?;
             let state_key = owned_key_id(cfg.root, &cfg.file, &op.path);
             let last_hash = state.keys.get(&state_key).map(String::as_str);
             if op.remove {
@@ -878,6 +741,7 @@ fn plan_config_diffs(
                         seat: 0,
                         root: cfg.root,
                         file: cfg.file.clone(),
+                        format: Some(cfg.format),
                         key: op.path.clone(),
                         action,
                         before: current,
@@ -887,10 +751,7 @@ fn plan_config_diffs(
                 }
             } else {
                 let raw_v = op.value.clone().unwrap_or(Value::Null);
-                let desired = match cfg.format {
-                    ConfigFormat::Ini => Value::String(value_to_ini_string(&raw_v)),
-                    _ => raw_v,
-                };
+                let desired = normalize_value_for_format(cfg.format, &raw_v);
                 let (action, applied_hash) =
                     decide_3way_set(cfg.merge, current.as_ref(), &desired, last_hash);
                 if action == ConfigDiffAction::PreserveUser {
@@ -905,6 +766,7 @@ fn plan_config_diffs(
                     seat: 0,
                     root: cfg.root,
                     file: cfg.file.clone(),
+                    format: Some(cfg.format),
                     key: op.path.clone(),
                     action,
                     before: current,
@@ -919,6 +781,70 @@ fn plan_config_diffs(
         }
     }
     Ok(diffs)
+}
+
+fn plan_recipe_patches(
+    recipe: &RecipeV2,
+    roots: &RootPaths,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<PlannedPatch>, PlanError> {
+    let mut planned = Vec::new();
+    for patch in &recipe.patches {
+        validate_safe_rel_path("patches[].file", &patch.file)
+            .map_err(|e| PlanError::from_spec("plan_patches", &e))?;
+        if roots.read_candidates(ConfigRoot::Game).is_empty() {
+            planned.push(PlannedPatch {
+                file: patch.file.clone(),
+                pattern: patch.pattern.clone(),
+                replace_at: patch.replace_at,
+                replace_bytes: patch.replace_bytes.clone(),
+                expected_matches: patch.expected_matches,
+                target_sha256: patch.target_sha256.clone(),
+                actual_sha256: None,
+                on_mismatch: patch.on_mismatch,
+                status: split_handler_spec::PatchPlanStatus::Skipped,
+                match_offsets: Vec::new(),
+            });
+            warnings.push(format!(
+                "AOB patch for '{}' deferred: no game root supplied during plan.",
+                patch.file
+            ));
+            continue;
+        }
+        let full_path = roots.resolve_read_file(ConfigRoot::Game, &patch.file).map_err(|e| {
+            PlanError::new(ErrorCode::CapabilityDenied, "plan_patches", e, None)
+        })?;
+        let Some(full_path) = full_path else {
+            planned.push(PlannedPatch {
+                file: patch.file.clone(),
+                pattern: patch.pattern.clone(),
+                replace_at: patch.replace_at,
+                replace_bytes: patch.replace_bytes.clone(),
+                expected_matches: patch.expected_matches,
+                target_sha256: patch.target_sha256.clone(),
+                actual_sha256: None,
+                on_mismatch: patch.on_mismatch,
+                status: split_handler_spec::PatchPlanStatus::Skipped,
+                match_offsets: Vec::new(),
+            });
+            warnings.push(format!(
+                "AOB patch target '{}' not found under game root.",
+                patch.file
+            ));
+            continue;
+        };
+        let data = read_target_regular(&full_path).map_err(|e| {
+            PlanError::new(ErrorCode::AobMismatch, "plan_patches", e.to_string(), None)
+        })?;
+        let (p, warn) = plan_aob_patch(&data, patch).map_err(|e| {
+            PlanError::new(e.code(), "plan_patches", e.to_string(), None)
+        })?;
+        if let Some(w) = warn {
+            warnings.push(w);
+        }
+        planned.push(p);
+    }
+    Ok(planned)
 }
 
 /// Compiles a deterministic `plan.lock` without modifying any game or config file.
@@ -1094,6 +1020,7 @@ pub fn compile_plan_with_registry(
     }
 
     let config_diffs = plan_config_diffs(&recipe, &opts.roots, &state, &mut warnings)?;
+    let patches = plan_recipe_patches(&recipe, &opts.roots, &mut warnings)?;
     let generated_at = Timestamp::now_utc().map_err(|e| {
         PlanError::new(ErrorCode::SchemaInvalid, "compile_plan", e, None)
     })?;
@@ -1112,6 +1039,7 @@ pub fn compile_plan_with_registry(
         host,
         seats,
         config_diffs,
+        patches,
         warnings,
     };
     validate_plan_lock(&plan).map_err(|e| PlanError::from_spec("validate_plan", &e))?;
@@ -1443,8 +1371,20 @@ fn infer_format(file: &str) -> Option<ConfigFormat> {
     let lower = file.to_ascii_lowercase();
     if lower.ends_with(".json") {
         Some(ConfigFormat::Json)
-    } else if lower.ends_with(".ini") || lower.ends_with(".cfg") {
+    } else if lower.ends_with(".ini") {
         Some(ConfigFormat::Ini)
+    } else if lower.ends_with(".xml") {
+        Some(ConfigFormat::Xml)
+    } else if lower.ends_with(".toml") {
+        Some(ConfigFormat::Toml)
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        Some(ConfigFormat::Yaml)
+    } else if lower.ends_with(".vdf") {
+        Some(ConfigFormat::Vdf)
+    } else if lower.ends_with(".cfg") {
+        Some(ConfigFormat::Cfg)
+    } else if lower.ends_with(".reg") {
+        Some(ConfigFormat::Registry)
     } else {
         None
     }
@@ -1529,14 +1469,19 @@ fn apply_plan_inner(
         Vec::new();
 
     for ((rname, file), (root, diffs)) in by_file {
-        if infer_format(&file).is_none() {
-            return Err(PlanError::new(
-                ErrorCode::SchemaInvalid,
-                "apply_plan",
-                format!("Unsupported config format for apply in P1-02: {rname}/{file}"),
-                None,
-            ));
-        }
+        let fmt = diffs
+            .first()
+            .and_then(|d| d.format)
+            .or_else(|| infer_format(&file))
+            .ok_or_else(|| {
+                PlanError::new(
+                    ErrorCode::SchemaInvalid,
+                    "apply_plan",
+                    format!("Cannot determine config format for {rname}/{file}"),
+                    None,
+                )
+            })?;
+        let _ = fmt;
         validate_safe_rel_path("config_diffs[].file", &file)
             .map_err(|e| PlanError::from_spec("apply_plan", &e))?;
         let write_root = opts
@@ -1584,6 +1529,95 @@ fn apply_plan_inner(
         resolved_targets.push((root, file, dst, arc_rel, diffs));
     }
 
+    // Also resolve any planned AOB patch targets before creating the pre-apply snapshot.
+    let mut patch_groups: BTreeMap<String, Vec<PatchOp>> = BTreeMap::new();
+    for p in &plan.patches {
+        if matches!(
+            p.status,
+            split_handler_spec::PatchPlanStatus::Skipped
+                | split_handler_spec::PatchPlanStatus::AlreadyPatched
+        ) {
+            continue;
+        }
+        patch_groups
+            .entry(p.file.clone())
+            .or_default()
+            .push(PatchOp {
+                kind: PatchKind::Aob,
+                file: p.file.clone(),
+                pattern: p.pattern.clone(),
+                replace_at: p.replace_at,
+                replace_bytes: p.replace_bytes.clone(),
+                expected_matches: p.expected_matches,
+                target_sha256: p.target_sha256.clone(),
+                on_mismatch: p.on_mismatch,
+            });
+    }
+    let mut resolved_patches: Vec<(String, PathBuf, PathBuf, Vec<PatchOp>)> = Vec::new();
+    for (file, ops) in patch_groups {
+        validate_safe_rel_path("plan.patches[].file", &file)
+            .map_err(|e| PlanError::from_spec("apply_patch", &e))?;
+        let src = opts
+            .roots
+            .resolve_read_file(ConfigRoot::Game, &file)
+            .map_err(|e| PlanError::new(ErrorCode::CapabilityDenied, "apply_patch", e, None))?
+            .ok_or_else(|| {
+                PlanError::new(
+                    ErrorCode::AobMismatch,
+                    "apply_patch",
+                    format!("Target binary for AOB patch '{file}' not found under game/generated root"),
+                    None,
+                )
+            })?;
+        let write_root = opts
+            .roots
+            .write_root(ConfigRoot::Game)
+            .map_err(|e| PlanError::new(ErrorCode::CapabilityDenied, "apply_patch", e, None))?;
+        fs::create_dir_all(write_root).map_err(|e| {
+            PlanError::new(ErrorCode::SchemaInvalid, "apply_patch", e.to_string(), None)
+        })?;
+        let rel = validate_rel_path(&file).map_err(|e| {
+            PlanError::new(ErrorCode::SchemaInvalid, "apply_patch", e, None)
+        })?;
+        ensure_no_symlink_components(write_root, &rel).map_err(|e| {
+            PlanError::new(ErrorCode::CapabilityDenied, "apply_patch", e, None)
+        })?;
+        let dst = safe_join(write_root, &file).map_err(|e| {
+            PlanError::new(ErrorCode::CapabilityDenied, "apply_patch", e, None)
+        })?;
+        let arc_rel = archive_rel_for(ConfigRoot::Game, &file);
+        match fs::symlink_metadata(&dst) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(PlanError::new(
+                        ErrorCode::CapabilityDenied,
+                        "apply_patch",
+                        format!("Refusing non-regular patch target: {}", dst.display()),
+                        None,
+                    ));
+                }
+                if !existing_files.contains(&arc_rel) {
+                    snap_items.push((arc_rel.clone(), dst.clone()));
+                    existing_files.push(arc_rel.clone());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !created_files.contains(&arc_rel) {
+                    created_files.push(arc_rel.clone());
+                }
+            }
+            Err(e) => {
+                return Err(PlanError::new(
+                    ErrorCode::SchemaInvalid,
+                    "apply_patch",
+                    format!("stat {}: {e}", dst.display()),
+                    None,
+                ));
+            }
+        }
+        resolved_patches.push((file, src, dst, ops));
+    }
+
     if previous_state_existed {
         snap_items.push((STATE_SNAPSHOT_REL.to_string(), state_path.clone()));
     }
@@ -1629,95 +1663,53 @@ fn apply_plan_inner(
             ));
         }
 
-        let existing_text = match fs::symlink_metadata(&dst) {
-            Ok(_) => {
-                let bytes = read_regular_capped(&dst, MAX_CONFIG_BYTES, "apply_read")?;
-                Some(String::from_utf8(bytes).map_err(|e| {
-                    PlanError::new(
-                        ErrorCode::SchemaInvalid,
-                        "apply_read",
-                        format!("Config file is not valid UTF-8 ({}): {e}", dst.display()),
-                        None,
-                    )
-                })?)
-            }
-            Err(_) => None,
-        };
+        let existing_bytes = read_bytes_if_regular(&opts.roots, root, &file).map_err(|e| {
+            PlanError::new(ErrorCode::SchemaInvalid, "apply_read", e, None)
+        })?;
 
-        let rendered = match infer_format(&file) {
-            Some(ConfigFormat::Ini) => {
-                let mut ini = existing_text
-                    .as_deref()
-                    .map(OrderedIni::parse)
-                    .unwrap_or_default();
-                for d in diffs {
-                    let sk = owned_key_id(root, &file, &d.key);
-                    match d.action {
-                        ConfigDiffAction::Set => {
-                            let val = d.after.as_ref().unwrap_or(&Value::Null);
-                            let (sec, k) = split_ini_key(&d.key);
-                            ini.set(sec, k, &value_to_ini_string(val));
-                            state.keys.insert(sk, value_hash(val));
-                            keys_set += 1;
-                        }
-                        ConfigDiffAction::Remove => {
-                            ini_remove_key(&mut ini, &d.key);
-                            state.keys.remove(&sk);
-                            keys_removed += 1;
-                        }
-                        ConfigDiffAction::PreserveUser => {}
-                    }
-                }
-                ini.render()
-            }
-            Some(ConfigFormat::Json) => {
-                let mut doc = match existing_text.as_deref() {
-                    Some(t) if !t.trim().is_empty() => serde_json::from_str::<Value>(t).map_err(|e| {
-                        PlanError::new(
-                            ErrorCode::SchemaInvalid,
-                            "apply_write",
-                            format!("Invalid JSON in {}: {e}", dst.display()),
-                            None,
-                        )
-                    })?,
-                    _ => Value::Object(serde_json::Map::new()),
-                };
-                for d in diffs {
-                    let sk = owned_key_id(root, &file, &d.key);
-                    match d.action {
-                        ConfigDiffAction::Set => {
-                            let val = d.after.clone().unwrap_or(Value::Null);
-                            json_set_value(&mut doc, &d.key, val.clone()).map_err(|e| {
-                                PlanError::new(ErrorCode::SchemaInvalid, "apply_write", e, None)
-                            })?;
-                            state.keys.insert(sk, value_hash(&val));
-                            keys_set += 1;
-                        }
-                        ConfigDiffAction::Remove => {
-                            json_remove_value(&mut doc, &d.key);
-                            state.keys.remove(&sk);
-                            keys_removed += 1;
-                        }
-                        ConfigDiffAction::PreserveUser => {}
-                    }
-                }
-                let mut s = serde_json::to_string_pretty(&doc).map_err(|e| {
-                    PlanError::new(ErrorCode::SchemaInvalid, "apply_write", e.to_string(), None)
-                })?;
-                s.push('\n');
-                s
-            }
-            _ => {
-                return Err(PlanError::new(
+        let fmt = diffs
+            .first()
+            .and_then(|d| d.format)
+            .or_else(|| infer_format(&file))
+            .ok_or_else(|| {
+                PlanError::new(
                     ErrorCode::SchemaInvalid,
                     "apply_write",
-                    format!("Unsupported config format for {file}"),
+                    format!("Cannot determine config format for {file}"),
                     None,
-                ));
-            }
-        };
+                )
+            })?;
 
-        write_atomic(&dst, rendered.as_bytes(), 0o600).map_err(|e| {
+        let mut ops = Vec::with_capacity(diffs.len());
+        let mut pending_state: Vec<(String, Option<String>)> = Vec::with_capacity(diffs.len());
+        let mut set_delta = 0usize;
+        let mut rem_delta = 0usize;
+        for d in diffs {
+            let sk = owned_key_id(root, &file, &d.key);
+            match d.action {
+                ConfigDiffAction::Set => {
+                    let val = d.after.clone().unwrap_or(Value::Null);
+                    ops.push(ConfigPatchOp::Set {
+                        key: d.key.clone(),
+                        value: val.clone(),
+                    });
+                    pending_state.push((sk, Some(value_hash(&val))));
+                    set_delta += 1;
+                }
+                ConfigDiffAction::Remove => {
+                    ops.push(ConfigPatchOp::Remove { key: d.key.clone() });
+                    pending_state.push((sk, None));
+                    rem_delta += 1;
+                }
+                ConfigDiffAction::PreserveUser => {}
+            }
+        }
+
+        let rendered = apply_config_ops(fmt, existing_bytes.as_deref(), &ops).map_err(|e| {
+            PlanError::new(ErrorCode::SchemaInvalid, "apply_write", e, None)
+        })?;
+
+        write_atomic(&dst, &rendered, 0o600).map_err(|e| {
             PlanError::new(
                 ErrorCode::VfsFailed,
                 "apply_write",
@@ -1725,7 +1717,40 @@ fn apply_plan_inner(
                 None,
             )
         })?;
+        for (sk, hash_opt) in pending_state {
+            match hash_opt {
+                Some(h) => {
+                    state.keys.insert(sk, h);
+                }
+                None => {
+                    state.keys.remove(&sk);
+                }
+            }
+        }
+        keys_set += set_delta;
+        keys_removed += rem_delta;
         files_written += 1;
+    }
+
+    // Apply any planned AOB `.sigpatch` operations into the generated layer (never $GAMEDIR).
+    for (_file, src, dst, ops) in resolved_patches {
+        let data = read_target_regular(&src).map_err(|e| {
+            PlanError::new(e.code(), "apply_patch", e.to_string(), None)
+        })?;
+        let outcome = apply_aob_patches_to_bytes(&data, &ops).map_err(|e| {
+            PlanError::new(e.code(), "apply_patch", e.to_string(), None)
+        })?;
+        if outcome.changed {
+            write_atomic(&dst, &outcome.bytes, 0o644).map_err(|e| {
+                PlanError::new(
+                    ErrorCode::VfsFailed,
+                    "apply_patch",
+                    format!("Failed writing patched {}: {e}", dst.display()),
+                    None,
+                )
+            })?;
+            files_written += 1;
+        }
     }
 
     let mut state_bytes = serde_json::to_vec_pretty(&state).map_err(|e| {
@@ -3131,5 +3156,279 @@ strategy = ["split-netns"]
         assert_eq!(ok_legacy.network_provider, NetworkStrategy::SplitNetns);
         assert_eq!(ok_legacy.seats[0].netns.as_deref(), Some("split-p1"));
         assert_eq!(ok_legacy.seats[1].netns.as_deref(), Some("split-p2"));
+    }
+
+    #[test]
+    fn all_eight_config_formats_plan_apply_3way_and_rollback() {
+        let td = tempdir().unwrap();
+        let windata = td.path().join("windata");
+        let prefix = td.path().join("prefix");
+        let state_dir = td.path().join("state");
+        fs::create_dir_all(&windata).unwrap();
+        fs::create_dir_all(&prefix).unwrap();
+
+        fs::write(windata.join("a.ini"), "# keep\r\n[Video]\r\nWidth = 800\r\n").unwrap();
+        fs::write(
+            windata.join("b.xml"),
+            "<?xml version=\"1.0\"?>\n<Settings><Video w=\"800\">600</Video></Settings>\n",
+        )
+        .unwrap();
+        fs::write(windata.join("c.json"), r#"{"a/b":{"k~1":10},"keep":true}"#).unwrap();
+        fs::write(windata.join("d.toml"), "# comment\n[video]\nwidth = 800 # inline\n").unwrap();
+        fs::write(windata.join("e.yaml"), "# hdr\nvideo:\n  width: 800 # keep\n").unwrap();
+        fs::write(
+            windata.join("f.vdf"),
+            "\"Cfg\"\n{\n\t\"Name\"\t\t\"Old\"\n}\n",
+        )
+        .unwrap();
+        fs::write(windata.join("g.cfg"), "// source\ncl_fov 90\n").unwrap();
+        fs::write(
+            prefix.join("user.reg"),
+            "WINE REGISTRY Version 2\n\n[Software\\\\Demo] 1700000000\n\"Width\"=dword:00000320\n",
+        )
+        .unwrap();
+
+        let rp = td.path().join("all8.toml");
+        fs::write(
+            &rp,
+            sample_recipe(
+                r#"
+[[config]]
+root = "windata"
+file = "a.ini"
+format = "ini"
+[config.set]
+"Video.Height" = 540
+
+[[config]]
+root = "windata"
+file = "b.xml"
+format = "xml"
+[config.set]
+"/Settings/Video/@h" = 540
+
+[[config]]
+root = "windata"
+file = "c.json"
+format = "json"
+[config.set]
+"/a~1b/k~02" = 99
+
+[[config]]
+root = "windata"
+file = "d.toml"
+format = "toml"
+[config.set]
+"video.height" = 540
+
+[[config]]
+root = "windata"
+file = "e.yaml"
+format = "yaml"
+[config.set]
+"video.height" = 540
+
+[[config]]
+root = "windata"
+file = "f.vdf"
+format = "vdf"
+[config.set]
+"Cfg.LAN" = "1"
+
+[[config]]
+root = "windata"
+file = "g.cfg"
+format = "cfg"
+[config.set]
+"cl_updaterate" = 60
+
+[[config]]
+root = "prefix"
+file = "user.reg"
+format = "registry"
+[config.set]
+"Software\\Demo|Height" = 540
+"#,
+            ),
+        )
+        .unwrap();
+
+        let roots = RootPaths {
+            windata: Some(windata.clone()),
+            prefix: Some(prefix.clone()),
+            ..RootPaths::default()
+        };
+        let plan = compile_plan(
+            &rp,
+            &PlanOptions {
+                roots: roots.clone(),
+                state_dir: Some(state_dir.clone()),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect("compile all 8 formats");
+        assert_eq!(plan.config_diffs.len(), 8);
+        assert!(plan.config_diffs.iter().all(|d| d.action == ConfigDiffAction::Set));
+
+        let rep = apply_plan(
+            &plan,
+            &ApplyOptions {
+                state_dir: Some(state_dir.clone()),
+                roots: roots.clone(),
+                recipe_path: Some(rp.clone()),
+                force: false,
+            },
+        )
+        .expect("apply all 8 formats");
+        assert_eq!(rep.keys_set, 8);
+        assert_eq!(rep.files_written, 8);
+
+        assert!(fs::read_to_string(windata.join("a.ini")).unwrap().contains("Height = 540\r\n"));
+        assert!(fs::read_to_string(windata.join("b.xml")).unwrap().contains("h=\"540\""));
+        assert!(fs::read_to_string(windata.join("c.json")).unwrap().contains("\"k~2\": 99"));
+        assert!(fs::read_to_string(windata.join("d.toml")).unwrap().contains("# inline"));
+        assert!(fs::read_to_string(windata.join("d.toml")).unwrap().contains("height = 540"));
+        assert!(fs::read_to_string(windata.join("e.yaml")).unwrap().contains("# keep"));
+        assert!(fs::read_to_string(windata.join("e.yaml")).unwrap().contains("height: 540"));
+        assert!(fs::read_to_string(windata.join("f.vdf")).unwrap().contains("\"LAN\"\t\t\"1\""));
+        assert!(fs::read_to_string(windata.join("g.cfg")).unwrap().contains("cl_updaterate \"60\""));
+        assert!(fs::read_to_string(prefix.join("user.reg")).unwrap().contains("\"Height\"=dword:0000021c"));
+
+        // User modifies owned key in YAML -> 3-way merge preserves it on next plan.
+        let edited_yaml = fs::read_to_string(windata.join("e.yaml"))
+            .unwrap()
+            .replace("height: 540", "height: 1440");
+        fs::write(windata.join("e.yaml"), edited_yaml).unwrap();
+        let replan = compile_plan(
+            &rp,
+            &PlanOptions {
+                roots: roots.clone(),
+                state_dir: Some(state_dir.clone()),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .unwrap();
+        let yaml_diff = replan
+            .config_diffs
+            .iter()
+            .find(|d| d.file == "e.yaml" && d.key == "video.height")
+            .unwrap();
+        assert_eq!(yaml_diff.action, ConfigDiffAction::PreserveUser);
+
+        // Rollback restores all 8 files cleanly.
+        let rb = rollback_plan("demo-game", Some(&state_dir), &roots).expect("rollback");
+        assert_eq!(rb.restored_files, 8);
+        assert!(!fs::read_to_string(windata.join("a.ini")).unwrap().contains("Height"));
+        assert!(!fs::read_to_string(prefix.join("user.reg")).unwrap().contains("Height"));
+    }
+
+    #[test]
+    fn aob_patch_writes_generated_layer_and_aborts_on_mismatch() {
+        let td = tempdir().unwrap();
+        let game = td.path().join("game");
+        let generated = td.path().join("generated");
+        let state_dir = td.path().join("state");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&generated).unwrap();
+
+        let original_bin = vec![0x90, 0x48, 0x8B, 0x45, 0x10, 0x74, 0x20, 0xC3];
+        let bin_sha = sha256_hex(&original_bin);
+        fs::write(game.join("game.bin"), &original_bin).unwrap();
+
+        let rp = td.path().join("aob.toml");
+        fs::write(
+            &rp,
+            sample_recipe(&format!(
+                r#"
+[[patches]]
+kind = "aob"
+file = "game.bin"
+pattern = "48 8B 4? ?? 74 20"
+replace_at = 4
+replace_bytes = "EB"
+expected_matches = 1
+target_sha256 = "{bin_sha}"
+on_mismatch = "abort"
+"#
+            )),
+        )
+        .unwrap();
+
+        let roots = RootPaths {
+            game: Some(game.clone()),
+            generated: Some(generated.clone()),
+            ..RootPaths::default()
+        };
+        let plan = compile_plan(
+            &rp,
+            &PlanOptions {
+                roots: roots.clone(),
+                state_dir: Some(state_dir.clone()),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect("plan AOB patch");
+        assert_eq!(plan.patches.len(), 1);
+        assert_eq!(plan.patches[0].status, split_handler_spec::PatchPlanStatus::Ready);
+
+        let rep = apply_plan(
+            &plan,
+            &ApplyOptions {
+                state_dir: Some(state_dir.clone()),
+                roots: roots.clone(),
+                recipe_path: Some(rp),
+                force: false,
+            },
+        )
+        .expect("apply AOB patch");
+        assert_eq!(rep.files_written, 1);
+        assert_eq!(fs::read(game.join("game.bin")).unwrap(), original_bin, "$GAMEDIR must remain untouched");
+        assert_eq!(fs::read(generated.join("game.bin")).unwrap()[5], 0xEB);
+
+        // Rollback removes newly generated patched binary cleanly while keeping $GAMEDIR intact.
+        let rb = rollback_plan("demo-game", Some(&state_dir), &roots).expect("rollback AOB");
+        assert_eq!(rb.removed_created_files, 1);
+        assert!(!generated.join("game.bin").exists());
+        assert_eq!(fs::read(game.join("game.bin")).unwrap(), original_bin);
+
+        // Mutate $GAMEDIR copy -> plan must fail with E_AOB_MISMATCH (exit 13).
+        let changed_bin = vec![0x90, 0x48, 0x8B, 0x45, 0x10, 0x75, 0x20, 0xC3];
+        fs::write(game.join("game.bin"), &changed_bin).unwrap();
+        let bad_rp = td.path().join("aob_bad.toml");
+        fs::write(
+            &bad_rp,
+            sample_recipe(&format!(
+                r#"
+[[patches]]
+kind = "aob"
+file = "game.bin"
+pattern = "48 8B 4? ?? 74 20"
+replace_at = 4
+replace_bytes = "EB"
+expected_matches = 1
+target_sha256 = "{bin_sha}"
+on_mismatch = "abort"
+"#
+            )),
+        )
+        .unwrap();
+        let err = compile_plan(
+            &bad_rp,
+            &PlanOptions {
+                roots: RootPaths {
+                    game: Some(game),
+                    ..RootPaths::default()
+                },
+                state_dir: Some(state_dir),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect_err("SHA mismatch must abort");
+        assert_eq!(err.envelope.code, ErrorCode::AobMismatch);
+        assert_eq!(err.exit_code(), 13);
     }
 }

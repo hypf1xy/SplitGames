@@ -3159,6 +3159,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "toml_edit",
  "zbus 6.8.0",
  "zip",
  "zstd",
@@ -3680,6 +3681,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

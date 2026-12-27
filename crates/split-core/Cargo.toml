@@ -26,6 +26,7 @@ tar.workspace = true
 flate2.workspace = true
 zstd.workspace = true
 quick-xml.workspace = true
+toml_edit.workspace = true
 reqwest.workspace = true
 subtle.workspace = true
 crc32fast.workspace = true

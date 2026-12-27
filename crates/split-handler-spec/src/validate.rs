@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::error::{SpecError, suggest_closest};
+use crate::error::{ErrorCode, SpecError, suggest_closest};
 use crate::lock::{RECIPE_LOCK_SCHEMA, RecipeLock};
 use crate::plan::{PLAN_LOCK_SCHEMA, PlanLock};
 use crate::recipe::{OptionType, RECIPE_V2_SCHEMA, ReadyExpr, RecipeV2};
@@ -396,6 +396,18 @@ pub fn validate_recipe(recipe: &RecipeV2) -> Result<(), SpecError> {
 
     for cfg in &recipe.config {
         validate_safe_rel_path("config[].file", &cfg.file)?;
+        if matches!(cfg.format, crate::recipe::ConfigFormat::Json) {
+            for k in cfg.set.keys() {
+                if k.starts_with('/') {
+                    validate_rfc6901_pointer("config[].set key", k)?;
+                }
+            }
+            for op in &cfg.ops {
+                if op.path.starts_with('/') {
+                    validate_rfc6901_pointer("config[].ops[].path", &op.path)?;
+                }
+            }
+        }
     }
 
     for patch in &recipe.patches {
@@ -405,6 +417,8 @@ pub fn validate_recipe(recipe: &RecipeV2) -> Result<(), SpecError> {
                 "patches[].expected_matches must be >= 1",
             ));
         }
+        validate_aob_pattern_syntax(&patch.pattern)?;
+        validate_concrete_hex_bytes("patches[].replace_bytes", &patch.replace_bytes)?;
         if let Some(sha) = &patch.target_sha256 {
             validate_sha256_hex("patches[].target_sha256", sha)?;
         }
@@ -513,6 +527,113 @@ pub fn validate_plan_lock(plan: &PlanLock) -> Result<(), SpecError> {
     }
     for diff in &plan.config_diffs {
         validate_safe_rel_path("plan.config_diffs[].file", &diff.file)?;
+    }
+    for patch in &plan.patches {
+        validate_safe_rel_path("plan.patches[].file", &patch.file)?;
+        if patch.expected_matches == 0 {
+            return Err(SpecError::schema(
+                "plan.patches[].expected_matches must be >= 1",
+            ));
+        }
+        validate_aob_pattern_syntax(&patch.pattern)?;
+        validate_concrete_hex_bytes("plan.patches[].replace_bytes", &patch.replace_bytes)?;
+        if let Some(sha) = &patch.target_sha256 {
+            validate_sha256_hex("plan.patches[].target_sha256", sha)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_rfc6901_pointer(field: &str, ptr: &str) -> Result<(), SpecError> {
+    if ptr.is_empty() {
+        return Ok(());
+    }
+    if !ptr.starts_with('/') {
+        return Err(SpecError::schema(format!(
+            "{field} RFC 6901 JSON Pointer must start with '/': {ptr:?}"
+        )));
+    }
+    let bytes = ptr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'~' {
+            match bytes.get(i + 1) {
+                Some(b'0' | b'1') => i += 2,
+                _ => {
+                    return Err(SpecError::schema(format!(
+                        "{field} has invalid RFC 6901 escape sequence in {ptr:?}"
+                    )));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+fn validate_aob_pattern_syntax(pattern: &str) -> Result<(), SpecError> {
+    let tokens: Vec<&str> = pattern.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err(SpecError::Validation {
+            code: ErrorCode::AobMismatch,
+            message: "patches[].pattern must not be empty".to_string(),
+            suggestion: Some("provide space-separated hex bytes with optional ?? wildcards".to_string()),
+        });
+    }
+    let mut has_concrete = false;
+    for tok in tokens {
+        if tok == "?" || tok == "??" || tok == "**" || tok == "*" {
+            continue;
+        }
+        if tok.len() != 2 {
+            return Err(SpecError::Validation {
+                code: ErrorCode::AobMismatch,
+                message: format!("invalid AOB pattern token {tok:?} (expected 2 hex digits or wildcard)"),
+                suggestion: None,
+            });
+        }
+        let b = tok.as_bytes();
+        let hi_wild = b[0] == b'?';
+        let lo_wild = b[1] == b'?';
+        let hi_ok = hi_wild || b[0].is_ascii_hexdigit();
+        let lo_ok = lo_wild || b[1].is_ascii_hexdigit();
+        if !hi_ok || !lo_ok {
+            return Err(SpecError::Validation {
+                code: ErrorCode::AobMismatch,
+                message: format!("invalid AOB pattern token {tok:?}"),
+                suggestion: None,
+            });
+        }
+        if !hi_wild || !lo_wild {
+            has_concrete = true;
+        }
+    }
+    if !has_concrete {
+        return Err(SpecError::Validation {
+            code: ErrorCode::AobMismatch,
+            message: "patches[].pattern must contain at least one non-wildcard byte or nibble".to_string(),
+            suggestion: None,
+        });
+    }
+    Ok(())
+}
+
+fn validate_concrete_hex_bytes(field: &str, raw: &str) -> Result<(), SpecError> {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() || !compact.len().is_multiple_of(2) {
+        return Err(SpecError::Validation {
+            code: ErrorCode::AobMismatch,
+            message: format!("{field} must contain a non-empty even number of hex digits"),
+            suggestion: None,
+        });
+    }
+    if !compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SpecError::Validation {
+            code: ErrorCode::AobMismatch,
+            message: format!("{field} contains non-hex characters"),
+            suggestion: None,
+        });
     }
     Ok(())
 }

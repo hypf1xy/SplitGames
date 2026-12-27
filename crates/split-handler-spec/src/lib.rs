@@ -21,7 +21,10 @@ pub use mixin::{
     PartialRemotePlaySpec, PartialVfsSpec, ResolvedRecipe, parse_mixin_toml, resolve_recipe,
     resolve_recipe_toml, validate_mixin,
 };
-pub use plan::{ConfigDiffAction, ConfigKeyDiff, HostSummary, PLAN_LOCK_SCHEMA, PlanLock, SeatPlan};
+pub use plan::{
+    ConfigDiffAction, ConfigKeyDiff, HostSummary, PLAN_LOCK_SCHEMA, PatchPlanStatus, PlanLock,
+    PlannedPatch, SeatPlan,
+};
 pub use recipe::{
     AudioProfile, AudioSpec, BootPolicy, CapabilitiesSpec, ConfigFormat, ConfigMergeMode, ConfigOp,
     ConfigPatchEntry, ConfigRoot, HwidMode, InputRoutingSpec, LanDiscoverySpec, LaunchSpec,

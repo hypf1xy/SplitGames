@@ -30,6 +30,13 @@
     "network_provider": {
       "$ref": "#/$defs/NetworkStrategy"
     },
+    "patches": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PlannedPatch"
+      }
+    },
     "players": {
       "type": "integer",
       "format": "uint8",
@@ -121,6 +128,19 @@
         "remove"
       ]
     },
+    "ConfigFormat": {
+      "type": "string",
+      "enum": [
+        "ini",
+        "xml",
+        "json",
+        "toml",
+        "yaml",
+        "vdf",
+        "cfg",
+        "registry"
+      ]
+    },
     "ConfigKeyDiff": {
       "type": "object",
       "properties": {
@@ -135,6 +155,16 @@
         },
         "file": {
           "type": "string"
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "key": {
           "type": "string"
@@ -228,6 +258,84 @@
         "split-netns",
         "relay",
         "hybrid-online"
+      ]
+    },
+    "PatchMismatchPolicy": {
+      "type": "string",
+      "enum": [
+        "warn",
+        "skip",
+        "abort"
+      ]
+    },
+    "PatchPlanStatus": {
+      "type": "string",
+      "enum": [
+        "ready",
+        "already_patched",
+        "skipped",
+        "mismatch"
+      ]
+    },
+    "PlannedPatch": {
+      "type": "object",
+      "properties": {
+        "actual_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_matches": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "file": {
+          "type": "string"
+        },
+        "match_offsets": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        },
+        "on_mismatch": {
+          "$ref": "#/$defs/PatchMismatchPolicy"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "replace_at": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "replace_bytes": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/PatchPlanStatus"
+        },
+        "target_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "pattern",
+        "replace_at",
+        "replace_bytes",
+        "expected_matches",
+        "on_mismatch",
+        "status"
       ]
     },
     "Rfc3339Timestamp": {
