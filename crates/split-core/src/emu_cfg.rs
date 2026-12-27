@@ -1,8 +1,11 @@
 //! Read and safely edit per-game EOS, GOG Galaxy, and Goldberg overlay configuration.
 
 use crate::atomic::unix_timestamp;
+use crate::provider::{SeatIdentity, derive_seat_identity, parse_strategy_id, strategy_id};
 use crate::sysutil::{base_dir, valid_slug, write_atomic};
+use crate::validate::valid_steamid64;
 use serde_json::{Map, Value};
+use split_handler_spec::{HwidMode, NetworkStrategy, SteamIdMode};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -153,9 +156,11 @@ pub(crate) fn valid_hex32(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn atomic_backup_write(base: &Path, path: &Path, text: &str) -> Result<(), String> {
-    if path.is_file() {
-        let bdir = base.join("backups/emu-cfg");
+fn atomic_backup_write(base: Option<&Path>, path: &Path, text: &str) -> Result<(), String> {
+    if let Some(base_dir_path) = base
+        && path.is_file()
+    {
+        let bdir = base_dir_path.join("backups/emu-cfg");
         fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
         let bn = path
             .file_name()
@@ -287,7 +292,12 @@ fn ensure_obj<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<
         .expect("inserted object")
 }
 
-fn update_ini_files(base: &Path, paths: &[PathBuf], section: &str, updates: &[(&str, &str)]) -> Result<usize, String> {
+fn update_ini_files(
+    base: Option<&Path>,
+    paths: &[PathBuf],
+    section: &str,
+    updates: &[(&str, &str)],
+) -> Result<usize, String> {
     let mut n = 0usize;
     for p in paths {
         let bytes = fs::read(p).map_err(|e| format!("Cannot read {}: {e}", p.display()))?;
@@ -303,10 +313,170 @@ fn update_ini_files(base: &Path, paths: &[PathBuf], section: &str, updates: &[(&
     Ok(n)
 }
 
+/// Applies deterministic Steam identity (and optional LAN listen port) to a Goldberg INI file.
+pub fn apply_goldberg_seat_identity(
+    user_ini: &Path,
+    main_ini: Option<&Path>,
+    profile_name: &str,
+    steam_id64: u64,
+    listen_port: Option<u16>,
+    base_backup_dir: Option<&Path>,
+) -> Result<(), String> {
+    let sid_str = steam_id64.to_string();
+    if !valid_steamid64(&sid_str) {
+        return Err(format!("Invalid SteamID64: {steam_id64}"));
+    }
+    update_ini_files(
+        base_backup_dir,
+        &[user_ini.to_path_buf()],
+        "user::general",
+        &[
+            ("account_name", profile_name),
+            ("account_steamid", &sid_str),
+        ],
+    )?;
+    if let (Some(mp), Some(port)) = (main_ini, listen_port) {
+        if port < 1024 {
+            return Err(format!("Goldberg listen_port must be >= 1024, got {port}"));
+        }
+        let port_str = port.to_string();
+        update_ini_files(
+            base_backup_dir,
+            &[mp.to_path_buf()],
+            "main::connectivity",
+            &[("listen_port", &port_str)],
+        )?;
+    }
+    Ok(())
+}
+
+/// Applies per-seat EOS EpicId/ProductUserId/UserName to `nemirtingasepicemu.json`.
+pub fn apply_eos_seat_identity(
+    json_path: &Path,
+    profile_name: &str,
+    epic_id: &str,
+    puid: &str,
+    base_backup_dir: Option<&Path>,
+) -> Result<(), String> {
+    if !valid_hex32(epic_id) {
+        return Err(format!("epic_id must be 32 hex chars, got {epic_id:?}"));
+    }
+    if !valid_hex32(puid) {
+        return Err(format!("puid must be 32 hex chars, got {puid:?}"));
+    }
+    let raw = fs::read(json_path).map_err(|e| format!("Cannot read {}: {e}", json_path.display()))?;
+    let mut val: Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid JSON in {}: {e}", json_path.display()))?;
+    let obj = val
+        .as_object_mut()
+        .ok_or_else(|| format!("Root JSON in {} is not an object", json_path.display()))?;
+    let emu = ensure_obj(obj, "EOSEmu");
+    let u = ensure_obj(emu, "User");
+    u.insert("UserName".into(), Value::String(profile_name.to_string()));
+    u.insert("EpicId".into(), Value::String(epic_id.to_lowercase()));
+    u.insert("ProductUserId".into(), Value::String(puid.to_lowercase()));
+    let mut txt = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+    txt.push('\n');
+    atomic_backup_write(base_backup_dir, json_path, &txt)
+}
+
+/// Applies per-seat GOG Galaxy identity to `nemirtingasgalaxyemu.json`.
+pub fn apply_galaxy_seat_identity(
+    json_path: &Path,
+    profile_name: &str,
+    galaxy_id: u64,
+    base_backup_dir: Option<&Path>,
+) -> Result<(), String> {
+    if galaxy_id == 0 {
+        return Err("galaxy_id must be > 0".to_string());
+    }
+    let raw = fs::read(json_path).map_err(|e| format!("Cannot read {}: {e}", json_path.display()))?;
+    let mut val: Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid JSON in {}: {e}", json_path.display()))?;
+    let obj = val
+        .as_object_mut()
+        .ok_or_else(|| format!("Root JSON in {} is not an object", json_path.display()))?;
+    obj.insert("username".into(), Value::String(profile_name.to_string()));
+    obj.insert("galaxyid".into(), Value::Number(galaxy_id.into()));
+    let mut txt = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+    txt.push('\n');
+    atomic_backup_write(base_backup_dir, json_path, &txt)
+}
+
+/// Applies a derived [`SeatIdentity`] to the slot's emulator config files under `base/games/<slug>/overlay_p<slot>`.
+pub fn apply_seat_identity(
+    base: &Path,
+    slug: &str,
+    identity: &SeatIdentity,
+    provider: NetworkStrategy,
+    lan_port: Option<u16>,
+) -> Result<usize, String> {
+    if !valid_slug(slug) {
+        return Err(format!("Invalid game slug: {slug:?}"));
+    }
+    let pdir = base
+        .join("games")
+        .join(slug)
+        .join(format!("overlay_p{}", identity.slot));
+    if !pdir.is_dir() {
+        return Ok(0);
+    }
+    let mut updated = 0usize;
+    match provider {
+        NetworkStrategy::GbeForkRegular
+        | NetworkStrategy::GbeForkExperimental
+        | NetworkStrategy::ColdClientLoader => {
+            let users = find_steam_ini(&pdir, "configs.user.ini");
+            let mains = find_steam_ini(&pdir, "configs.main.ini");
+            for (idx, uini) in users.iter().enumerate() {
+                let main_opt = mains.get(idx).map(PathBuf::as_path);
+                apply_goldberg_seat_identity(
+                    uini,
+                    main_opt,
+                    &identity.profile_name,
+                    identity.steam_id64,
+                    lan_port,
+                    Some(base),
+                )?;
+                updated += 1;
+            }
+        }
+        NetworkStrategy::EosNemirtingas => {
+            for p in walk_find_ci(&pdir, "nemirtingasepicemu.json") {
+                apply_eos_seat_identity(
+                    &p,
+                    &identity.profile_name,
+                    &identity.epic_id_hex32,
+                    &identity.epic_puid_hex32,
+                    Some(base),
+                )?;
+                updated += 1;
+            }
+        }
+        NetworkStrategy::GogGalaxy => {
+            for p in walk_find_ci(&pdir, "nemirtingasgalaxyemu.json") {
+                apply_galaxy_seat_identity(
+                    &p,
+                    &identity.profile_name,
+                    identity.galaxy_id,
+                    Some(base),
+                )?;
+                updated += 1;
+            }
+        }
+        NetworkStrategy::NativeLan
+        | NetworkStrategy::DedicatedSidecar
+        | NetworkStrategy::SplitNetns
+        | NetworkStrategy::Relay
+        | NetworkStrategy::HybridOnline => {}
+    }
+    Ok(updated)
+}
+
 pub fn cli_main(args: &[String]) -> i32 {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "Usage: split-emu-cfg --show <slug> | --set-eos <slug> [opts] | --set-eos-slot <slug> <1-4> [opts] | --set-galaxy <slug> [opts] | --set-galaxy-slot <slug> <1-4> [opts] | --set-goldberg <slug> [opts]"
+            "Usage: split-emu-cfg --show <slug> | --set-eos <slug> [opts] | --set-eos-slot <slug> <1-4> [opts] | --set-galaxy <slug> [opts] | --set-galaxy-slot <slug> <1-4> [opts] | --set-goldberg <slug> [opts] | --apply-identity <slug> <1-4> [opts]"
         );
         return 0;
     }
@@ -397,7 +567,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                         return 1;
                     };
                     txt.push('\n');
-                    if let Err(e) = atomic_backup_write(&base, p, &txt) {
+                    if let Err(e) = atomic_backup_write(Some(&base), p, &txt) {
                         eprintln!("ERROR: {e}");
                         return 1;
                     }
@@ -445,7 +615,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                     return 1;
                 };
                 txt.push('\n');
-                if let Err(e) = atomic_backup_write(&base, p, &txt) {
+                if let Err(e) = atomic_backup_write(Some(&base), p, &txt) {
                     eprintln!("ERROR: {e}");
                     return 1;
                 }
@@ -481,7 +651,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                         return 1;
                     };
                     txt.push('\n');
-                    if let Err(e) = atomic_backup_write(&base, p, &txt) {
+                    if let Err(e) = atomic_backup_write(Some(&base), p, &txt) {
                         eprintln!("ERROR: {e}");
                         return 1;
                     }
@@ -527,7 +697,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                     return 1;
                 };
                 txt.push('\n');
-                if let Err(e) = atomic_backup_write(&base, p, &txt) {
+                if let Err(e) = atomic_backup_write(Some(&base), p, &txt) {
                     eprintln!("ERROR: {e}");
                     return 1;
                 }
@@ -557,7 +727,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                 main_u.push(("offline", v.as_str()));
             }
             if !main_u.is_empty() && !fl.gb_main.is_empty() {
-                match update_ini_files(&base, &fl.gb_main, "main::connectivity", &main_u) {
+                match update_ini_files(Some(&base), &fl.gb_main, "main::connectivity", &main_u) {
                     Ok(c) => n += c,
                     Err(e) => {
                         eprintln!("ERROR: {e}");
@@ -569,8 +739,12 @@ pub fn cli_main(args: &[String]) -> i32 {
                 && matches!(v.as_str(), "0" | "1")
                 && !fl.gb_app.is_empty()
             {
-                match update_ini_files(&base, &fl.gb_app, "app::dlcs", &[("unlock_all", v.as_str())])
-                {
+                match update_ini_files(
+                    Some(&base),
+                    &fl.gb_app,
+                    "app::dlcs",
+                    &[("unlock_all", v.as_str())],
+                ) {
                     Ok(c) => n += c,
                     Err(e) => {
                         eprintln!("ERROR: {e}");
@@ -586,7 +760,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                 user_u.push(("ip_country", v.as_str()));
             }
             if !user_u.is_empty() && !fl.gb_user.is_empty() {
-                match update_ini_files(&base, &fl.gb_user, "user::general", &user_u) {
+                match update_ini_files(Some(&base), &fl.gb_user, "user::general", &user_u) {
                     Ok(c) => n += c,
                     Err(e) => {
                         eprintln!("ERROR: {e}");
@@ -595,6 +769,114 @@ pub fn cli_main(args: &[String]) -> i32 {
                 }
             }
             println!("[split-emu-cfg] Updated {n} Goldberg INI file(s).");
+            0
+        }
+        "--apply-identity" => {
+            if args.len() < 3 {
+                eprintln!("ERROR: Usage: split-emu-cfg --apply-identity <slug> <1-4> [opts]");
+                return 1;
+            }
+            let Ok(slot) = args[2].parse::<u8>() else {
+                eprintln!("ERROR: Slot must be 1..=4.");
+                return 1;
+            };
+            if !(1..=4).contains(&slot) {
+                eprintln!("ERROR: Slot must be 1..=4.");
+                return 1;
+            }
+            let opts = parse_opts(&args[3..]);
+            let dry_run = args[3..].iter().any(|a| a == "--dry-run");
+            let json_mode = args[3..].iter().any(|a| a == "--json");
+
+            let provider = match opts.get("provider") {
+                Some(raw) => match parse_strategy_id(raw) {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("ERROR: Unknown --provider {raw:?}");
+                        return 1;
+                    }
+                },
+                None => NetworkStrategy::GbeForkRegular,
+            };
+            let steam_id_mode = match opts
+                .get("steam-id-mode")
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("profile_deterministic") => SteamIdMode::ProfileDeterministic,
+                Some("random_per_session") => SteamIdMode::RandomPerSession,
+                Some(other) => {
+                    eprintln!("ERROR: Invalid --steam-id-mode {other:?}");
+                    return 1;
+                }
+            };
+            let hwid_mode = match opts
+                .get("hwid-mode")
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("host") => HwidMode::Host,
+                Some("virtual_per_seat") => HwidMode::VirtualPerSeat,
+                Some(other) => {
+                    eprintln!("ERROR: Invalid --hwid-mode {other:?}");
+                    return 1;
+                }
+            };
+            let lan_port = match opts.get("port") {
+                Some(pv) => match pv.parse::<u16>() {
+                    Ok(p) if p >= 1024 => Some(p),
+                    _ => {
+                        eprintln!("ERROR: --port must be in 1024..=65535");
+                        return 1;
+                    }
+                },
+                None => None,
+            };
+            let pname = opts
+                .get("profile")
+                .cloned()
+                .unwrap_or_else(|| format!("Player{slot}"));
+            let identity = match derive_seat_identity(
+                slug,
+                slot - 1,
+                &pname,
+                steam_id_mode,
+                hwid_mode,
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return 1;
+                }
+            };
+            let updated_files = if dry_run {
+                0
+            } else {
+                match apply_seat_identity(&base, slug, &identity, provider, lan_port) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        return 1;
+                    }
+                }
+            };
+            if json_mode {
+                let out = serde_json::json!({
+                    "slug": slug,
+                    "provider": strategy_id(provider),
+                    "dry_run": dry_run,
+                    "updated_files": updated_files,
+                    "identity": identity,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                println!(
+                    "[split-emu-cfg] Seat P{slot} ({}): steam_id={}, provider={}, updated={updated_files}",
+                    identity.profile_name,
+                    identity.steam_id64,
+                    strategy_id(provider)
+                );
+            }
             0
         }
         _ => 1,
@@ -630,5 +912,78 @@ mod tests {
             rendered,
             "; header comment\nroot_key=2\n\n[Video]\n# res comment\nWidth=1280\n"
         );
+    }
+
+    #[test]
+    fn apply_seat_identity_updates_goldberg_eos_and_galaxy_per_slot() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path();
+        let p1_gb = base.join("games/demo-game/overlay_p1/steam_settings");
+        let p2_gb = base.join("games/demo-game/overlay_p2/steam_settings");
+        fs::create_dir_all(&p1_gb).unwrap();
+        fs::create_dir_all(&p2_gb).unwrap();
+        fs::write(
+            p1_gb.join("configs.user.ini"),
+            "[user::general]\naccount_name=Old\naccount_steamid=76561198000000000\n",
+        )
+        .unwrap();
+        fs::write(
+            p1_gb.join("configs.main.ini"),
+            "[main::connectivity]\nlisten_port=47584\n",
+        )
+        .unwrap();
+        fs::write(
+            p2_gb.join("configs.user.ini"),
+            "[user::general]\naccount_name=KeepP2\naccount_steamid=76561198000000099\n",
+        )
+        .unwrap();
+
+        let id1 = derive_seat_identity(
+            "demo-game",
+            0,
+            "Player1",
+            SteamIdMode::ProfileDeterministic,
+            HwidMode::VirtualPerSeat,
+        )
+        .unwrap();
+        let n_gb = apply_seat_identity(
+            base,
+            "demo-game",
+            &id1,
+            NetworkStrategy::GbeForkRegular,
+            Some(47590),
+        )
+        .unwrap();
+        assert_eq!(n_gb, 1);
+        let p1_txt = fs::read_to_string(p1_gb.join("configs.user.ini")).unwrap();
+        assert!(p1_txt.contains("account_name=Player1"));
+        assert!(p1_txt.contains("account_steamid=76561197960287931"));
+        let p1_main = fs::read_to_string(p1_gb.join("configs.main.ini")).unwrap();
+        assert!(p1_main.contains("listen_port=47590"));
+        // Slot 2 untouched when updating slot 1.
+        let p2_txt = fs::read_to_string(p2_gb.join("configs.user.ini")).unwrap();
+        assert!(p2_txt.contains("account_name=KeepP2"));
+
+        // EOS and Galaxy per-slot updates.
+        let p1_eos = base.join("games/demo-game/overlay_p1/nepice_settings/NemirtingasEpicEmu.json");
+        fs::create_dir_all(p1_eos.parent().unwrap()).unwrap();
+        fs::write(&p1_eos, "{}\n").unwrap();
+        let n_eos = apply_seat_identity(base, "demo-game", &id1, NetworkStrategy::EosNemirtingas, None)
+            .unwrap();
+        assert_eq!(n_eos, 1);
+        let eos_v: Value = serde_json::from_str(&fs::read_to_string(&p1_eos).unwrap()).unwrap();
+        assert_eq!(eos_v["EOSEmu"]["User"]["UserName"], "Player1");
+        assert_eq!(eos_v["EOSEmu"]["User"]["EpicId"], id1.epic_id_hex32);
+        assert_eq!(eos_v["EOSEmu"]["User"]["ProductUserId"], id1.epic_puid_hex32);
+
+        let p1_gal = base.join("games/demo-game/overlay_p1/ngalaxye_settings/NemirtingasGalaxyEmu.json");
+        fs::create_dir_all(p1_gal.parent().unwrap()).unwrap();
+        fs::write(&p1_gal, "{}\n").unwrap();
+        let n_gal = apply_seat_identity(base, "demo-game", &id1, NetworkStrategy::GogGalaxy, None)
+            .unwrap();
+        assert_eq!(n_gal, 1);
+        let gal_v: Value = serde_json::from_str(&fs::read_to_string(&p1_gal).unwrap()).unwrap();
+        assert_eq!(gal_v["username"], "Player1");
+        assert_eq!(gal_v["galaxyid"], id1.galaxy_id);
     }
 }

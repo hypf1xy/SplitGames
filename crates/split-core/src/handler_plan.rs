@@ -23,14 +23,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use split_handler_spec::{
     CliErrorEnvelope, ConfigDiffAction, ConfigFormat, ConfigKeyDiff, ConfigMergeMode, ConfigRoot,
-    ErrorCode, HostSummary, MixinRegistry, NetworkStrategy, OptionType, PLAN_LOCK_SCHEMA, PlanLock,
-    RecipeV2, SeatPlan, SpecError, Timestamp, VfsStrategy, parse_plan_lock_json,
-    resolve_recipe_toml, suggest_closest, validate_plan_lock, validate_safe_rel_path,
+    ErrorCode, HostSummary, MixinRegistry, OptionType, PLAN_LOCK_SCHEMA, PlanLock, RecipeV2,
+    SeatPlan, SpecError, Timestamp, VfsStrategy, parse_plan_lock_json, resolve_recipe_toml,
+    suggest_closest, validate_plan_lock, validate_safe_rel_path,
 };
 
 use crate::archive::{ensure_no_symlink_components, safe_join, validate_rel_path};
 use crate::backup::{export_snapshot_archive, read_snapshot_archive};
 use crate::emu_cfg::OrderedIni;
+use crate::provider::{
+    NetIsolationBackend, ProviderAvailability, derive_seat_identity, plan_provider, strategy_id,
+};
 use crate::run::doctor::{SystemDoctorReport, collect_system_report};
 use crate::sha256::sha256_hex;
 use crate::sysutil::{base_dir, valid_slug, write_atomic};
@@ -196,6 +199,9 @@ pub struct PlanOptions {
     pub roots: RootPaths,
     pub options: BTreeMap<String, String>,
     pub state_dir: Option<PathBuf>,
+    pub legacy_netns_opt_in: bool,
+    pub profiles: Vec<String>,
+    pub provider_availability: Option<ProviderAvailability>,
 }
 
 impl Default for PlanOptions {
@@ -207,6 +213,9 @@ impl Default for PlanOptions {
             roots: RootPaths::default(),
             options: BTreeMap::new(),
             state_dir: None,
+            legacy_netns_opt_in: false,
+            profiles: Vec::new(),
+            provider_availability: None,
         }
     }
 }
@@ -968,12 +977,15 @@ pub fn compile_plan_with_registry(
     let state = load_owned_state(&state_dir, &recipe.meta.slug)?;
 
     let opt_vals = resolve_option_values(&recipe, &opts.options)?;
-    let network_provider = recipe
-        .network
-        .strategy
-        .first()
-        .copied()
-        .unwrap_or(NetworkStrategy::NativeLan);
+    let avail = opts
+        .provider_availability
+        .clone()
+        .unwrap_or_else(|| ProviderAvailability::detect(doctor, opts.legacy_netns_opt_in));
+    let provider_sel = plan_provider(&recipe, &avail).map_err(|pe| {
+        PlanError::new(pe.code, "select_provider", pe.message, pe.suggestion)
+    })?;
+    warnings.extend(provider_sel.warnings.clone());
+    let network_provider = provider_sel.provider;
     let vfs_backend = select_vfs_backend(&recipe, doctor);
 
     let host = HostSummary {
@@ -1024,16 +1036,50 @@ pub fn compile_plan_with_registry(
                 )?,
             );
         }
-        let netns = if matches!(network_provider, NetworkStrategy::SplitNetns) {
+        let profile_name = opts
+            .profiles
+            .get(usize::from(seat))
+            .cloned()
+            .unwrap_or_else(|| format!("Player{}", seat + 1));
+        let seat_identity = derive_seat_identity(
+            &recipe.meta.slug,
+            seat,
+            &profile_name,
+            recipe.network.identity.steam_id,
+            recipe.network.identity.hwid_mode,
+        )
+        .map_err(|e| PlanError::new(ErrorCode::SchemaInvalid, "derive_identity", e, None))?;
+        seat_identity.apply_env(&mut env);
+        env.insert(
+            "SPLIT_NET_PROVIDER".to_string(),
+            strategy_id(network_provider).to_string(),
+        );
+        env.insert(
+            "SPLIT_NET_ISOLATION".to_string(),
+            provider_sel.isolation.as_str().to_string(),
+        );
+        if let Some(pasta_bin) = &provider_sel.external_pasta_bin {
+            env.insert(
+                "SPLIT_PASTA_BIN".to_string(),
+                pasta_bin.to_string_lossy().into_owned(),
+            );
+        }
+
+        let netns = if provider_sel.isolation == NetIsolationBackend::LegacySplitNetns {
             Some(format!("split-p{}", seat + 1))
         } else {
             None
+        };
+        let bwrap_args = if provider_sel.isolation == NetIsolationBackend::Pasta {
+            vec!["--unshare-user".to_string(), "--unshare-net".to_string()]
+        } else {
+            Vec::new()
         };
         seats.push(SeatPlan {
             seat,
             tile_width: opts.tile_width,
             tile_height: opts.tile_height,
-            bwrap_args: Vec::new(),
+            bwrap_args,
             gamescope_args: vec![
                 "-W".to_string(),
                 opts.tile_width.to_string(),
@@ -1890,6 +1936,20 @@ fn cli_plan(args: &[String], json_mode: bool) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => i += 1,
+            "--legacy-netns" => {
+                opts.legacy_netns_opt_in = true;
+                i += 1;
+            }
+            "--profile" => {
+                let Some(val) = args.get(i + 1) else {
+                    return emit_err(
+                        &PlanError::new(ErrorCode::SchemaInvalid, "parse_args", "Missing value for --profile", None),
+                        json_mode,
+                    );
+                };
+                opts.profiles.push(val.clone());
+                i += 2;
+            }
             "--players" => {
                 let Some(val) = args.get(i + 1) else {
                     return emit_err(
@@ -2005,7 +2065,7 @@ fn cli_plan(args: &[String], json_mode: bool) -> i32 {
             &PlanError::new(
                 ErrorCode::SchemaInvalid,
                 "parse_args",
-                "Usage: split-handler plan <recipe.toml> [--players N] [--tile WxH] [--out plan.lock] [--state-dir DIR] [--root k=v] [--opt k=v] [--json]",
+                "Usage: split-handler plan <recipe.toml> [--players N] [--tile WxH] [--out plan.lock] [--state-dir DIR] [--root k=v] [--opt k=v] [--profile NAME] [--legacy-netns] [--json]",
                 None,
             ),
             json_mode,
@@ -2265,6 +2325,7 @@ fn cli_rollback(args: &[String], json_mode: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use split_handler_spec::NetworkStrategy;
     use tempfile::tempdir;
 
     fn sample_doctor() -> SystemDoctorReport {
@@ -2916,5 +2977,159 @@ ready_when = "gamescope_ready_fd"
         .expect_err("must reject cycle");
         assert_eq!(cyc_err.envelope.code, ErrorCode::MixinConflict);
         assert_eq!(cyc_err.exit_code(), 22);
+    }
+
+    #[test]
+    fn compile_plan_runs_provider_ladder_pasta_priority_and_seat_identity() {
+        let td = tempdir().unwrap();
+        let state_dir = td.path().join("state");
+        let rp = td.path().join("ladder.toml");
+        fs::write(
+            &rp,
+            r#"
+schema = "splitgames.recipe/v2"
+
+[meta]
+slug = "ladder-coop"
+name = "Ladder Coop"
+version = "1.0.0"
+min_players = 2
+max_players = 4
+
+[needs]
+distinct_identity = true
+lan_discovery = { protocol = "udp", ports = [47584] }
+single_instance_lock = "bypass"
+
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES", "$WINDATA"]
+network = "virtual_lan_only"
+
+[launch]
+exe = "Game.exe"
+umu_gameid = "123456"
+umu_store = "steam"
+ready_when = "gamescope_ready_fd"
+
+[network.identity]
+steam_id = "profile_deterministic"
+hwid_mode = "virtual_per_seat"
+"#,
+        )
+        .unwrap();
+
+        let avail = ProviderAvailability {
+            gbe_regular_win: true,
+            pasta_bin: Some(PathBuf::from("/usr/bin/pasta")),
+            pasta_version: Some(crate::provider::PASTA_REF_VERSION.to_string()),
+            legacy_netns_available: true,
+            legacy_netns_opt_in: false,
+            host_arch: "x86_64".to_string(),
+            ..ProviderAvailability::default()
+        };
+
+        let plan = compile_plan(
+            &rp,
+            &PlanOptions {
+                players: 2,
+                state_dir: Some(state_dir.clone()),
+                provider_availability: Some(avail),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect("plan with ladder + pasta");
+
+        assert_eq!(plan.network_provider, NetworkStrategy::GbeForkRegular);
+        assert_eq!(
+            plan.seats[0].bwrap_args,
+            vec!["--unshare-user", "--unshare-net"]
+        );
+        assert!(plan.seats[0].netns.is_none());
+        assert_eq!(
+            plan.seats[0].env.get("SPLIT_NET_ISOLATION").map(String::as_str),
+            Some("pasta")
+        );
+        assert_eq!(
+            plan.seats[0].env.get("SPLIT_SEAT_STEAM_ID").map(String::as_str),
+            Some("76561197960287931")
+        );
+        assert_eq!(
+            plan.seats[1].env.get("SPLIT_SEAT_STEAM_ID").map(String::as_str),
+            Some("76561197960287932")
+        );
+        assert_eq!(
+            plan.seats[0].env.get("SPLIT_SEAT_HWID_MODE").map(String::as_str),
+            Some("virtual_per_seat")
+        );
+        assert_ne!(
+            plan.seats[0].env.get("SPLIT_SEAT_MACHINE_GUID"),
+            plan.seats[1].env.get("SPLIT_SEAT_MACHINE_GUID")
+        );
+        assert_eq!(
+            plan.seats[0].env.get("SPLIT_SEAT_HOSTNAME").map(String::as_str),
+            Some("split-ladder-coop-p1")
+        );
+
+        // Legacy split-netns requires explicit opt-in even in compile_plan.
+        let legacy_rp = td.path().join("legacy_netns.toml");
+        fs::write(
+            &legacy_rp,
+            r#"
+schema = "splitgames.recipe/v2"
+[meta]
+slug = "legacy-netns-coop"
+name = "Legacy Netns Coop"
+version = "1.0.0"
+min_players = 2
+max_players = 2
+[capabilities]
+network = "virtual_lan_only"
+[launch]
+exe = "Game.exe"
+umu_gameid = "123456"
+umu_store = "steam"
+ready_when = "gamescope_ready_fd"
+[network]
+strategy = ["split-netns"]
+"#,
+        )
+        .unwrap();
+
+        let err = compile_plan(
+            &legacy_rp,
+            &PlanOptions {
+                state_dir: Some(state_dir.clone()),
+                provider_availability: Some(ProviderAvailability {
+                    legacy_netns_available: true,
+                    legacy_netns_opt_in: false,
+                    ..ProviderAvailability::default()
+                }),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect_err("split-netns must require opt-in");
+        assert_eq!(err.envelope.code, ErrorCode::CapabilityDenied);
+
+        let ok_legacy = compile_plan(
+            &legacy_rp,
+            &PlanOptions {
+                state_dir: Some(state_dir),
+                legacy_netns_opt_in: true,
+                provider_availability: Some(ProviderAvailability {
+                    legacy_netns_available: true,
+                    legacy_netns_opt_in: true,
+                    ..ProviderAvailability::default()
+                }),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect("opt-in legacy split-netns");
+        assert_eq!(ok_legacy.network_provider, NetworkStrategy::SplitNetns);
+        assert_eq!(ok_legacy.seats[0].netns.as_deref(), Some("split-p1"));
+        assert_eq!(ok_legacy.seats[1].netns.as_deref(), Some("split-p2"));
     }
 }

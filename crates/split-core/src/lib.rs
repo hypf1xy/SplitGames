@@ -51,6 +51,7 @@ pub mod input_filter;
 pub mod mangohud;
 pub mod ns;
 pub mod pipewire_cfg;
+pub mod provider;
 pub mod sandbox;
 pub mod save_guard;
 pub mod stagger;
