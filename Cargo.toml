@@ -13,6 +13,7 @@ members = [
     "crates/split-rtc",
     "crates/split-handler-spec",
     "crates/split-trust",
+    "crates/split-sandbox",
 ]
 
 [workspace.package]
@@ -67,6 +68,8 @@ time = { version = "0.3.55", features = ["parsing", "formatting"] }
 ed25519-dalek = "3.0.0"
 sha2 = "0.11.3"
 hex = "0.4.3"
+landlock = "0.4.8"
+seccompiler = "0.5.0"
 split-core = { path = "crates/split-core" }
 
 [profile.release-lto]

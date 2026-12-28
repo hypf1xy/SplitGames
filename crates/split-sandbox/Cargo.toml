@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "split-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+landlock.workspace = true
+libc.workspace = true
+rustix.workspace = true
+seccompiler.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+split-handler-spec = { path = "../split-handler-spec" }
+tempfile.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
