@@ -34,13 +34,13 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
-        run: cargo clippy --locked -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-handler-spec -p split-trust -p split-sandbox --all-targets -- -D warnings
+        run: cargo clippy --locked -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-handler-spec -p split-trust -p split-sandbox -p split-orchestrator --all-targets -- -D warnings
       - name: Test split-core
         run: cargo test --locked -p split-core --lib
       - name: Test split-net
         run: cargo test --locked -p split-net
-      - name: Test split-scan, split-net-shim, split-padfwd, split-rtc, split-backdrop, split-tui, split-handler-spec, split-trust, split-sandbox
-        run: cargo test --locked -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-backdrop -p split-tui -p split-handler-spec -p split-trust -p split-sandbox
+      - name: Test split-scan, split-net-shim, split-padfwd, split-rtc, split-backdrop, split-tui, split-handler-spec, split-trust, split-sandbox, split-orchestrator
+        run: cargo test --locked -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-backdrop -p split-tui -p split-handler-spec -p split-trust -p split-sandbox -p split-orchestrator
 
   shellcheck:
     if: github.event_name != 'schedule'

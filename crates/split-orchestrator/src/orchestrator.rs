@@ -1,0 +1,1148 @@
+// SPDX-FileCopyrightText: 2026 SplitGames Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::mem::DropGuard;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use split_handler_spec::{BootPolicy, LifecycleSpec, ReadyExpr, ResizePolicy, RestartPolicy};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+
+use crate::error::OrchestratorError;
+use crate::ready::{ReadyContext, evaluate_ready_expr};
+use crate::rollback::RollbackRegistry;
+use crate::state::{LiveEvent, SeatStatus, SessionEventLog, SessionState, TileRect};
+
+/// Monitor rectangle used for computing dynamic 1P–4P split-screen grids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorSize {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for MonitorSize {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+}
+
+/// Computes deterministic non-overlapping tiles for 1P–4P active seat order.
+pub fn compute_grid_tiles(
+    monitor: MonitorSize,
+    seats: &[u8],
+    vertical_2p: bool,
+) -> Vec<(u8, TileRect)> {
+    let n = seats.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let hw = monitor.width / 2;
+    let hh = monitor.height / 2;
+    let rw = monitor.width - hw;
+    let rh = monitor.height - hh;
+
+    match n {
+        1 => vec![(
+            seats[0],
+            TileRect {
+                x: monitor.x,
+                y: monitor.y,
+                width: monitor.width,
+                height: monitor.height,
+            },
+        )],
+        2 if vertical_2p => vec![
+            (
+                seats[0],
+                TileRect {
+                    x: monitor.x,
+                    y: monitor.y,
+                    width: hw,
+                    height: monitor.height,
+                },
+            ),
+            (
+                seats[1],
+                TileRect {
+                    x: monitor.x + hw as i32,
+                    y: monitor.y,
+                    width: rw,
+                    height: monitor.height,
+                },
+            ),
+        ],
+        2 => vec![
+            (
+                seats[0],
+                TileRect {
+                    x: monitor.x,
+                    y: monitor.y,
+                    width: monitor.width,
+                    height: hh,
+                },
+            ),
+            (
+                seats[1],
+                TileRect {
+                    x: monitor.x,
+                    y: monitor.y + hh as i32,
+                    width: monitor.width,
+                    height: rh,
+                },
+            ),
+        ],
+        3 => vec![
+            // P1 bottom-left, P2 bottom-right, P3 top full-width (matches SplitGames layout.rs)
+            (
+                seats[0],
+                TileRect {
+                    x: monitor.x,
+                    y: monitor.y + hh as i32,
+                    width: hw,
+                    height: rh,
+                },
+            ),
+            (
+                seats[1],
+                TileRect {
+                    x: monitor.x + hw as i32,
+                    y: monitor.y + hh as i32,
+                    width: rw,
+                    height: rh,
+                },
+            ),
+            (
+                seats[2],
+                TileRect {
+                    x: monitor.x,
+                    y: monitor.y,
+                    width: monitor.width,
+                    height: hh,
+                },
+            ),
+        ],
+        _ => {
+            let mut out = Vec::with_capacity(n);
+            let slots = [
+                TileRect {
+                    x: monitor.x,
+                    y: monitor.y,
+                    width: hw,
+                    height: hh,
+                },
+                TileRect {
+                    x: monitor.x + hw as i32,
+                    y: monitor.y,
+                    width: rw,
+                    height: hh,
+                },
+                TileRect {
+                    x: monitor.x,
+                    y: monitor.y + hh as i32,
+                    width: hw,
+                    height: rh,
+                },
+                TileRect {
+                    x: monitor.x + hw as i32,
+                    y: monitor.y + hh as i32,
+                    width: rw,
+                    height: rh,
+                },
+            ];
+            for (idx, &seat) in seats.iter().enumerate() {
+                out.push((seat, slots[idx % slots.len()]));
+            }
+            out
+        }
+    }
+}
+
+/// Configuration for one player seat.
+#[derive(Debug, Clone)]
+pub struct SeatSpec {
+    pub seat: u8,
+    pub is_remote: bool,
+    pub ready_when: ReadyExpr,
+    pub borderless: bool,
+}
+
+/// Running handle to a single spawned seat process.
+pub trait SeatHandle: Send + Sync {
+    fn seat(&self) -> u8;
+    fn instance_id(&self) -> u64;
+    fn window_id(&self) -> Option<String>;
+    fn stop<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>>;
+}
+
+/// Boxed async future used across orchestrator trait boundaries.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Spawns seat processes (real `gamescope`/`bwrap`/`umu` or test doubles).
+pub trait SeatLauncher: Send + Sync {
+    fn spawn_seat<'a>(
+        &'a self,
+        spec: &'a SeatSpec,
+        instance_id: u64,
+        ready_ctx: &'a ReadyContext,
+    ) -> BoxFuture<'a, Result<Box<dyn SeatHandle>, OrchestratorError>>;
+}
+
+/// Compositor placement backend aligned with Section 6.5 trait contract.
+pub trait CompositorBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn supports_dynamic_reflow(&self) -> bool;
+    fn place_seat<'a>(
+        &'a self,
+        seat: u8,
+        window_id: &'a str,
+        rect: TileRect,
+        borderless: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>>;
+    fn release_seat<'a>(
+        &'a self,
+        seat: u8,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>>;
+}
+
+/// Mesh / LAN connectivity hook invoked during `ConnectMesh`, `DynamicReflow`, and `HotRespawn`.
+pub trait MeshConnector: Send + Sync {
+    fn connect_seat<'a>(
+        &'a self,
+        seat: u8,
+        active_seats: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>>;
+    fn disconnect_seat<'a>(
+        &'a self,
+        seat: u8,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>>;
+}
+
+/// Lifecycle hooks for `Preflight`, `OverlayMount`, and `AtomicPatch`.
+/// Hooks may register cleanup actions on the provided `RollbackRegistry`.
+pub trait SessionLifecycleHooks: Send + Sync {
+    fn preflight<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn overlay_mount<'a>(
+        &'a self,
+        _rollback: &'a RollbackRegistry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn atomic_patch<'a>(
+        &'a self,
+        _rollback: &'a RollbackRegistry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// No-op lifecycle hooks when caller already ran preflight/mount/patch externally.
+#[derive(Debug, Default)]
+pub struct NoopLifecycleHooks;
+impl SessionLifecycleHooks for NoopLifecycleHooks {}
+
+/// Session-wide orchestration configuration.
+#[derive(Debug, Clone, Default)]
+pub struct SessionConfig {
+    pub monitor: MonitorSize,
+    pub vertical_2p: bool,
+    pub lifecycle: LifecycleSpec,
+}
+
+/// Outcome of handling a single seat crash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrashOutcome {
+    HotRespawned { seat: u8, new_instance_id: u64 },
+    RestartPrompt { seat: u8 },
+    Failed { seat: u8, reason: String },
+}
+
+struct RunningSeat {
+    spec: SeatSpec,
+    handle: Box<dyn SeatHandle>,
+    status: SeatStatus,
+}
+
+struct InnerState {
+    state: SessionState,
+    seats: BTreeMap<u8, RunningSeat>,
+}
+
+/// Async DAG session orchestrator implementing Section 6.4:
+/// - `StaggeredBoot` (`Parallel` | `SequentialUntilReady` | `StaggerMs`)
+/// - `DynamicReflow` (1P -> 2P -> 3P -> 2P without restarting healthy seats)
+/// - `hot_respawn_slot` (restarts only the crashed seat)
+/// - Idempotent `TeardownRollback` + `std::mem::DropGuard`
+/// - `session-events.jsonl` NDJSON event stream
+pub struct Orchestrator {
+    cfg: SessionConfig,
+    events: Arc<SessionEventLog>,
+    launcher: Arc<dyn SeatLauncher>,
+    compositor: Arc<dyn CompositorBackend>,
+    mesh: Arc<dyn MeshConnector>,
+    hooks: Arc<dyn SessionLifecycleHooks>,
+    rollback: RollbackRegistry,
+    next_instance_id: AtomicU64,
+    inner: Mutex<InnerState>,
+}
+
+impl Orchestrator {
+    pub fn new(
+        cfg: SessionConfig,
+        events: Arc<SessionEventLog>,
+        launcher: Arc<dyn SeatLauncher>,
+        compositor: Arc<dyn CompositorBackend>,
+        mesh: Arc<dyn MeshConnector>,
+        hooks: Arc<dyn SessionLifecycleHooks>,
+    ) -> Self {
+        Self {
+            cfg,
+            events,
+            launcher,
+            compositor,
+            mesh,
+            hooks,
+            rollback: RollbackRegistry::new(),
+            next_instance_id: AtomicU64::new(1),
+            inner: Mutex::new(InnerState {
+                state: SessionState::Planned,
+                seats: BTreeMap::new(),
+            }),
+        }
+    }
+
+    pub fn rollback_registry(&self) -> RollbackRegistry {
+        self.rollback.clone()
+    }
+
+    pub fn event_log(&self) -> Arc<SessionEventLog> {
+        Arc::clone(&self.events)
+    }
+
+    pub async fn state(&self) -> SessionState {
+        self.inner.lock().await.state
+    }
+
+    pub async fn seat_statuses(&self) -> Vec<SeatStatus> {
+        self.inner
+            .lock()
+            .await
+            .seats
+            .values()
+            .map(|s| s.status.clone())
+            .collect()
+    }
+
+    async fn transition(
+        &self,
+        next: SessionState,
+        seat: Option<u8>,
+        reason: impl Into<String>,
+        error: Option<String>,
+        live: Option<LiveEvent>,
+    ) -> Result<(), OrchestratorError> {
+        let from = {
+            let mut inner = self.inner.lock().await;
+            inner.state.check_transition(next)?;
+            let prev = inner.state;
+            inner.state = next;
+            prev
+        };
+        self.events.emit(seat, from, next, reason, error, live)?;
+        Ok(())
+    }
+
+    fn alloc_instance_id(&self) -> u64 {
+        self.next_instance_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn boot_single_seat(
+        &self,
+        spec: SeatSpec,
+        ready_ctx: ReadyContext,
+    ) -> Result<(RunningSeat, String), OrchestratorError> {
+        let instance_id = self.alloc_instance_id();
+        let handle = self.launcher.spawn_seat(&spec, instance_id, &ready_ctx).await?;
+        let seat_num = spec.seat;
+        let stop_handle = instance_id;
+
+        // Evaluate ready_when; if it fails, stop the spawned seat before returning the error.
+        let ready_reason = match evaluate_ready_expr(&spec.ready_when, &ready_ctx, None).await {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = handle.stop().await;
+                return Err(err);
+            }
+        };
+
+        let window_id = ready_ctx.window_id().or_else(|| handle.window_id());
+        let status = SeatStatus {
+            seat: seat_num,
+            instance_id: stop_handle,
+            spawn_count: 1,
+            is_remote: spec.is_remote,
+            state: SessionState::ProbeReady,
+            window_id,
+            tile: None,
+            last_exit_code: None,
+        };
+        Ok((
+            RunningSeat {
+                spec,
+                handle,
+                status,
+            },
+            ready_reason,
+        ))
+    }
+
+    /// Runs the full initial DAG:
+    /// `Planned -> Preflight -> OverlayMount -> AtomicPatch -> StaggeredBoot -> ProbeReady -> SeatBind -> ConnectMesh -> Active`.
+    /// Any error triggers idempotent `TeardownRollback` via `std::mem::DropGuard`.
+    pub async fn start_session(
+        &self,
+        seats: Vec<(SeatSpec, ReadyContext)>,
+    ) -> Result<(), OrchestratorError> {
+        if seats.is_empty() {
+            return Err(OrchestratorError::InvalidConfig(
+                "session must contain at least one seat".to_string(),
+            ));
+        }
+
+        let guard = self.rollback.clone().into_drop_guard();
+
+        let res = self.run_start_dag(seats).await;
+        match res {
+            Ok(()) => {
+                let _ = DropGuard::dismiss(guard);
+                Ok(())
+            }
+            Err(err) => {
+                self.teardown_rollback("startup_error", Some(err.to_string()))
+                    .await;
+                let _ = DropGuard::dismiss(guard);
+                Err(err)
+            }
+        }
+    }
+
+    async fn run_start_dag(
+        &self,
+        seats: Vec<(SeatSpec, ReadyContext)>,
+    ) -> Result<(), OrchestratorError> {
+        self.transition(SessionState::Preflight, None, "start_session", None, None)
+            .await?;
+        self.hooks.preflight().await?;
+
+        self.transition(
+            SessionState::OverlayMount,
+            None,
+            "preflight_ok",
+            None,
+            None,
+        )
+        .await?;
+        self.hooks.overlay_mount(&self.rollback).await?;
+
+        self.transition(
+            SessionState::AtomicPatch,
+            None,
+            "overlay_mounted",
+            None,
+            None,
+        )
+        .await?;
+        self.hooks.atomic_patch(&self.rollback).await?;
+
+        self.transition(
+            SessionState::StaggeredBoot,
+            None,
+            format!("boot_policy:{:?}", self.cfg.lifecycle.boot_policy),
+            None,
+            None,
+        )
+        .await?;
+
+        let mut booted: Vec<(RunningSeat, String)> = Vec::with_capacity(seats.len());
+        match self.cfg.lifecycle.boot_policy {
+            BootPolicy::SequentialUntilReady => {
+                for (spec, ctx) in seats {
+                    let seat_num = spec.seat;
+                    let pair = self.boot_single_seat(spec, ctx).await?;
+                    self.events.emit(
+                        Some(seat_num),
+                        SessionState::StaggeredBoot,
+                        SessionState::ProbeReady,
+                        &pair.1,
+                        None,
+                        Some(LiveEvent::SeatJoined {
+                            seat: seat_num,
+                            is_remote: pair.0.spec.is_remote,
+                        }),
+                    )?;
+                    booted.push(pair);
+                }
+            }
+            BootPolicy::Parallel => {
+                let mut set = JoinSet::new();
+                for (spec, ctx) in seats {
+                    let launcher = Arc::clone(&self.launcher);
+                    let id = self.alloc_instance_id();
+                    set.spawn(async move {
+                        let handle = launcher.spawn_seat(&spec, id, &ctx).await?;
+                        let ready_reason = match evaluate_ready_expr(&spec.ready_when, &ctx, None).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = handle.stop().await;
+                                return Err(e);
+                            }
+                        };
+                        let window_id = ctx.window_id().or_else(|| handle.window_id());
+                        let status = SeatStatus {
+                            seat: spec.seat,
+                            instance_id: id,
+                            spawn_count: 1,
+                            is_remote: spec.is_remote,
+                            state: SessionState::ProbeReady,
+                            window_id,
+                            tile: None,
+                            last_exit_code: None,
+                        };
+                        Ok::<_, OrchestratorError>((
+                            RunningSeat {
+                                spec,
+                                handle,
+                                status,
+                            },
+                            ready_reason,
+                        ))
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok(Ok(pair)) => {
+                            let seat_num = pair.0.spec.seat;
+                            self.events.emit(
+                                Some(seat_num),
+                                SessionState::StaggeredBoot,
+                                SessionState::ProbeReady,
+                                &pair.1,
+                                None,
+                                Some(LiveEvent::SeatJoined {
+                                    seat: seat_num,
+                                    is_remote: pair.0.spec.is_remote,
+                                }),
+                            )?;
+                            booted.push(pair);
+                        }
+                        Ok(Err(err)) => {
+                            for (rs, _) in &booted {
+                                let _ = rs.handle.stop().await;
+                            }
+                            set.abort_all();
+                            return Err(err);
+                        }
+                        Err(e) => {
+                            for (rs, _) in &booted {
+                                let _ = rs.handle.stop().await;
+                            }
+                            set.abort_all();
+                            return Err(OrchestratorError::ProbeFailed(format!(
+                                "boot task panicked: {e}"
+                            )));
+                        }
+                    }
+                }
+            }
+            BootPolicy::StaggerMs => {
+                let stagger = Duration::from_millis(self.cfg.lifecycle.stagger_ms.unwrap_or(0));
+                let mut set = JoinSet::new();
+                for (idx, (spec, ctx)) in seats.into_iter().enumerate() {
+                    if idx > 0 && !stagger.is_zero() {
+                        tokio::time::sleep(stagger).await;
+                    }
+                    let launcher = Arc::clone(&self.launcher);
+                    let id = self.alloc_instance_id();
+                    set.spawn(async move {
+                        let handle = launcher.spawn_seat(&spec, id, &ctx).await?;
+                        let ready_reason = match evaluate_ready_expr(&spec.ready_when, &ctx, None).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = handle.stop().await;
+                                return Err(e);
+                            }
+                        };
+                        let window_id = ctx.window_id().or_else(|| handle.window_id());
+                        let status = SeatStatus {
+                            seat: spec.seat,
+                            instance_id: id,
+                            spawn_count: 1,
+                            is_remote: spec.is_remote,
+                            state: SessionState::ProbeReady,
+                            window_id,
+                            tile: None,
+                            last_exit_code: None,
+                        };
+                        Ok::<_, OrchestratorError>((
+                            RunningSeat {
+                                spec,
+                                handle,
+                                status,
+                            },
+                            ready_reason,
+                        ))
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok(Ok(pair)) => {
+                            let seat_num = pair.0.spec.seat;
+                            self.events.emit(
+                                Some(seat_num),
+                                SessionState::StaggeredBoot,
+                                SessionState::ProbeReady,
+                                &pair.1,
+                                None,
+                                Some(LiveEvent::SeatJoined {
+                                    seat: seat_num,
+                                    is_remote: pair.0.spec.is_remote,
+                                }),
+                            )?;
+                            booted.push(pair);
+                        }
+                        Ok(Err(err)) => {
+                            for (rs, _) in &booted {
+                                let _ = rs.handle.stop().await;
+                            }
+                            set.abort_all();
+                            return Err(err);
+                        }
+                        Err(e) => {
+                            for (rs, _) in &booted {
+                                let _ = rs.handle.stop().await;
+                            }
+                            set.abort_all();
+                            return Err(OrchestratorError::ProbeFailed(format!(
+                                "boot task panicked: {e}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Store booted seats & register cleanup on rollback stack
+        {
+            let mut inner = self.inner.lock().await;
+            for (rs, _) in booted {
+                let seat = rs.spec.seat;
+                inner.seats.insert(seat, rs);
+            }
+        }
+
+        self.transition(SessionState::ProbeReady, None, "all_seats_ready", None, None)
+            .await?;
+
+        self.transition(SessionState::SeatBind, None, "bind_tiles", None, None)
+            .await?;
+        let tiles = self.apply_layout_unlocked_all().await?;
+        self.events.emit(
+            None,
+            SessionState::SeatBind,
+            SessionState::SeatBind,
+            "layout_changed",
+            None,
+            Some(LiveEvent::LayoutChanged { tiles }),
+        )?;
+
+        self.transition(SessionState::ConnectMesh, None, "connect_mesh", None, None)
+            .await?;
+        let active_seats: Vec<u8> = {
+            let inner = self.inner.lock().await;
+            inner.seats.keys().copied().collect()
+        };
+        for &seat in &active_seats {
+            self.mesh.connect_seat(seat, &active_seats).await?;
+        }
+
+        {
+            let mut inner = self.inner.lock().await;
+            for rs in inner.seats.values_mut() {
+                rs.status.state = SessionState::Active;
+            }
+        }
+        self.transition(SessionState::Active, None, "session_ready", None, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn apply_layout_unlocked_all(&self) -> Result<Vec<(u8, TileRect)>, OrchestratorError> {
+        let targets: Vec<(u8, String, bool)> = {
+            let inner = self.inner.lock().await;
+            inner
+                .seats
+                .values()
+                .map(|rs| {
+                    let wid = rs
+                        .status
+                        .window_id
+                        .clone()
+                        .unwrap_or_else(|| format!("seat-{}", rs.spec.seat));
+                    (rs.spec.seat, wid, rs.spec.borderless)
+                })
+                .collect()
+        };
+        let seat_order: Vec<u8> = targets.iter().map(|(s, _, _)| *s).collect();
+        let tiles = compute_grid_tiles(self.cfg.monitor, &seat_order, self.cfg.vertical_2p);
+
+        for ((seat, wid, borderless), (_, rect)) in targets.iter().zip(tiles.iter()) {
+            self.compositor
+                .place_seat(*seat, wid, *rect, *borderless)
+                .await?;
+        }
+
+        let mut inner = self.inner.lock().await;
+        for (seat, rect) in &tiles {
+            if let Some(rs) = inner.seats.get_mut(seat) {
+                rs.status.tile = Some(*rect);
+            }
+        }
+        Ok(tiles)
+    }
+
+    /// Dynamically adds a new seat (e.g. `1P -> 2P -> 3P`) via `DynamicReflow`
+    /// **without restarting any already-running seat**.
+    pub async fn add_seat(
+        &self,
+        spec: SeatSpec,
+        ready_ctx: ReadyContext,
+    ) -> Result<Vec<(u8, TileRect)>, OrchestratorError> {
+        if !self.compositor.supports_dynamic_reflow() {
+            return Err(OrchestratorError::CapabilityDenied(format!(
+                "compositor `{}` does not support dynamic reflow",
+                self.compositor.name()
+            )));
+        }
+        let seat_num = spec.seat;
+        {
+            let inner = self.inner.lock().await;
+            if inner.state != SessionState::Active {
+                return Err(OrchestratorError::InvalidTransition {
+                    from: inner.state.as_str().to_string(),
+                    to: SessionState::DynamicReflow.as_str().to_string(),
+                    reason: "add_seat requires Active state".to_string(),
+                });
+            }
+            if inner.seats.contains_key(&seat_num) {
+                return Err(OrchestratorError::InvalidConfig(format!(
+                    "seat {seat_num} is already active"
+                )));
+            }
+        }
+
+        self.transition(
+            SessionState::DynamicReflow,
+            Some(seat_num),
+            "seat_join_begin",
+            None,
+            None,
+        )
+        .await?;
+
+        let boot_res = self.boot_single_seat(spec, ready_ctx).await;
+        let (mut rs, ready_reason) = match boot_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Keep existing seats alive and return session to Active with error logged.
+                let _ = self
+                    .transition(
+                        SessionState::Active,
+                        Some(seat_num),
+                        "seat_join_aborted",
+                        Some(err.to_string()),
+                        None,
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+        rs.status.state = SessionState::Active;
+        let is_remote = rs.spec.is_remote;
+
+        {
+            let mut inner = self.inner.lock().await;
+            inner.seats.insert(seat_num, rs);
+        }
+
+        let tiles = self.apply_layout_unlocked_all().await?;
+        let active_seats: Vec<u8> = {
+            let inner = self.inner.lock().await;
+            inner.seats.keys().copied().collect()
+        };
+        self.mesh.connect_seat(seat_num, &active_seats).await?;
+
+        self.events.emit(
+            Some(seat_num),
+            SessionState::DynamicReflow,
+            SessionState::DynamicReflow,
+            ready_reason,
+            None,
+            Some(LiveEvent::SeatJoined {
+                seat: seat_num,
+                is_remote,
+            }),
+        )?;
+        self.transition(
+            SessionState::Active,
+            Some(seat_num),
+            "layout_changed",
+            None,
+            Some(LiveEvent::LayoutChanged {
+                tiles: tiles.clone(),
+            }),
+        )
+        .await?;
+
+        Ok(tiles)
+    }
+
+    /// Dynamically removes one seat (e.g. `3P -> 2P`) via `DynamicReflow`
+    /// **without restarting the remaining seats**.
+    pub async fn remove_seat(&self, seat: u8) -> Result<Vec<(u8, TileRect)>, OrchestratorError> {
+        if !self.compositor.supports_dynamic_reflow() {
+            return Err(OrchestratorError::CapabilityDenied(format!(
+                "compositor `{}` does not support dynamic reflow",
+                self.compositor.name()
+            )));
+        }
+
+        self.transition(
+            SessionState::DynamicReflow,
+            Some(seat),
+            "seat_leave_begin",
+            None,
+            None,
+        )
+        .await?;
+
+        let removed = {
+            let mut inner = self.inner.lock().await;
+            inner.seats.remove(&seat)
+        };
+        let Some(rs) = removed else {
+            let _ = self
+                .transition(
+                    SessionState::Active,
+                    Some(seat),
+                    "seat_leave_noop",
+                    None,
+                    None,
+                )
+                .await;
+            return Err(OrchestratorError::InvalidConfig(format!(
+                "seat {seat} is not active"
+            )));
+        };
+
+        let _ = self.mesh.disconnect_seat(seat).await;
+        let _ = self.compositor.release_seat(seat).await;
+        let _ = rs.handle.stop().await;
+
+        let tiles = self.apply_layout_unlocked_all().await?;
+        self.events.emit(
+            Some(seat),
+            SessionState::DynamicReflow,
+            SessionState::DynamicReflow,
+            "seat_left",
+            None,
+            Some(LiveEvent::SeatLeft { seat }),
+        )?;
+        self.transition(
+            SessionState::Active,
+            Some(seat),
+            "layout_changed",
+            None,
+            Some(LiveEvent::LayoutChanged {
+                tiles: tiles.clone(),
+            }),
+        )
+        .await?;
+
+        Ok(tiles)
+    }
+
+    /// Handles a single seat crash according to `cfg.lifecycle.restart_policy` (`RestartPolicy`).
+    pub async fn handle_seat_crash(
+        &self,
+        seat: u8,
+        exit_code: Option<i32>,
+        ready_ctx: ReadyContext,
+    ) -> Result<CrashOutcome, OrchestratorError> {
+        self.transition(
+            SessionState::Crashed,
+            Some(seat),
+            "seat_crashed",
+            exit_code.map(|c| format!("exit_code={c}")),
+            Some(LiveEvent::SeatCrashed { seat, exit_code }),
+        )
+        .await?;
+
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(rs) = inner.seats.get_mut(&seat) {
+                rs.status.state = SessionState::Crashed;
+                rs.status.last_exit_code = exit_code;
+            }
+        }
+
+        match self.cfg.lifecycle.restart_policy {
+            RestartPolicy::HotRespawnSlot => {
+                let new_id = self.hot_respawn_slot(seat, ready_ctx).await?;
+                Ok(CrashOutcome::HotRespawned {
+                    seat,
+                    new_instance_id: new_id,
+                })
+            }
+            RestartPolicy::Prompt => {
+                self.transition(
+                    SessionState::RestartPrompt,
+                    Some(seat),
+                    "await_user_decision",
+                    None,
+                    None,
+                )
+                .await?;
+                Ok(CrashOutcome::RestartPrompt { seat })
+            }
+            RestartPolicy::Never => {
+                let reason = format!("seat {seat} crashed with policy=never");
+                self.transition(
+                    SessionState::Failed,
+                    Some(seat),
+                    "restart_policy_never",
+                    Some(reason.clone()),
+                    None,
+                )
+                .await?;
+                Ok(CrashOutcome::Failed { seat, reason })
+            }
+        }
+    }
+
+    /// Restarts **only** the specified crashed seat while leaving every other running seat intact.
+    pub async fn hot_respawn_slot(
+        &self,
+        seat: u8,
+        ready_ctx: ReadyContext,
+    ) -> Result<u64, OrchestratorError> {
+        let (spec, prev_spawn_count, prev_tile, prev_handle) = {
+            let mut inner = self.inner.lock().await;
+            if !matches!(
+                inner.state,
+                SessionState::Crashed | SessionState::RestartPrompt | SessionState::Active
+            ) {
+                return Err(OrchestratorError::InvalidTransition {
+                    from: inner.state.as_str().to_string(),
+                    to: SessionState::HotRespawn.as_str().to_string(),
+                    reason: "hot_respawn_slot requires Crashed, RestartPrompt, or Active".to_string(),
+                });
+            }
+            let rs = inner.seats.remove(&seat).ok_or_else(|| {
+                OrchestratorError::InvalidConfig(format!("seat {seat} not found for respawn"))
+            })?;
+            (rs.spec, rs.status.spawn_count, rs.status.tile, rs.handle)
+        };
+
+        // Ensure valid transition to HotRespawn even if called directly from Active.
+        let cur_state = self.state().await;
+        if cur_state == SessionState::Active {
+            self.transition(
+                SessionState::Crashed,
+                Some(seat),
+                "hot_respawn_requested",
+                None,
+                None,
+            )
+            .await?;
+        }
+
+        self.transition(
+            SessionState::HotRespawn,
+            Some(seat),
+            "respawn_slot",
+            None,
+            None,
+        )
+        .await?;
+
+        let _ = self.mesh.disconnect_seat(seat).await;
+        let _ = self.compositor.release_seat(seat).await;
+        let _ = prev_handle.stop().await;
+
+        let (mut new_rs, ready_reason) = match self.boot_single_seat(spec, ready_ctx).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = self
+                    .transition(
+                        SessionState::Failed,
+                        Some(seat),
+                        "hot_respawn_failed",
+                        Some(err.to_string()),
+                        None,
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let new_instance_id = new_rs.status.instance_id;
+        new_rs.status.spawn_count = prev_spawn_count.saturating_add(1);
+        new_rs.status.state = SessionState::ProbeReady;
+        let wid = new_rs
+            .status
+            .window_id
+            .clone()
+            .unwrap_or_else(|| format!("seat-{seat}"));
+        let borderless = new_rs.spec.borderless;
+
+        self.events.emit(
+            Some(seat),
+            SessionState::HotRespawn,
+            SessionState::ProbeReady,
+            ready_reason,
+            None,
+            None,
+        )?;
+
+        if let Some(rect) = prev_tile {
+            self.compositor
+                .place_seat(seat, &wid, rect, borderless)
+                .await?;
+            new_rs.status.tile = Some(rect);
+        }
+
+        {
+            let mut inner = self.inner.lock().await;
+            inner.seats.insert(seat, new_rs);
+        }
+
+        let active_seats: Vec<u8> = {
+            let inner = self.inner.lock().await;
+            inner.seats.keys().copied().collect()
+        };
+        self.mesh.connect_seat(seat, &active_seats).await?;
+
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(rs) = inner.seats.get_mut(&seat) {
+                rs.status.state = SessionState::Active;
+            }
+        }
+        self.transition(
+            SessionState::Active,
+            Some(seat),
+            "hot_respawn_complete",
+            None,
+            None,
+        )
+        .await?;
+
+        Ok(new_instance_id)
+    }
+
+    /// Gracefully stops all seats (`Active -> Stopping -> Stopped`) and runs idempotent cleanup.
+    pub async fn stop_graceful(&self) -> Result<(), OrchestratorError> {
+        self.transition(SessionState::Stopping, None, "graceful_stop", None, None)
+            .await?;
+
+        let drained: Vec<RunningSeat> = {
+            let mut inner = self.inner.lock().await;
+            let keys: Vec<u8> = inner.seats.keys().copied().collect();
+            keys.into_iter()
+                .filter_map(|k| inner.seats.remove(&k))
+                .collect()
+        };
+
+        for rs in drained.into_iter().rev() {
+            let seat = rs.spec.seat;
+            let _ = self.mesh.disconnect_seat(seat).await;
+            let _ = self.compositor.release_seat(seat).await;
+            let _ = rs.handle.stop().await;
+        }
+
+        let _ = self.rollback.rollback();
+
+        self.transition(SessionState::Stopped, None, "stopped", None, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Idempotent `TeardownRollback` callable on any error, panic guard drop, or SIGINT.
+    pub async fn teardown_rollback(&self, reason: &str, error: Option<String>) {
+        let already = self.rollback.is_rolled_back();
+        if !already {
+            let from = self.inner.lock().await.state;
+            if from != SessionState::TeardownRollback && from != SessionState::Stopped {
+                let mut inner = self.inner.lock().await;
+                inner.state = SessionState::TeardownRollback;
+                drop(inner);
+                let _ = self.events.emit(
+                    None,
+                    from,
+                    SessionState::TeardownRollback,
+                    reason,
+                    error,
+                    None,
+                );
+            }
+        }
+
+        let drained: Vec<RunningSeat> = {
+            let mut inner = self.inner.lock().await;
+            let keys: Vec<u8> = inner.seats.keys().copied().collect();
+            keys.into_iter()
+                .filter_map(|k| inner.seats.remove(&k))
+                .collect()
+        };
+        for rs in drained.into_iter().rev() {
+            let seat = rs.spec.seat;
+            let _ = self.mesh.disconnect_seat(seat).await;
+            let _ = self.compositor.release_seat(seat).await;
+            let _ = rs.handle.stop().await;
+        }
+
+        let _ = self.rollback.rollback();
+    }
+
+    /// Convenience helper wiring `tokio::signal::ctrl_c()` (SIGINT) to idempotent rollback.
+    pub async fn wait_for_sigint_and_rollback(&self) {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            self.teardown_rollback("sigint", Some("received SIGINT".to_string()))
+                .await;
+        }
+    }
+
+    /// Returns the configured resize policy (helpful for callers deciding whether to reflow or prompt).
+    pub const fn resize_policy(&self) -> ResizePolicy {
+        self.cfg.lifecycle.on_resize
+    }
+}
