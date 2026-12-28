@@ -2,6 +2,7 @@ pub mod add;
 pub mod archive;
 pub mod atomic;
 pub mod audio;
+pub mod backend;
 pub mod binfmt;
 pub mod chord;
 pub mod config;

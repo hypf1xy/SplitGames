@@ -1,5 +1,8 @@
 //! Virtual Xbox 360 (`uinput`) bridge and `/dev/input` whitelist helper (`split-pad`).
 
+use crate::backend::{
+    BackendError, DeviceId, InputBackend, MountRules, is_strict_hidraw_path, validate_seat_id,
+};
 use crate::input_filter::{DeviceMetadata, is_real_gamepad};
 use crate::sysutil::write_atomic;
 use evdev::uinput::VirtualDevice;
@@ -16,7 +19,8 @@ use nix::unistd::pipe2;
 use rustix::fd::{BorrowedFd, OwnedFd};
 use rustix::fs::inotify::{self, CreateFlags as InotifyCreateFlags, WatchFlags};
 use split_padfwd::{RumbleScheduler, RumbleState};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 use std::fs;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd};
@@ -259,6 +263,247 @@ pub fn build_input_whitelist_args(allowed_nodes: &[PathBuf]) -> Result<Vec<Strin
     }
 
     Ok(args)
+}
+
+/// Lists `/dev/hidraw*` device nodes currently present on the host.
+#[must_use]
+pub fn discover_host_hidraw_nodes() -> Vec<PathBuf> {
+    let mut nodes = Vec::new();
+    let Ok(rd) = fs::read_dir("/dev") else {
+        return nodes;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("hidraw")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            nodes.push(Path::new("/dev").join(s.as_ref()));
+        }
+    }
+    nodes.sort();
+    nodes
+}
+
+/// Finds sibling `/dev/hidraw*` nodes linked under the same physical HID parent as an `evdev` node.
+#[must_use]
+pub fn find_sibling_hidraw_nodes(evdev_node: &Path) -> Vec<PathBuf> {
+    let Some(fname) = evdev_node.file_name().and_then(|f| f.to_str()) else {
+        return Vec::new();
+    };
+    if !fname.starts_with("event") {
+        return Vec::new();
+    }
+    let dev_link = Path::new("/sys/class/input").join(fname).join("device");
+    let Ok(real_dev) = fs::canonicalize(dev_link) else {
+        return Vec::new();
+    };
+    let mut out = BTreeSet::new();
+    for ancestor in real_dev.ancestors().take(4) {
+        let hidraw_dir = ancestor.join("hidraw");
+        let Ok(rd) = fs::read_dir(hidraw_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(rest) = s.strip_prefix("hidraw")
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+            {
+                out.insert(Path::new("/dev").join(s.as_ref()));
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// `split-pad` [`InputBackend`] masking both unassigned `evdev` and `hidraw` nodes per seat.
+///
+/// Prevents DualShock 4 / DualSense cross-seat collisions where Proton/SDL opens `/dev/hidraw*`
+/// directly even when `/dev/input/event*` is already isolated.
+type SeatDeviceSet = (BTreeSet<PathBuf>, BTreeSet<PathBuf>);
+
+pub struct SplitPadInputBackend {
+    all_hidraw_nodes: Vec<PathBuf>,
+    evdev_to_hidraw: BTreeMap<PathBuf, Vec<PathBuf>>,
+    mask_uinput: bool,
+    resolve_host_sysfs: bool,
+    active_seats: Mutex<BTreeMap<u8, SeatDeviceSet>>,
+}
+
+impl SplitPadInputBackend {
+    #[must_use]
+    pub fn new(all_hidraw_nodes: Vec<PathBuf>, mask_uinput: bool) -> Self {
+        Self {
+            all_hidraw_nodes,
+            evdev_to_hidraw: BTreeMap::new(),
+            mask_uinput,
+            resolve_host_sysfs: false,
+            active_seats: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn with_evdev_hidraw_map(
+        mut self,
+        evdev_to_hidraw: BTreeMap<PathBuf, Vec<PathBuf>>,
+    ) -> Self {
+        self.evdev_to_hidraw = evdev_to_hidraw;
+        self
+    }
+
+    #[must_use]
+    pub fn from_host_dev() -> Self {
+        Self {
+            all_hidraw_nodes: discover_host_hidraw_nodes(),
+            evdev_to_hidraw: BTreeMap::new(),
+            mask_uinput: true,
+            resolve_host_sysfs: true,
+            active_seats: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl InputBackend for SplitPadInputBackend {
+    fn isolate_seat(
+        &self,
+        seat: u8,
+        assigned_devices: &[DeviceId],
+    ) -> Result<MountRules, BackendError> {
+        validate_seat_id(seat)?;
+
+        let mut allowed_evdev_set = BTreeSet::new();
+        let mut allowed_hidraw_set = BTreeSet::new();
+
+        for dev in assigned_devices {
+            for ev in &dev.evdev_nodes {
+                let s = ev.to_string_lossy();
+                if s == "/dev/uinput" {
+                    return Err(BackendError::SecurityPolicy(
+                        "refusing to expose /dev/uinput to a game seat".into(),
+                    ));
+                }
+                allowed_evdev_set.insert(ev.clone());
+                if let Some(mapped) = self.evdev_to_hidraw.get(ev) {
+                    for h in mapped {
+                        if !is_strict_hidraw_path(h) {
+                            return Err(BackendError::DeviceValidation(format!(
+                                "invalid mapped hidraw path: {}",
+                                h.display()
+                            )));
+                        }
+                        allowed_hidraw_set.insert(h.clone());
+                    }
+                } else if self.resolve_host_sysfs {
+                    for h in find_sibling_hidraw_nodes(ev) {
+                        if is_strict_hidraw_path(&h) {
+                            allowed_hidraw_set.insert(h);
+                        }
+                    }
+                }
+            }
+            for h in &dev.hidraw_nodes {
+                if !is_strict_hidraw_path(h) {
+                    return Err(BackendError::DeviceValidation(format!(
+                        "invalid hidraw path: {}",
+                        h.display()
+                    )));
+                }
+                allowed_hidraw_set.insert(h.clone());
+            }
+        }
+
+        let allowed_evdev: Vec<PathBuf> = allowed_evdev_set.iter().cloned().collect();
+        let allowed_hidraw: Vec<PathBuf> = allowed_hidraw_set.iter().cloned().collect();
+
+        // Validate evdev whitelist first before recording seat ownership.
+        let mut bwrap_args = build_input_whitelist_args(&allowed_evdev)
+            .map_err(BackendError::DeviceValidation)?;
+
+        let mut all_hidraw_set = BTreeSet::new();
+        for h in &self.all_hidraw_nodes {
+            if !is_strict_hidraw_path(h) {
+                return Err(BackendError::DeviceValidation(format!(
+                    "invalid host hidraw path: {}",
+                    h.display()
+                )));
+            }
+            all_hidraw_set.insert(h.clone());
+        }
+
+        // Prevent cross-seat DualShock/DualSense collisions and include other seats' nodes in mask set.
+        {
+            let mut guard = self
+                .active_seats
+                .lock()
+                .map_err(|_| BackendError::Io("input seat mutex poisoned".into()))?;
+            for (&other_seat, (other_ev, other_hid)) in guard.iter() {
+                if other_seat == seat {
+                    continue;
+                }
+                if let Some(dup) = allowed_evdev_set.intersection(other_ev).next() {
+                    return Err(BackendError::SecurityPolicy(format!(
+                        "evdev device {} already assigned to seat {other_seat}",
+                        dup.display()
+                    )));
+                }
+                if let Some(dup) = allowed_hidraw_set.intersection(other_hid).next() {
+                    return Err(BackendError::SecurityPolicy(format!(
+                        "hidraw device {} already assigned to seat {other_seat}",
+                        dup.display()
+                    )));
+                }
+                all_hidraw_set.extend(other_hid.iter().cloned());
+            }
+            guard.insert(
+                seat,
+                (allowed_evdev_set.clone(), allowed_hidraw_set.clone()),
+            );
+        }
+
+        let masked_hidraw: Vec<PathBuf> = all_hidraw_set
+            .difference(&allowed_hidraw_set)
+            .cloned()
+            .collect();
+
+        if self.mask_uinput {
+            bwrap_args.extend(["--ro-bind".into(), "/dev/null".into(), "/dev/uinput".into()]);
+        }
+        for h in &allowed_hidraw {
+            let hs = h.to_string_lossy().into_owned();
+            bwrap_args.extend(["--dev-bind".into(), hs.clone(), hs]);
+        }
+        for h in &masked_hidraw {
+            bwrap_args.extend([
+                "--ro-bind".into(),
+                "/dev/null".into(),
+                h.to_string_lossy().into_owned(),
+            ]);
+        }
+
+        Ok(MountRules {
+            bwrap_args,
+            allowed_evdev,
+            allowed_hidraw,
+            masked_hidraw,
+            mask_uinput: self.mask_uinput,
+        })
+    }
+
+    fn release_seat(&self, seat: u8) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let mut guard = self
+            .active_seats
+            .lock()
+            .map_err(|_| BackendError::Io("input seat mutex poisoned".into()))?;
+        guard.remove(&seat);
+        Ok(())
+    }
 }
 
 fn neutral_events() -> Vec<InputEvent> {
@@ -1093,5 +1338,74 @@ mod uinput_name_tests {
         assert_eq!(base.match_score(&same_phys), Some(80));
         assert_eq!(base.match_score(&motion), None);
         assert_eq!(HOTPLUG_DEBOUNCE, Duration::from_millis(150));
+    }
+
+    #[test]
+    fn split_pad_input_backend_masks_unassigned_evdev_and_hidraw_for_dualsense() {
+        let mut hidraw_map = BTreeMap::new();
+        hidraw_map.insert(
+            PathBuf::from("/dev/input/event10"),
+            vec![PathBuf::from("/dev/hidraw2")],
+        );
+        hidraw_map.insert(
+            PathBuf::from("/dev/input/event11"),
+            vec![PathBuf::from("/dev/hidraw3")],
+        );
+        let backend = SplitPadInputBackend::new(
+            vec![
+                PathBuf::from("/dev/hidraw1"),
+                PathBuf::from("/dev/hidraw2"),
+                PathBuf::from("/dev/hidraw3"),
+            ],
+            true,
+        )
+        .with_evdev_hidraw_map(hidraw_map);
+
+        let ds_p1 = DeviceId::from_nodes(vec![PathBuf::from("/dev/input/event10")], vec![])
+            .with_metadata("DualSense P1", 0x054c, 0x0ce6, Some("aa:bb".into()));
+        let ds_p2 = DeviceId::from_nodes(vec![PathBuf::from("/dev/input/event11")], vec![])
+            .with_metadata("DualSense P2", 0x054c, 0x0ce6, Some("cc:dd".into()));
+        assert!(ds_p1.is_sony_hid());
+
+        let r1 = backend.isolate_seat(1, &[ds_p1]).expect("seat 1");
+        assert_eq!(r1.allowed_evdev, vec![PathBuf::from("/dev/input/event10")]);
+        assert_eq!(r1.allowed_hidraw, vec![PathBuf::from("/dev/hidraw2")]);
+        assert_eq!(
+            r1.masked_hidraw,
+            vec![PathBuf::from("/dev/hidraw1"), PathBuf::from("/dev/hidraw3")]
+        );
+        assert!(r1.mask_uinput);
+        assert!(r1.bwrap_args.windows(2).any(|w| w == ["--tmpfs", "/dev/input"]));
+        assert!(r1.bwrap_args.windows(3).any(|w| w == ["--ro-bind", "/dev/null", "/dev/uinput"]));
+        assert!(r1.bwrap_args.windows(3).any(|w| w == ["--dev-bind", "/dev/hidraw2", "/dev/hidraw2"]));
+        assert!(r1.bwrap_args.windows(3).any(|w| w == ["--ro-bind", "/dev/null", "/dev/hidraw3"]));
+
+        // Collision on seat 2 sharing seat 1's hidraw must be rejected.
+        let collision = DeviceId::from_nodes(
+            vec![PathBuf::from("/dev/input/event12")],
+            vec![PathBuf::from("/dev/hidraw2")],
+        );
+        assert!(matches!(
+            backend.isolate_seat(2, &[collision]),
+            Err(BackendError::SecurityPolicy(_))
+        ));
+
+        // Disjoint DualSense for seat 2 succeeds and hides seat 1's nodes.
+        let r2 = backend.isolate_seat(2, &[ds_p2]).expect("seat 2");
+        assert_eq!(r2.allowed_hidraw, vec![PathBuf::from("/dev/hidraw3")]);
+        assert!(r2.masked_hidraw.contains(&PathBuf::from("/dev/hidraw2")));
+
+        // Release frees ownership cleanly.
+        backend.release_seat(1).expect("release 1");
+        let bad_hid = DeviceId::from_nodes(vec![], vec![PathBuf::from("/dev/hidrawX")]);
+        assert!(matches!(
+            backend.isolate_seat(1, &[bad_hid]),
+            Err(BackendError::DeviceValidation(_))
+        ));
+        let uinput_dev = DeviceId::from_nodes(vec![PathBuf::from("/dev/uinput")], vec![]);
+        assert!(matches!(
+            backend.isolate_seat(1, &[uinput_dev]),
+            Err(BackendError::SecurityPolicy(_))
+        ));
     }
 }

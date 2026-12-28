@@ -1,11 +1,311 @@
 //! Per-player PipeWire/PulseAudio sink helper (`split-audio`).
 
+use crate::backend::{
+    AudioBackend, AudioPolicy, BackendError, SeatAudioEnv, validate_seat_id,
+};
 use crate::sysutil::{ensure_dir_0700, split_run_dir, valid_slug, which};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+/// Minimum PipeWire version recommended for isolated game client graphs (`CVE-2026-133004`).
+pub const MIN_SAFE_PIPEWIRE_VERSION: (u32, u32, u32) = (1, 6, 12);
+
+/// Security guidance note applied whenever PipeWire audio routing is configured.
+pub const PIPEWIRE_CVE_2026_133004_NOTE: &str = "Prefer native PipeWire >= 1.6.12 client graph isolation and avoid exposing unrestricted PulseAudio sockets (CVE-2026-133004).";
+
+/// Parses a `major.minor.patch` triplet from `pw-cli --version` or `pipewire --version` output.
+#[must_use]
+pub fn parse_pipewire_version(raw: &str) -> Option<(u32, u32, u32)> {
+    for token in raw.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')')) {
+        let trimmed = token.trim_start_matches('v');
+        let mut parts = trimmed.split('.');
+        let Ok(maj) = parts.next()?.parse::<u32>() else {
+            continue;
+        };
+        let Ok(min) = parts.next()?.parse::<u32>() else {
+            continue;
+        };
+        let patch_s = parts.next().unwrap_or("0");
+        let digits: String = patch_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let patch = digits.parse::<u32>().unwrap_or(0);
+        return Some((maj, min, patch));
+    }
+    None
+}
+
+/// Returns a warning if the detected PipeWire version is older than `1.6.12` (`CVE-2026-133004`).
+#[must_use]
+pub fn check_pipewire_version_warning(version: Option<&str>) -> Option<String> {
+    let ver = version.and_then(parse_pipewire_version)?;
+    if ver < MIN_SAFE_PIPEWIRE_VERSION {
+        Some(format!(
+            "PipeWire {}.{}.{} < 1.6.12 (CVE-2026-133004 risk); {PIPEWIRE_CVE_2026_133004_NOTE}",
+            ver.0, ver.1, ver.2
+        ))
+    } else {
+        None
+    }
+}
+
+/// Validates a PipeWire sink target node name.
+pub fn validate_sink_target(raw: &str) -> Result<String, BackendError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid sink_target length: {}",
+            trimmed.len()
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        return Err(BackendError::InvalidInput(format!(
+            "sink_target contains disallowed characters: {trimmed:?}"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn detect_host_pipewire_version() -> Option<String> {
+    let bin = which("pipewire").or_else(|| which("pw-cli"))?;
+    let out = Command::new(bin).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.contains('.'))
+        .or_else(|| text.lines().next())
+        .map(str::trim)?;
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_owned())
+    }
+}
+
+/// `split-audio` [`AudioBackend`] preferring native PipeWire with microphone isolation.
+///
+/// Masks the host PulseAudio compatibility socket (`pulse/native`) and unsets `PULSE_SERVER` /
+/// `PULSE_SOURCE` / `PIPEWIRE_SOURCE` to avoid unrestricted PulseAudio exposure
+/// (`CVE-2026-133004`).
+pub struct SplitAudioBackend {
+    slug: String,
+    runtime_dir: PathBuf,
+    players: u8,
+    create_sinks: bool,
+    pipewire_version: Option<String>,
+    active_seats: Mutex<BTreeMap<u8, Option<String>>>,
+}
+
+impl SplitAudioBackend {
+    pub fn new(slug: impl Into<String>, runtime_dir: PathBuf, players: u8) -> Result<Self, BackendError> {
+        let slug = slug.into();
+        if !valid_slug(&slug) {
+            return Err(BackendError::InvalidInput(format!("invalid slug: {slug:?}")));
+        }
+        if !(1..=16).contains(&players) {
+            return Err(BackendError::InvalidInput(format!(
+                "players must be in 1..=16 (got {players})"
+            )));
+        }
+        if !runtime_dir.is_absolute() {
+            return Err(BackendError::InvalidInput(format!(
+                "runtime_dir must be absolute: {}",
+                runtime_dir.display()
+            )));
+        }
+        Ok(Self {
+            slug,
+            runtime_dir,
+            players,
+            create_sinks: false,
+            pipewire_version: detect_host_pipewire_version(),
+            active_seats: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    #[must_use]
+    pub fn with_pipewire_version(mut self, version: Option<String>) -> Self {
+        self.pipewire_version = version;
+        self
+    }
+
+    #[must_use]
+    pub fn with_sink_creation(mut self, enabled: bool) -> Self {
+        self.create_sinks = enabled;
+        self
+    }
+
+    fn per_seat_sink_name(&self, seat: u8) -> String {
+        let safe_slug: String = self
+            .slug
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        format!("split_{safe_slug}_p{seat}")
+    }
+}
+
+impl AudioBackend for SplitAudioBackend {
+    fn configure_seat(
+        &self,
+        seat: u8,
+        policy: AudioPolicy,
+        sink_target: Option<&str>,
+    ) -> Result<SeatAudioEnv, BackendError> {
+        validate_seat_id(seat)?;
+        let validated_target = match sink_target {
+            Some(t) => Some(validate_sink_target(t)?),
+            None => None,
+        };
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PIPEWIRE_RUNTIME_DIR".into(),
+            self.runtime_dir.to_string_lossy().into_owned(),
+        );
+        env.insert("PIPEWIRE_REMOTE".into(), "pipewire-0".into());
+        env.insert("SPLIT_AUDIO_POLICY".into(), policy.as_str().into());
+        env.insert("SPLIT_AUDIO_MIC_ISOLATED".into(), "1".into());
+
+        // Prefer native PipeWire client graph and block unrestricted PulseAudio compatibility socket.
+        let allowed_runtime_sockets = vec![self.runtime_dir.join("pipewire-0")];
+        let masked_runtime_sockets = vec![
+            self.runtime_dir.join("pulse/native"),
+            self.runtime_dir.join("pulse"),
+        ];
+        let unset_env = vec![
+            "PULSE_SERVER".into(),
+            "PULSE_COOKIE".into(),
+            "PULSE_SINK".into(),
+            "PULSE_SOURCE".into(),
+            "PIPEWIRE_SOURCE".into(),
+            "PIPEWIRE_DEFAULT_SOURCE".into(),
+        ];
+
+        let mut warnings = Vec::new();
+        if let Some(w) = check_pipewire_version_warning(self.pipewire_version.as_deref()) {
+            warnings.push(w);
+        }
+
+        let resolved_sink = match policy {
+            AudioPolicy::TvBalanced => {
+                let scale = 1.0_f32 / f32::from(self.players.max(1));
+                env.insert("SPLIT_AUDIO_VOLUME_SCALE".into(), format!("{scale:.2}"));
+                validated_target
+            }
+            AudioPolicy::PrimarySeatMusicOnly => {
+                if seat == 1 {
+                    env.insert("SPLIT_AUDIO_MUSIC".into(), "1".into());
+                    env.insert("SPLIT_AUDIO_MUTE_MUSIC".into(), "0".into());
+                } else {
+                    env.insert("SPLIT_AUDIO_MUSIC".into(), "0".into());
+                    env.insert("SPLIT_AUDIO_MUTE_MUSIC".into(), "1".into());
+                }
+                validated_target
+            }
+            AudioPolicy::PerSeatHeadset => {
+                if let Some(target) = validated_target {
+                    Some(target)
+                } else if self.create_sinks {
+                    if seat > 4 {
+                        return Err(BackendError::unsupported(
+                            "split-audio",
+                            "automatic sink creation currently supports seats 1..=4",
+                        ));
+                    }
+                    let created = create_split_sink(&self.slug, u32::from(seat), "null", "")
+                        .map_err(|e| BackendError::CommandFailed {
+                            backend: "split-audio",
+                            message: e,
+                        })?;
+                    if created.is_empty() {
+                        warnings.push(format!(
+                            "Could not create PipeWire sink for seat {seat}; using planned node name."
+                        ));
+                        Some(self.per_seat_sink_name(seat))
+                    } else {
+                        Some(created)
+                    }
+                } else {
+                    Some(self.per_seat_sink_name(seat))
+                }
+            }
+            AudioPolicy::PrimaryOnly => {
+                if seat == 1 {
+                    env.insert("SPLIT_AUDIO_MUTED".into(), "0".into());
+                    validated_target
+                } else {
+                    env.insert("SPLIT_AUDIO_MUTED".into(), "1".into());
+                    if let Some(target) = validated_target {
+                        Some(target)
+                    } else if self.create_sinks && seat <= 4 {
+                        let created = create_split_sink(&self.slug, u32::from(seat), "null", "")
+                            .map_err(|e| BackendError::CommandFailed {
+                                backend: "split-audio",
+                                message: e,
+                            })?;
+                        if created.is_empty() {
+                            Some("auto-null".into())
+                        } else {
+                            Some(created)
+                        }
+                    } else {
+                        Some("auto-null".into())
+                    }
+                }
+            }
+        };
+
+        if let Some(ref sink) = resolved_sink {
+            env.insert("PIPEWIRE_NODE".into(), sink.clone());
+        }
+
+        let mut guard = self
+            .active_seats
+            .lock()
+            .map_err(|_| BackendError::Io("audio seat mutex poisoned".into()))?;
+        guard.insert(seat, resolved_sink.clone());
+
+        Ok(SeatAudioEnv {
+            seat,
+            policy,
+            sink_name: resolved_sink,
+            native_pipewire: true,
+            mic_isolated: true,
+            allowed_runtime_sockets,
+            masked_runtime_sockets,
+            env,
+            unset_env,
+            warnings,
+        })
+    }
+
+    fn release_seat(&self, seat: u8) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let should_cleanup = {
+            let mut guard = self
+                .active_seats
+                .lock()
+                .map_err(|_| BackendError::Io("audio seat mutex poisoned".into()))?;
+            guard.remove(&seat);
+            self.create_sinks && guard.is_empty()
+        };
+        if should_cleanup {
+            cleanup_sinks(Some(&self.slug));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AudioSinkEntry {
@@ -249,5 +549,75 @@ pub fn cli_main(args: &[String]) -> i32 {
             }
         }
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipewire_version_check_flags_cve_2026_133004() {
+        assert_eq!(parse_pipewire_version("Compiled with libpipewire 1.6.11"), Some((1, 6, 11)));
+        assert_eq!(parse_pipewire_version("pipewire 1.6.12"), Some((1, 6, 12)));
+        let warn = check_pipewire_version_warning(Some("1.6.11")).expect("must warn");
+        assert!(warn.contains("CVE-2026-133004"));
+        assert!(check_pipewire_version_warning(Some("1.6.12")).is_none());
+        assert!(check_pipewire_version_warning(Some("1.7.0")).is_none());
+    }
+
+    #[test]
+    fn split_audio_backend_policies_isolate_mic_and_avoid_pulse_socket() {
+        let rt = PathBuf::from("/run/user/1000");
+        let backend = SplitAudioBackend::new("coop-game", rt.clone(), 2)
+            .expect("backend")
+            .with_pipewire_version(Some("1.6.11".into()));
+
+        // TvBalanced
+        let tv = backend
+            .configure_seat(1, AudioPolicy::TvBalanced, Some("alsa_output.hdmi"))
+            .expect("tv");
+        assert!(tv.native_pipewire);
+        assert!(tv.mic_isolated);
+        assert_eq!(tv.allowed_runtime_sockets, vec![rt.join("pipewire-0")]);
+        assert!(tv.masked_runtime_sockets.contains(&rt.join("pulse/native")));
+        assert!(tv.unset_env.iter().any(|k| k == "PULSE_SERVER"));
+        assert!(tv.unset_env.iter().any(|k| k == "PULSE_SOURCE"));
+        assert!(tv.unset_env.iter().any(|k| k == "PIPEWIRE_SOURCE"));
+        assert_eq!(tv.env.get("PIPEWIRE_NODE").map(String::as_str), Some("alsa_output.hdmi"));
+        assert_eq!(tv.env.get("SPLIT_AUDIO_VOLUME_SCALE").map(String::as_str), Some("0.50"));
+        assert!(tv.warnings.iter().any(|w| w.contains("CVE-2026-133004")));
+
+        // PrimarySeatMusicOnly
+        let m1 = backend
+            .configure_seat(1, AudioPolicy::PrimarySeatMusicOnly, None)
+            .expect("m1");
+        let m2 = backend
+            .configure_seat(2, AudioPolicy::PrimarySeatMusicOnly, None)
+            .expect("m2");
+        assert_eq!(m1.env.get("SPLIT_AUDIO_MUSIC").map(String::as_str), Some("1"));
+        assert_eq!(m2.env.get("SPLIT_AUDIO_MUTE_MUSIC").map(String::as_str), Some("1"));
+
+        // PerSeatHeadset
+        let h2 = backend
+            .configure_seat(2, AudioPolicy::PerSeatHeadset, None)
+            .expect("h2");
+        assert_eq!(h2.sink_name.as_deref(), Some("split_coop_game_p2"));
+        assert_eq!(h2.env.get("PIPEWIRE_NODE").map(String::as_str), Some("split_coop_game_p2"));
+
+        // PrimaryOnly
+        let p2 = backend
+            .configure_seat(2, AudioPolicy::PrimaryOnly, None)
+            .expect("p2");
+        assert_eq!(p2.env.get("SPLIT_AUDIO_MUTED").map(String::as_str), Some("1"));
+        assert_eq!(p2.sink_name.as_deref(), Some("auto-null"));
+
+        // Reject invalid sink_target injection
+        assert!(backend
+            .configure_seat(1, AudioPolicy::TvBalanced, Some("sink;rm -rf /"))
+            .is_err());
+
+        backend.release_seat(1).expect("release 1");
+        backend.release_seat(2).expect("release 2");
     }
 }

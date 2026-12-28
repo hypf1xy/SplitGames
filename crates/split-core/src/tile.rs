@@ -1,13 +1,19 @@
 //! Window tiling backend (`split-tile`): KWin via zbus 6 (`zbus::block_on`), Hyprland, Niri.
 
+use crate::backend::{
+    BackendError, CompositorBackend, TileRect, WaylandProtocol, WaylandProtocolCaps,
+    ZonesLayoutHook, require_wayland_protocol, validate_seat_id,
+};
 use crate::sysutil::{
     ensure_dir_0700, parse_kscreen_monitors, run_with_timeout, split_run_dir, which, write_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use zbus::Connection;
@@ -26,6 +32,525 @@ pub struct GeoRect {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+}
+
+impl From<GeoRect> for TileRect {
+    fn from(g: GeoRect) -> Self {
+        Self {
+            x: g.x,
+            y: g.y,
+            width: g.w.max(0) as u32,
+            height: g.h.max(0) as u32,
+        }
+    }
+}
+
+impl TryFrom<TileRect> for GeoRect {
+    type Error = BackendError;
+
+    fn try_from(r: TileRect) -> Result<Self, Self::Error> {
+        r.validate()?;
+        let w = i32::try_from(r.width)
+            .map_err(|_| BackendError::InvalidInput(format!("width overflows i32: {}", r.width)))?;
+        let h = i32::try_from(r.height)
+            .map_err(|_| BackendError::InvalidInput(format!("height overflows i32: {}", r.height)))?;
+        Ok(Self {
+            x: r.x,
+            y: r.y,
+            w,
+            h,
+        })
+    }
+}
+
+/// Validates a compositor window identifier to prevent IPC batch/script injection.
+pub fn validate_window_id(window_id: &str) -> Result<&str, BackendError> {
+    let trimmed = window_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(BackendError::InvalidInput(format!(
+            "window_id must be 1..=128 chars (got len {})",
+            trimmed.len()
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+    {
+        return Err(BackendError::InvalidInput(format!(
+            "window_id contains disallowed characters: {trimmed:?}"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn parse_window_pid(window_id: &str) -> Option<i32> {
+    let raw = window_id
+        .strip_prefix("pid:")
+        .unwrap_or(window_id);
+    raw.parse::<i32>().ok().filter(|&pid| pid > 0)
+}
+
+/// Builds a `hyprctl --batch` command string placing one seat window.
+pub fn build_hyprland_batch_cmd(
+    window_id: &str,
+    rect: TileRect,
+    borderless: bool,
+) -> Result<String, BackendError> {
+    let wid = validate_window_id(window_id)?;
+    let g = GeoRect::try_from(rect)?;
+    let selector = if wid.starts_with("0x") {
+        format!("address:{wid}")
+    } else if let Some(pid) = parse_window_pid(wid) {
+        format!("pid:{pid}")
+    } else {
+        format!("address:{wid}")
+    };
+    let mut cmds = vec![
+        format!("dispatch setfloating {selector}"),
+        format!("dispatch resizewindowpixel exact {} {},{selector}", g.w, g.h),
+        format!("dispatch movewindowpixel exact {} {},{selector}", g.x, g.y),
+    ];
+    if borderless {
+        cmds.push(format!("dispatch setprop {selector} noborder 1"));
+    } else {
+        cmds.push(format!("dispatch setprop {selector} noborder 0"));
+    }
+    Ok(cmds.join(" ; "))
+}
+
+/// Builds `niri msg action ...` argument lists for placing one floating seat window.
+pub fn build_niri_actions(window_id: &str, rect: TileRect) -> Result<Vec<Vec<String>>, BackendError> {
+    let wid = validate_window_id(window_id)?;
+    if !wid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BackendError::InvalidInput(format!(
+            "niri window_id must be numeric (got {wid:?})"
+        )));
+    }
+    let g = GeoRect::try_from(rect)?;
+    Ok(vec![
+        vec!["msg".into(), "action".into(), "move-window-to-floating".into(), "--id".into(), wid.into()],
+        vec!["msg".into(), "action".into(), "set-window-width".into(), "--id".into(), wid.into(), g.w.to_string()],
+        vec!["msg".into(), "action".into(), "set-window-height".into(), "--id".into(), wid.into(), g.h.to_string()],
+        vec!["msg".into(), "action".into(), "move-floating-window".into(), "--id".into(), wid.into(), "-x".into(), g.x.to_string(), "-y".into(), g.y.to_string()],
+    ])
+}
+
+/// Builds spawn-time launch flags for `gamescope --backend headless`.
+pub fn gamescope_headless_launch_args(
+    rect: TileRect,
+    borderless: bool,
+) -> Result<Vec<String>, BackendError> {
+    rect.validate()?;
+    let mut args = vec![
+        "--backend".into(),
+        "headless".into(),
+        "-W".into(),
+        rect.width.to_string(),
+        "-H".into(),
+        rect.height.to_string(),
+    ];
+    if borderless {
+        args.push("--borderless".into());
+    }
+    Ok(args)
+}
+
+#[derive(Debug, Clone)]
+struct SeatPlacement {
+    window_id: String,
+    rect: TileRect,
+    #[allow(dead_code)]
+    borderless: bool,
+}
+
+/// KWin 6 compositor backend using `zbus` scripting IPC.
+pub struct KwinBackend {
+    session_token: Option<String>,
+    seats: Mutex<BTreeMap<u8, SeatPlacement>>,
+}
+
+impl Default for KwinBackend {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl KwinBackend {
+    #[must_use]
+    pub fn new(session_token: Option<String>) -> Self {
+        Self {
+            session_token,
+            seats: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Generates KWin JS for the currently tracked seats (usable in offline tests).
+    pub fn plan_kwin_js(&self) -> Result<String, BackendError> {
+        let guard = self
+            .seats
+            .lock()
+            .map_err(|_| BackendError::Io("kwin seat mutex poisoned".into()))?;
+        let mut geo = Vec::with_capacity(guard.len());
+        let mut pids = Vec::with_capacity(guard.len());
+        let mut extra = Vec::new();
+        for sp in guard.values() {
+            geo.push(GeoRect::try_from(sp.rect)?);
+            if let Some(pid) = parse_window_pid(&sp.window_id) {
+                pids.push(pid);
+            } else {
+                extra.push(sp.window_id.to_ascii_lowercase());
+            }
+        }
+        Ok(build_kwin_js_with_session(
+            &geo,
+            &extra,
+            &pids,
+            self.session_token.as_deref(),
+        ))
+    }
+
+    fn apply_current_script(&self) -> Result<(), BackendError> {
+        let js = self.plan_kwin_js()?;
+        let (js_path, _, _) = tile_paths();
+        write_atomic(&js_path, js.as_bytes(), 0o600)
+            .map_err(|e| BackendError::Io(format!("cannot write tile.js: {e}")))?;
+        let js_path_str = js_path.to_string_lossy().into_owned();
+        zbus::block_on(async {
+            let conn = Connection::session()
+                .await
+                .map_err(|e| BackendError::CommandFailed {
+                    backend: "kwin",
+                    message: e.to_string(),
+                })?;
+            kwin_load_and_run_conn(&conn, &js_path_str)
+                .await
+                .map_err(|message| BackendError::CommandFailed {
+                    backend: "kwin",
+                    message,
+                })
+        })
+    }
+}
+
+impl CompositorBackend for KwinBackend {
+    fn name(&self) -> &'static str {
+        "kwin"
+    }
+
+    fn supports_dynamic_reflow(&self) -> bool {
+        true
+    }
+
+    fn place_seat(
+        &self,
+        seat: u8,
+        window_id: &str,
+        rect: TileRect,
+        borderless: bool,
+    ) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let wid = validate_window_id(window_id)?.to_owned();
+        let _ = GeoRect::try_from(rect)?;
+        {
+            let mut guard = self
+                .seats
+                .lock()
+                .map_err(|_| BackendError::Io("kwin seat mutex poisoned".into()))?;
+            guard.insert(
+                seat,
+                SeatPlacement {
+                    window_id: wid,
+                    rect,
+                    borderless,
+                },
+            );
+        }
+        self.apply_current_script()
+    }
+
+    fn release_seat(&self, seat: u8) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let is_empty = {
+            let mut guard = self
+                .seats
+                .lock()
+                .map_err(|_| BackendError::Io("kwin seat mutex poisoned".into()))?;
+            guard.remove(&seat);
+            guard.is_empty()
+        };
+        if is_empty {
+            unload_kwin_and_cleanup();
+            Ok(())
+        } else {
+            self.apply_current_script()
+        }
+    }
+}
+
+/// Hyprland compositor backend backed by `hyprctl --batch`.
+#[derive(Default)]
+pub struct HyprlandBackend {
+    seats: Mutex<BTreeMap<u8, SeatPlacement>>,
+}
+
+impl CompositorBackend for HyprlandBackend {
+    fn name(&self) -> &'static str {
+        "hyprland"
+    }
+
+    fn supports_dynamic_reflow(&self) -> bool {
+        true
+    }
+
+    fn place_seat(
+        &self,
+        seat: u8,
+        window_id: &str,
+        rect: TileRect,
+        borderless: bool,
+    ) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let batch = build_hyprland_batch_cmd(window_id, rect, borderless)?;
+        if which("hyprctl").is_none() {
+            return Err(BackendError::unsupported(
+                "hyprland",
+                "hyprctl binary not found in PATH",
+            ));
+        }
+        let status = Command::new("hyprctl")
+            .args(["--batch", &batch])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| BackendError::Io(format!("hyprctl exec failed: {e}")))?;
+        if !status.success() {
+            return Err(BackendError::CommandFailed {
+                backend: "hyprland",
+                message: format!("hyprctl exited with {status}"),
+            });
+        }
+        let mut guard = self
+            .seats
+            .lock()
+            .map_err(|_| BackendError::Io("hyprland seat mutex poisoned".into()))?;
+        guard.insert(
+            seat,
+            SeatPlacement {
+                window_id: window_id.trim().to_owned(),
+                rect,
+                borderless,
+            },
+        );
+        Ok(())
+    }
+
+    fn release_seat(&self, seat: u8) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let mut guard = self
+            .seats
+            .lock()
+            .map_err(|_| BackendError::Io("hyprland seat mutex poisoned".into()))?;
+        guard.remove(&seat);
+        Ok(())
+    }
+}
+
+/// Niri compositor backend backed by `niri msg action`.
+#[derive(Default)]
+pub struct NiriBackend {
+    seats: Mutex<BTreeMap<u8, SeatPlacement>>,
+}
+
+impl CompositorBackend for NiriBackend {
+    fn name(&self) -> &'static str {
+        "niri"
+    }
+
+    fn supports_dynamic_reflow(&self) -> bool {
+        true
+    }
+
+    fn place_seat(
+        &self,
+        seat: u8,
+        window_id: &str,
+        rect: TileRect,
+        borderless: bool,
+    ) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let actions = build_niri_actions(window_id, rect)?;
+        if which("niri").is_none() {
+            return Err(BackendError::unsupported(
+                "niri",
+                "niri binary not found in PATH",
+            ));
+        }
+        for args in actions {
+            let status = Command::new("niri")
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| BackendError::Io(format!("niri exec failed: {e}")))?;
+            if !status.success() {
+                return Err(BackendError::CommandFailed {
+                    backend: "niri",
+                    message: format!("niri {:?} exited with {status}", args.first()),
+                });
+            }
+        }
+        let mut guard = self
+            .seats
+            .lock()
+            .map_err(|_| BackendError::Io("niri seat mutex poisoned".into()))?;
+        guard.insert(
+            seat,
+            SeatPlacement {
+                window_id: window_id.trim().to_owned(),
+                rect,
+                borderless,
+            },
+        );
+        Ok(())
+    }
+
+    fn release_seat(&self, seat: u8) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let mut guard = self
+            .seats
+            .lock()
+            .map_err(|_| BackendError::Io("niri seat mutex poisoned".into()))?;
+        guard.remove(&seat);
+        Ok(())
+    }
+}
+
+/// Headless `gamescope` adapter.
+///
+/// Dynamic live window placement is explicitly reported as `Unsupported`; callers should use
+/// [`gamescope_headless_launch_args`] when spawning each headless instance.
+#[derive(Default)]
+pub struct GamescopeHeadlessBackend {
+    seats: Mutex<BTreeMap<u8, SeatPlacement>>,
+}
+
+impl CompositorBackend for GamescopeHeadlessBackend {
+    fn name(&self) -> &'static str {
+        "gamescope-headless"
+    }
+
+    fn supports_dynamic_reflow(&self) -> bool {
+        false
+    }
+
+    fn place_seat(
+        &self,
+        seat: u8,
+        window_id: &str,
+        rect: TileRect,
+        _borderless: bool,
+    ) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let _ = validate_window_id(window_id)?;
+        rect.validate()?;
+        if which("gamescope").is_none() {
+            return Err(BackendError::unsupported(
+                "gamescope-headless",
+                "gamescope binary not found in PATH",
+            ));
+        }
+        Err(BackendError::unsupported(
+            "gamescope-headless",
+            "live window placement/reflow is not supported; pass gamescope_headless_launch_args() at spawn time",
+        ))
+    }
+
+    fn release_seat(&self, seat: u8) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let mut guard = self
+            .seats
+            .lock()
+            .map_err(|_| BackendError::Io("gamescope-headless seat mutex poisoned".into()))?;
+        guard.remove(&seat);
+        Ok(())
+    }
+}
+
+/// Capability-gated adapter for experimental `xx-zones-v1` (`wayland-protocols 1.48/1.49`).
+///
+/// Returns an explicit [`BackendError::Unsupported`] unless the compositor advertises
+/// `xx_zone_manager_v1` and a native [`ZonesLayoutHook`] implementation is injected.
+pub struct XxZonesBackend {
+    caps: WaylandProtocolCaps,
+    hook: Option<Box<dyn ZonesLayoutHook>>,
+}
+
+impl XxZonesBackend {
+    #[must_use]
+    pub fn new(caps: WaylandProtocolCaps, hook: Option<Box<dyn ZonesLayoutHook>>) -> Self {
+        Self { caps, hook }
+    }
+}
+
+impl CompositorBackend for XxZonesBackend {
+    fn name(&self) -> &'static str {
+        "xx-zones"
+    }
+
+    fn supports_dynamic_reflow(&self) -> bool {
+        self.caps.xx_zones_v1 && self.hook.is_some()
+    }
+
+    fn place_seat(
+        &self,
+        seat: u8,
+        window_id: &str,
+        rect: TileRect,
+        _borderless: bool,
+    ) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        let wid = validate_window_id(window_id)?;
+        rect.validate()?;
+        require_wayland_protocol("xx-zones", &self.caps, WaylandProtocol::XxZonesV1)?;
+        let Some(hook) = self.hook.as_deref() else {
+            return Err(BackendError::unsupported(
+                "xx-zones",
+                "xx-zones-v1 global advertised, but no native Wayland client hook is bound",
+            ));
+        };
+        let zone_id = format!("split-seat-{seat}");
+        hook.place_seat_in_zone(seat, wid, &zone_id, rect)
+    }
+
+    fn release_seat(&self, seat: u8) -> Result<(), BackendError> {
+        validate_seat_id(seat)?;
+        require_wayland_protocol("xx-zones", &self.caps, WaylandProtocol::XxZonesV1)?;
+        if self.hook.is_none() {
+            return Err(BackendError::unsupported(
+                "xx-zones",
+                "xx-zones-v1 release requires a bound native Wayland client hook",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Selects a [`CompositorBackend`] matching `preferred` (or auto-detected compositor).
+#[must_use]
+pub fn select_compositor_backend(preferred: &str) -> Box<dyn CompositorBackend> {
+    match preferred.trim().to_ascii_lowercase().as_str() {
+        "gamescope-headless" | "headless" => Box::new(GamescopeHeadlessBackend::default()),
+        "xx-zones" | "xx-zones-v1" => {
+            use crate::backend::{DefaultWaylandProtocolProbe, WaylandProtocolProbe};
+            let caps = DefaultWaylandProtocolProbe.probe_protocols();
+            Box::new(XxZonesBackend::new(caps, None))
+        }
+        other => match detect_wm(other).as_str() {
+            "hyprland" => Box::new(HyprlandBackend::default()),
+            "niri" => Box::new(NiriBackend::default()),
+            _ => Box::new(KwinBackend::default()),
+        },
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1114,5 +1639,73 @@ mod tests {
         ]"#;
         let mons = parse_hyprland_monitors_json(raw);
         assert_eq!(mons, vec![(0, 0, 1920, 1080), (1920, 0, 1080, 1920)]);
+    }
+
+    #[test]
+    fn compositor_backends_validate_ids_and_report_unsupported_honestly() {
+        assert!(validate_window_id("0x55ab12cd").is_ok());
+        assert!(validate_window_id("pid:4321").is_ok());
+        assert!(validate_window_id("bad;exec evil").is_err());
+        assert!(validate_window_id("").is_err());
+
+        let rect = TileRect::new(0, 0, 960, 1080);
+        let hypr = build_hyprland_batch_cmd("0xdeadbeef", rect, true).expect("hypr cmd");
+        assert!(hypr.contains("dispatch setfloating address:0xdeadbeef"));
+        assert!(hypr.contains("dispatch resizewindowpixel exact 960 1080,address:0xdeadbeef"));
+        assert!(hypr.contains("dispatch movewindowpixel exact 0 0,address:0xdeadbeef"));
+        assert!(hypr.contains("noborder 1"));
+
+        let niri_cmds = build_niri_actions("42", rect).expect("niri cmds");
+        assert_eq!(niri_cmds.len(), 4);
+        assert!(build_niri_actions("not-numeric", rect).is_err());
+
+        let gs_args = gamescope_headless_launch_args(rect, true).expect("gs args");
+        assert_eq!(
+            gs_args,
+            vec!["--backend", "headless", "-W", "960", "-H", "1080", "--borderless"]
+        );
+
+        let gs = GamescopeHeadlessBackend::default();
+        assert_eq!(gs.name(), "gamescope-headless");
+        assert!(!gs.supports_dynamic_reflow());
+        let gs_err = gs.place_seat(1, "pid:100", rect, true).expect_err("must be unsupported");
+        assert!(matches!(gs_err, BackendError::Unsupported { backend: "gamescope-headless", .. }));
+
+        let xx = XxZonesBackend::new(WaylandProtocolCaps::default(), None);
+        assert_eq!(xx.name(), "xx-zones");
+        assert!(!xx.supports_dynamic_reflow());
+        let xx_err = xx.place_seat(1, "win-1", rect, true).expect_err("must be unsupported");
+        assert!(matches!(xx_err, BackendError::Unsupported { backend: "xx-zones", .. }));
+
+        let xx_adv = XxZonesBackend::new(
+            WaylandProtocolCaps {
+                xx_zones_v1: true,
+                ..WaylandProtocolCaps::default()
+            },
+            None,
+        );
+        assert!(!xx_adv.supports_dynamic_reflow());
+        assert!(matches!(
+            xx_adv.place_seat(1, "win-1", rect, true),
+            Err(BackendError::Unsupported { backend: "xx-zones", .. })
+        ));
+    }
+
+    #[test]
+    fn kwin_backend_plans_script_from_tracked_seats() {
+        let kb = KwinBackend::new(Some("sess_2026-p110".into()));
+        assert_eq!(kb.name(), "kwin");
+        assert!(kb.supports_dynamic_reflow());
+        kb.seats.lock().unwrap().insert(
+            1,
+            SeatPlacement {
+                window_id: "pid:2222".into(),
+                rect: TileRect::new(0, 0, 960, 1080),
+                borderless: true,
+            },
+        );
+        let js = kb.plan_kwin_js().expect("kwin js");
+        assert!(js.contains("targetPids = [2222]"));
+        assert!(js.contains(r#"sessionToken = "sess_2026-p110""#));
     }
 }
