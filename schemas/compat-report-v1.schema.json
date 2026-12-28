@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CompatReportEntry",
+  "description": "Opt-in, zero-PII compatibility report line written to `compat-report.jsonl` (Section 6.10).\n\nForbidden fields (must never appear in schema or values):\n`hostname`, username, absolute home path, IP address, SteamID64, serial number, device UUID.",
+  "type": "object",
+  "properties": {
+    "compositor": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "failure_stage": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "game_build_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "gamescope": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "gpu_vendor": {
+      "$ref": "#/$defs/GpuVendor"
+    },
+    "kernel": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "outcome": {
+      "$ref": "#/$defs/ReportOutcome"
+    },
+    "probes": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ProbeStatus"
+      }
+    },
+    "proton": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "recipe_slug": {
+      "type": "string"
+    },
+    "recipe_version": {
+      "$ref": "#/$defs/SemVer"
+    },
+    "schema": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "recipe_slug",
+    "recipe_version",
+    "gpu_vendor",
+    "probes",
+    "outcome"
+  ],
+  "$defs": {
+    "GpuVendor": {
+      "description": "Coarse GPU vendor classification (zero device/PCI serials or UUIDs).",
+      "type": "string",
+      "enum": [
+        "amd",
+        "nvidia",
+        "intel",
+        "software",
+        "unknown"
+      ]
+    },
+    "ProbeStatus": {
+      "description": "Known probe status values recorded in `receipt.json` and `compat-report.jsonl`.",
+      "type": "string",
+      "enum": [
+        "pass",
+        "fail",
+        "skipped",
+        "human_confirmed",
+        "not_run"
+      ]
+    },
+    "ReportOutcome": {
+      "description": "Overall verification run outcome.",
+      "type": "string",
+      "enum": [
+        "pass",
+        "fail"
+      ]
+    },
+    "SemVer": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    }
+  }
+}

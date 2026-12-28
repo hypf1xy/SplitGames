@@ -7,6 +7,7 @@ pub mod error;
 pub mod lock;
 pub mod mixin;
 pub mod plan;
+pub mod receipt;
 pub mod recipe;
 pub mod schema;
 pub mod types;
@@ -25,6 +26,12 @@ pub use plan::{
     ConfigDiffAction, ConfigKeyDiff, HostSummary, PLAN_LOCK_SCHEMA, PatchPlanStatus, PlanLock,
     PlannedPatch, SeatPlan,
 };
+pub use receipt::{
+    COMPAT_REPORT_SCHEMA, CompatReportEntry, GpuVendor, ProbeCheckResult, ProbeStatus,
+    RECEIPT_SCHEMA, ReportOutcome, VerificationReceipt, contains_forbidden_pii,
+    parse_compat_report_json, parse_receipt_json, sanitize_no_pii_label,
+    validate_compat_report_entry, validate_receipt,
+};
 pub use recipe::{
     AudioProfile, AudioSpec, BootPolicy, CapabilitiesSpec, ConfigFormat, ConfigMergeMode, ConfigOp,
     ConfigPatchEntry, ConfigRoot, HwidMode, InputRoutingSpec, LanDiscoverySpec, LaunchSpec,
@@ -35,8 +42,8 @@ pub use recipe::{
     VfsSpec,
 };
 pub use schema::{
-    generate_schema_json, plan_lock_v1_schema_json, recipe_lock_v1_schema_json,
-    recipe_v2_schema_json,
+    compat_report_v1_schema_json, generate_schema_json, plan_lock_v1_schema_json,
+    receipt_v1_schema_json, recipe_lock_v1_schema_json, recipe_v2_schema_json,
 };
 pub use types::{
     CapabilityTier, FsReadAlias, FsWriteAlias, GameMode, NetworkMode, NtsyncMode, PortRule,

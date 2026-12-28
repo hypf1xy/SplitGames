@@ -7,10 +7,13 @@ use std::path::PathBuf;
 
 use semver::Version;
 use split_handler_spec::{
-    CapabilityTier, CliErrorEnvelope, ErrorCode, HostSummary, NetworkStrategy, PLAN_LOCK_SCHEMA,
-    PlanLock, SeatPlan, Timestamp, VfsStrategy, has_forbidden_binary_ext, parse_plan_lock_json,
-    parse_recipe_lock_toml, parse_recipe_toml, plan_lock_v1_schema_json,
-    recipe_lock_v1_schema_json, recipe_v2_schema_json,
+    COMPAT_REPORT_SCHEMA, CapabilityTier, CliErrorEnvelope, CompatReportEntry, ErrorCode,
+    GpuVendor, HostSummary, NetworkStrategy, PLAN_LOCK_SCHEMA, PlanLock, ProbeCheckResult,
+    ProbeStatus, RECEIPT_SCHEMA, ReportOutcome, SeatPlan, Timestamp, VerificationReceipt,
+    VfsStrategy, compat_report_v1_schema_json, has_forbidden_binary_ext,
+    parse_compat_report_json, parse_plan_lock_json, parse_receipt_json, parse_recipe_lock_toml,
+    parse_recipe_toml, plan_lock_v1_schema_json, recipe_lock_v1_schema_json,
+    recipe_v2_schema_json,
 };
 
 const LETHAL_COMPANY_RECIPE: &str = r#"
@@ -138,6 +141,10 @@ fn schema_files_match_rust_types() {
     check_or_update_schema(
         "plan-lock-v1.schema.json",
         &plan_lock_v1_schema_json().expect("plan lock schema"),
+    );
+    check_or_update_schema(
+        "compat-report-v1.schema.json",
+        &compat_report_v1_schema_json().expect("compat report schema"),
     );
 }
 
@@ -345,4 +352,82 @@ fn validates_aob_patterns_and_rfc6901_pointers() {
         "{LETHAL_COMPANY_RECIPE}\n[[patches]]\nkind = \"aob\"\nfile = \"game.exe\"\npattern = \"48 8B 4? ?? 74 10\"\nreplace_at = 4\nreplace_bytes = \"EB\"\n"
     );
     assert!(parse_recipe_toml(&ok_aob).is_ok());
+}
+
+#[test]
+fn compat_report_and_receipt_enforce_zero_pii_and_deny_unknown_fields() {
+    let mut probes = BTreeMap::new();
+    probes.insert("window_visible".to_string(), ProbeStatus::Pass);
+    probes.insert("pad_own_only".to_string(), ProbeStatus::Pass);
+    probes.insert("game_dir_untouched".to_string(), ProbeStatus::Pass);
+
+    let receipt = VerificationReceipt {
+        schema: RECEIPT_SCHEMA.to_string(),
+        generated_at: Timestamp::parse("2026-12-28T10:00:00Z").unwrap(),
+        recipe_slug: "lethal-company".to_string(),
+        recipe_version: Version::new(2, 0, 0),
+        players: 2,
+        compat_report_opt_in: false,
+        game_build_sha256: Some(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        ),
+        proton: Some("GE-Proton11-18".to_string()),
+        gamescope: Some("3.17.2".to_string()),
+        kernel: Some("7.3.x".to_string()),
+        gpu_vendor: GpuVendor::Amd,
+        compositor: Some("kwin-wayland".to_string()),
+        probe_results: vec![
+            ProbeCheckResult {
+                probe: "window_visible".to_string(),
+                status: ProbeStatus::Pass,
+                after_sec: Some(45),
+                measured: Some("2/2".to_string()),
+                detail: None,
+            },
+            ProbeCheckResult {
+                probe: "pad_own_only".to_string(),
+                status: ProbeStatus::Pass,
+                after_sec: Some(45),
+                measured: Some("own_only".to_string()),
+                detail: None,
+            },
+            ProbeCheckResult {
+                probe: "game_dir_untouched".to_string(),
+                status: ProbeStatus::Pass,
+                after_sec: Some(45),
+                measured: Some("42 files verified".to_string()),
+                detail: None,
+            },
+        ],
+        lobby_join: ProbeStatus::HumanConfirmed,
+        outcome: ReportOutcome::Pass,
+        failure_stage: None,
+    };
+
+    let receipt_json = serde_json::to_string_pretty(&receipt).expect("serialize receipt");
+    let decoded_receipt = parse_receipt_json(&receipt_json).expect("valid receipt");
+    assert_eq!(decoded_receipt, receipt);
+
+    let compat = receipt.to_compat_report().expect("project compat report");
+    assert_eq!(compat.schema, COMPAT_REPORT_SCHEMA);
+    assert_eq!(compat.probes.get("lobby_join"), Some(&ProbeStatus::HumanConfirmed));
+    let compat_json = serde_json::to_string(&compat).expect("serialize compat");
+    let decoded_compat: CompatReportEntry =
+        parse_compat_report_json(&compat_json).expect("valid compat report");
+    assert_eq!(decoded_compat, compat);
+
+    // Unknown field (PII field like hostname) must be rejected by deny_unknown_fields.
+    let with_hostname = compat_json.replacen("{", r#"{"hostname":"my-pc","#, 1);
+    assert!(parse_compat_report_json(&with_hostname).is_err());
+
+    // Embedded PII inside valid field names must also be rejected.
+    for bad in [
+        compat_json.replace("GE-Proton11-18", "/home/alice/proton/GE-Proton11-18"),
+        compat_json.replace("kwin-wayland", "192.168.1.42"),
+        compat_json.replace("kwin-wayland", "76561198000000001"),
+        compat_json.replace("kwin-wayland", "550e8400-e29b-41d4-a716-446655440000"),
+        compat_json.replace("7.3.x", "fe80::1"),
+    ] {
+        assert!(parse_compat_report_json(&bad).is_err(), "PII leaked past validator: {bad}");
+    }
 }

@@ -436,6 +436,27 @@ pub fn validate_recipe(recipe: &RecipeV2) -> Result<(), SpecError> {
         }
     }
 
+    for probe in &recipe.verify {
+        for &port in probe
+            .expected_ports_udp
+            .iter()
+            .chain(probe.expected_ports_tcp.iter())
+        {
+            if port == 0 {
+                return Err(SpecError::schema(
+                    "verify[].expected_ports_udp/tcp entries must be 1..=65535",
+                ));
+            }
+        }
+        if let Some(var) = probe.min_nonzero_frame_variance
+            && (!var.is_finite() || var < 0.0)
+        {
+            return Err(SpecError::schema(
+                "verify[].min_nonzero_frame_variance must be a finite number >= 0.0",
+            ));
+        }
+    }
+
     Ok(())
 }
 

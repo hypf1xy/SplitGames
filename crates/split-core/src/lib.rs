@@ -60,4 +60,5 @@ pub mod sandbox;
 pub mod save_guard;
 pub mod sigpatch;
 pub mod stagger;
+pub mod verify;
 pub mod virtual_pad;

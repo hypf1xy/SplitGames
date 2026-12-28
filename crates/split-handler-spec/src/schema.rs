@@ -7,6 +7,7 @@ use schemars::generate::SchemaSettings;
 use crate::error::SpecError;
 use crate::lock::RecipeLock;
 use crate::plan::PlanLock;
+use crate::receipt::{CompatReportEntry, VerificationReceipt};
 use crate::recipe::RecipeV2;
 
 /// Generates a deterministic JSON Schema Draft 2020-12 document for `T`.
@@ -30,4 +31,12 @@ pub fn recipe_lock_v1_schema_json() -> Result<String, SpecError> {
 
 pub fn plan_lock_v1_schema_json() -> Result<String, SpecError> {
     generate_schema_json::<PlanLock>()
+}
+
+pub fn compat_report_v1_schema_json() -> Result<String, SpecError> {
+    generate_schema_json::<CompatReportEntry>()
+}
+
+pub fn receipt_v1_schema_json() -> Result<String, SpecError> {
+    generate_schema_json::<VerificationReceipt>()
 }

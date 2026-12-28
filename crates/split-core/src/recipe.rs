@@ -372,7 +372,7 @@ fn expand_user(p: &str) -> PathBuf {
 pub fn cli_main(args: &[String]) -> i32 {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "Usage: split-recipe validate <recipe.toml> [--opt k=v] [--json] | check <recipe.toml> --matrix [--json] [--opt k=v] [--profile NAME] [--legacy-netns] [--game-dir DIR] [--build-id ID] [--strict-build] | --list | --import <json|zip> <slug> [--keep-hooks] | --export <slug> <out.zip> | --fetch-index <https://...> | --install-remote <https://...> <slug> [--sha256 HEX]"
+            "Usage: split-recipe validate <recipe.toml> [--opt k=v] [--json] | check <recipe.toml> --matrix [--json] [--opt k=v] [--profile NAME] [--legacy-netns] [--game-dir DIR] [--build-id ID] [--strict-build] | verify <recipe.toml> [opts...] | --list | --import <json|zip> <slug> [--keep-hooks] | --export <slug> <out.zip> | --fetch-index <https://...> | --install-remote <https://...> <slug> [--sha256 HEX]"
         );
         return 0;
     }
@@ -382,6 +382,10 @@ pub fn cli_main(args: &[String]) -> i32 {
     match cmd {
         "validate" | "--validate" => cli_validate(&args[1..]),
         "check" | "--check" => cli_check(&args[1..]),
+        "verify" | "--verify" => {
+            let json_mode = args[1..].iter().any(|a| a == "--json");
+            crate::verify::cli_verify(&args[1..], json_mode)
+        }
         "--list" => {
             let _ = fs::create_dir_all(&hdir);
             let mut names: Vec<String> = fs::read_dir(&hdir)

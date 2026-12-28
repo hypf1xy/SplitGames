@@ -2009,7 +2009,7 @@ fn parse_kv_arg(raw: &str, flag: &str) -> Result<(String, String), PlanError> {
     Ok((k.trim().to_string(), v.trim().to_string()))
 }
 
-fn parse_opt_kv(raw: &str) -> Result<(String, String), PlanError> {
+pub(crate) fn parse_opt_kv(raw: &str) -> Result<(String, String), PlanError> {
     let Some((k, v)) = raw.split_once('=') else {
         return Err(PlanError::new(
             ErrorCode::SchemaInvalid,
@@ -2064,11 +2064,11 @@ fn emit_err(err: &PlanError, json_mode: bool) -> i32 {
     err.exit_code()
 }
 
-/// Dispatches `split-handler <plan|diff|apply|rollback|migrate>` subcommands.
+/// Dispatches `split-handler <plan|diff|apply|rollback|migrate|verify>` subcommands.
 /// Returns `None` when the invocation belongs to the legacy handler CLI.
 pub fn cli_subcommand(args: &[String]) -> Option<i32> {
     let cmd = args.first().map(String::as_str)?;
-    if !matches!(cmd, "plan" | "diff" | "apply" | "rollback" | "migrate") {
+    if !matches!(cmd, "plan" | "diff" | "apply" | "rollback" | "migrate" | "verify") {
         return None;
     }
     let rest = &args[1..];
@@ -2080,6 +2080,7 @@ pub fn cli_subcommand(args: &[String]) -> Option<i32> {
         "apply" => cli_apply(rest, json_mode),
         "rollback" => cli_rollback(rest, json_mode),
         "migrate" => crate::handler_migrate::cli_migrate(rest, json_mode),
+        "verify" => crate::verify::cli_verify(rest, json_mode),
         _ => unreachable!(),
     };
     Some(code)
