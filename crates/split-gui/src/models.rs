@@ -82,12 +82,49 @@ pub struct RecipeOptionsBundle {
     pub rows: Vec<RecipeOptionRow>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermissionRow {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    pub added: bool,
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustCardBundle {
+    pub slug: String,
+    pub name: String,
+    pub version: String,
+    /// Capability tier label: `tier0`..`tier3` or `legacy`.
+    pub tier: String,
+    /// Trust tier: `unsigned`, `author_signed`, or `hub_verified`.
+    pub trust: String,
+    /// SHA-256 of the recipe source (empty when unavailable).
+    pub sha256: String,
+    /// `splitgames://verify` QR payload (empty when no SHA-256 is available).
+    pub qr_uri: String,
+    /// JSON `{"size":N,"quiet":4,"rows":["01..",...]}` for the QR canvas (empty on failure).
+    pub qr_matrix_json: String,
+    pub has_baseline: bool,
+    pub baseline_version: String,
+    pub needs_approval: bool,
+    pub tier_raised: bool,
+    pub tier_before: String,
+    pub tier_after: String,
+    /// Current permissions with `added`/`removed` flags from the pending diff.
+    pub permissions: Vec<PermissionRow>,
+    /// Only the diff entries (added + removed), for the update dialog.
+    pub diff_rows: Vec<PermissionRow>,
+}
+
 #[derive(Default)]
 struct ModelStore {
     games: Arc<Vec<GameRow>>,
     pads: Arc<Vec<PadRow>>,
     profiles: Arc<Vec<ProfileRow>>,
     recipe_options: BTreeMap<String, Arc<RecipeOptionsBundle>>,
+    trust_cards: BTreeMap<String, Arc<TrustCardBundle>>,
 }
 
 fn store() -> &'static RwLock<ModelStore> {
@@ -243,6 +280,52 @@ fn read_recipe_options(slug: &str) -> Arc<RecipeOptionsBundle> {
                 ..Default::default()
             })
         })
+}
+
+pub fn publish_trust_card(bundle: TrustCardBundle) {
+    if bundle.slug.is_empty() {
+        return;
+    }
+    if let Ok(mut s) = store().write() {
+        s.trust_cards.insert(bundle.slug.clone(), Arc::new(bundle));
+    }
+}
+
+pub fn clear_trust_card(slug: &str) {
+    if slug.is_empty() {
+        return;
+    }
+    if let Ok(mut s) = store().write() {
+        s.trust_cards.remove(slug);
+    }
+}
+
+fn read_trust_card(slug: &str) -> Arc<TrustCardBundle> {
+    if slug.is_empty() {
+        return Arc::new(TrustCardBundle::default());
+    }
+    store()
+        .read()
+        .ok()
+        .and_then(|s| s.trust_cards.get(slug).cloned())
+        .unwrap_or_else(|| {
+            Arc::new(TrustCardBundle {
+                slug: slug.to_string(),
+                ..Default::default()
+            })
+        })
+}
+
+/// True when the selected game has a pending permission/tier approval that blocks launching.
+pub fn trust_needs_approval(slug: &str) -> bool {
+    if slug.is_empty() {
+        return false;
+    }
+    store()
+        .read()
+        .ok()
+        .and_then(|s| s.trust_cards.get(slug).cloned())
+        .is_some_and(|b| b.needs_approval)
 }
 
 #[cxx_qt::bridge]
@@ -522,6 +605,94 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "maxAt"]
         fn max_at(self: &RecipeOptionsModel, row: i32) -> i32;
+
+        // ---- TrustCardModel ----
+        #[qobject]
+        #[qml_element]
+        #[base = QAbstractListModel]
+        #[qproperty(i32, count)]
+        #[qproperty(QString, slug)]
+        #[qproperty(QString, name)]
+        #[qproperty(QString, version)]
+        #[qproperty(QString, tier)]
+        #[qproperty(QString, trust)]
+        #[qproperty(QString, sha256)]
+        #[qproperty(QString, qr_uri, cxx_name = "qrUri")]
+        #[qproperty(QString, qr_matrix_json, cxx_name = "qrMatrixJson")]
+        #[qproperty(bool, has_baseline, cxx_name = "hasBaseline")]
+        #[qproperty(QString, baseline_version, cxx_name = "baselineVersion")]
+        #[qproperty(bool, needs_approval, cxx_name = "needsApproval")]
+        #[qproperty(bool, tier_raised, cxx_name = "tierRaised")]
+        #[qproperty(QString, tier_before, cxx_name = "tierBefore")]
+        #[qproperty(QString, tier_after, cxx_name = "tierAfter")]
+        type TrustCardModel = super::TrustCardModelRust;
+
+        #[inherit]
+        #[cxx_name = "beginResetModel"]
+        fn begin_reset_model(self: Pin<&mut TrustCardModel>);
+
+        #[inherit]
+        #[cxx_name = "endResetModel"]
+        fn end_reset_model(self: Pin<&mut TrustCardModel>);
+
+        #[cxx_override]
+        #[cxx_name = "rowCount"]
+        fn row_count(self: &TrustCardModel, parent: &QModelIndex) -> i32;
+
+        #[cxx_override]
+        fn data(self: &TrustCardModel, index: &QModelIndex, role: i32) -> QVariant;
+
+        #[cxx_override]
+        #[cxx_name = "roleNames"]
+        fn role_names(self: &TrustCardModel) -> QHash_i32_QByteArray;
+
+        #[qinvokable]
+        #[cxx_name = "syncForSlug"]
+        fn sync_for_slug(self: Pin<&mut TrustCardModel>, slug: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "syncFromStore"]
+        fn sync_from_store(self: Pin<&mut TrustCardModel>);
+
+        // ---- TrustDiffModel ----
+        #[qobject]
+        #[qml_element]
+        #[base = QAbstractListModel]
+        #[qproperty(i32, count)]
+        #[qproperty(QString, tier_before, cxx_name = "tierBefore")]
+        #[qproperty(QString, tier_after, cxx_name = "tierAfter")]
+        #[qproperty(bool, tier_raised, cxx_name = "tierRaised")]
+        #[qproperty(bool, requires_confirmation, cxx_name = "requiresConfirmation")]
+        #[qproperty(i32, added_count, cxx_name = "addedCount")]
+        #[qproperty(i32, removed_count, cxx_name = "removedCount")]
+        type TrustDiffModel = super::TrustDiffModelRust;
+
+        #[inherit]
+        #[cxx_name = "beginResetModel"]
+        fn begin_reset_model(self: Pin<&mut TrustDiffModel>);
+
+        #[inherit]
+        #[cxx_name = "endResetModel"]
+        fn end_reset_model(self: Pin<&mut TrustDiffModel>);
+
+        #[cxx_override]
+        #[cxx_name = "rowCount"]
+        fn row_count(self: &TrustDiffModel, parent: &QModelIndex) -> i32;
+
+        #[cxx_override]
+        fn data(self: &TrustDiffModel, index: &QModelIndex, role: i32) -> QVariant;
+
+        #[cxx_override]
+        #[cxx_name = "roleNames"]
+        fn role_names(self: &TrustDiffModel) -> QHash_i32_QByteArray;
+
+        #[qinvokable]
+        #[cxx_name = "syncForSlug"]
+        fn sync_for_slug(self: Pin<&mut TrustDiffModel>, slug: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "syncFromStore"]
+        fn sync_from_store(self: Pin<&mut TrustDiffModel>);
     }
 }
 
@@ -563,6 +734,17 @@ const OPT_ROLE_HAS_MAX: i32 = 264;
 const OPT_ROLE_MAX: i32 = 265;
 const OPT_ROLE_PATTERN: i32 = 266;
 const OPT_ROLE_CHOICES_TEXT: i32 = 267;
+
+const TRUST_ROLE_ID: i32 = 257;
+const TRUST_ROLE_KIND: i32 = 258;
+const TRUST_ROLE_TARGET: i32 = 259;
+const TRUST_ROLE_ADDED: i32 = 260;
+const TRUST_ROLE_REMOVED: i32 = 261;
+
+const DIFF_ROLE_ID: i32 = 257;
+const DIFF_ROLE_KIND: i32 = 258;
+const DIFF_ROLE_TARGET: i32 = 259;
+const DIFF_ROLE_CHANGE: i32 = 260;
 
 #[derive(Default)]
 pub struct GameListModelRust {
@@ -1109,5 +1291,175 @@ impl qobject::RecipeOptionsModel {
             .ok()
             .and_then(|i| self.rust().bundle.rows.get(i))
             .map_or(100_000_000, |o| if o.has_max { o.max_val } else { 100_000_000 })
+    }
+}
+
+#[derive(Default)]
+pub struct TrustCardModelRust {
+    count: i32,
+    slug: QString,
+    name: QString,
+    version: QString,
+    tier: QString,
+    trust: QString,
+    sha256: QString,
+    qr_uri: QString,
+    qr_matrix_json: QString,
+    has_baseline: bool,
+    baseline_version: QString,
+    needs_approval: bool,
+    tier_raised: bool,
+    tier_before: QString,
+    tier_after: QString,
+    bundle: Arc<TrustCardBundle>,
+}
+
+impl qobject::TrustCardModel {
+    fn row_count(&self, parent: &QModelIndex) -> i32 {
+        if parent.is_valid() {
+            return 0;
+        }
+        self.rust().bundle.permissions.len() as i32
+    }
+
+    fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
+        let Ok(idx) = usize::try_from(index.row()) else {
+            return QVariant::default();
+        };
+        let Some(p) = self.rust().bundle.permissions.get(idx) else {
+            return QVariant::default();
+        };
+        match role {
+            TRUST_ROLE_ID => QVariant::from(&QString::from(p.id.as_str())),
+            TRUST_ROLE_KIND => QVariant::from(&QString::from(p.kind.as_str())),
+            TRUST_ROLE_TARGET => QVariant::from(&QString::from(p.target.as_str())),
+            TRUST_ROLE_ADDED => QVariant::from(&p.added),
+            TRUST_ROLE_REMOVED => QVariant::from(&p.removed),
+            _ => QVariant::default(),
+        }
+    }
+
+    fn role_names(&self) -> QHash_i32_QByteArray {
+        let mut h = QHash_i32_QByteArray::default();
+        h.insert(TRUST_ROLE_ID, QByteArray::from("permId"));
+        h.insert(TRUST_ROLE_KIND, QByteArray::from("permKind"));
+        h.insert(TRUST_ROLE_TARGET, QByteArray::from("permTarget"));
+        h.insert(TRUST_ROLE_ADDED, QByteArray::from("permAdded"));
+        h.insert(TRUST_ROLE_REMOVED, QByteArray::from("permRemoved"));
+        h
+    }
+
+    pub fn sync_for_slug(mut self: Pin<&mut Self>, slug: &QString) {
+        let sg = slug.to_string();
+        let next = read_trust_card(&sg);
+        if self.slug().to_string() == sg && *self.rust().bundle == *next {
+            return;
+        }
+        self.as_mut().set_slug(QString::from(sg.as_str()));
+        self.as_mut().set_name(QString::from(next.name.as_str()));
+        self.as_mut().set_version(QString::from(next.version.as_str()));
+        self.as_mut().set_tier(QString::from(next.tier.as_str()));
+        self.as_mut().set_trust(QString::from(next.trust.as_str()));
+        self.as_mut().set_sha256(QString::from(next.sha256.as_str()));
+        self.as_mut().set_qr_uri(QString::from(next.qr_uri.as_str()));
+        self.as_mut()
+            .set_qr_matrix_json(QString::from(next.qr_matrix_json.as_str()));
+        self.as_mut().set_has_baseline(next.has_baseline);
+        self.as_mut()
+            .set_baseline_version(QString::from(next.baseline_version.as_str()));
+        self.as_mut().set_needs_approval(next.needs_approval);
+        self.as_mut().set_tier_raised(next.tier_raised);
+        self.as_mut()
+            .set_tier_before(QString::from(next.tier_before.as_str()));
+        self.as_mut()
+            .set_tier_after(QString::from(next.tier_after.as_str()));
+        self.as_mut().begin_reset_model();
+        let new_count = next.permissions.len() as i32;
+        self.as_mut().rust_mut().bundle = next;
+        self.as_mut().set_count(new_count);
+        self.as_mut().end_reset_model();
+    }
+
+    pub fn sync_from_store(self: Pin<&mut Self>) {
+        let sg = self.slug().clone();
+        self.sync_for_slug(&sg);
+    }
+}
+
+#[derive(Default)]
+pub struct TrustDiffModelRust {
+    count: i32,
+    tier_before: QString,
+    tier_after: QString,
+    tier_raised: bool,
+    requires_confirmation: bool,
+    added_count: i32,
+    removed_count: i32,
+    bundle: Arc<TrustCardBundle>,
+}
+
+impl qobject::TrustDiffModel {
+    fn row_count(&self, parent: &QModelIndex) -> i32 {
+        if parent.is_valid() {
+            return 0;
+        }
+        self.rust().bundle.diff_rows.len() as i32
+    }
+
+    fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
+        let Ok(idx) = usize::try_from(index.row()) else {
+            return QVariant::default();
+        };
+        let Some(p) = self.rust().bundle.diff_rows.get(idx) else {
+            return QVariant::default();
+        };
+        let change = if p.added { "added" } else if p.removed { "removed" } else { "" };
+        match role {
+            DIFF_ROLE_ID => QVariant::from(&QString::from(p.id.as_str())),
+            DIFF_ROLE_KIND => QVariant::from(&QString::from(p.kind.as_str())),
+            DIFF_ROLE_TARGET => QVariant::from(&QString::from(p.target.as_str())),
+            DIFF_ROLE_CHANGE => QVariant::from(&QString::from(change)),
+            _ => QVariant::default(),
+        }
+    }
+
+    fn role_names(&self) -> QHash_i32_QByteArray {
+        let mut h = QHash_i32_QByteArray::default();
+        h.insert(DIFF_ROLE_ID, QByteArray::from("diffId"));
+        h.insert(DIFF_ROLE_KIND, QByteArray::from("diffKind"));
+        h.insert(DIFF_ROLE_TARGET, QByteArray::from("diffTarget"));
+        h.insert(DIFF_ROLE_CHANGE, QByteArray::from("diffChange"));
+        h
+    }
+
+    pub fn sync_for_slug(mut self: Pin<&mut Self>, slug: &QString) {
+        let sg = slug.to_string();
+        let next = read_trust_card(&sg);
+        let same = *self.rust().bundle == *next
+            && self.tier_before().to_string() == next.tier_before
+            && self.tier_after().to_string() == next.tier_after
+            && *self.tier_raised() == next.tier_raised
+            && *self.requires_confirmation() == next.needs_approval;
+        if same {
+            return;
+        }
+        self.as_mut().set_tier_before(QString::from(next.tier_before.as_str()));
+        self.as_mut().set_tier_after(QString::from(next.tier_after.as_str()));
+        self.as_mut().set_tier_raised(next.tier_raised);
+        self.as_mut().set_requires_confirmation(next.needs_approval);
+        let added_count = next.diff_rows.iter().filter(|p| p.added).count() as i32;
+        let removed_count = next.diff_rows.iter().filter(|p| p.removed).count() as i32;
+        self.as_mut().set_added_count(added_count);
+        self.as_mut().set_removed_count(removed_count);
+        self.as_mut().begin_reset_model();
+        let new_count = next.diff_rows.len() as i32;
+        self.as_mut().rust_mut().bundle = next;
+        self.as_mut().set_count(new_count);
+        self.as_mut().end_reset_model();
+    }
+
+    pub fn sync_from_store(self: Pin<&mut Self>) {
+        let sg = self.bundle.slug.clone();
+        self.sync_for_slug(&QString::from(sg.as_str()));
     }
 }

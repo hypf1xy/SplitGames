@@ -122,6 +122,9 @@ pub mod qobject {
         #[cxx_name = "recipeOptionsModelUpdated"]
         fn recipe_options_model_updated(self: Pin<&mut SplitApp>, slug: QString);
         #[qsignal]
+        #[cxx_name = "trustCardModelUpdated"]
+        fn trust_card_model_updated(self: Pin<&mut SplitApp>, slug: QString);
+        #[qsignal]
         #[cxx_name = "nativePicked"]
         fn native_picked(self: Pin<&mut SplitApp>, token: QString, path: QString);
         #[qsignal]
@@ -363,6 +366,15 @@ pub mod qobject {
         #[cxx_name = "loadRecipeOptions"]
         fn load_recipe_options(self: Pin<&mut SplitApp>, slug: &QString);
         #[qinvokable]
+        #[cxx_name = "loadTrustCard"]
+        fn load_trust_card(self: Pin<&mut SplitApp>, slug: &QString);
+        #[qinvokable]
+        #[cxx_name = "approveTrustUpdate"]
+        fn approve_trust_update(self: Pin<&mut SplitApp>, slug: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "inspectSghTrust"]
+        fn inspect_sgh_trust(self: Pin<&mut SplitApp>, path: &QString) -> QString;
+        #[qinvokable]
         #[cxx_name = "setRecipeOption"]
         fn set_recipe_option(
             self: Pin<&mut SplitApp>,
@@ -419,6 +431,7 @@ use split_core::status::{
     path_to_file_url, read_log_tail, set_profile_steamid, update_desktop_shortcut,
 };
 use split_core::validate::{valid_evdev_path, valid_hex_color, valid_slug, validate_profiles};
+use split_trust::{SghPackOptions, TrustPolicy};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -996,6 +1009,7 @@ impl qobject::SplitApp {
         self.as_mut().update_selected_state();
         self.as_mut().refresh_log_sources();
         self.as_mut().load_recipe_options(slug);
+        self.as_mut().load_trust_card(slug);
     }
 
     fn update_selected_state(mut self: Pin<&mut Self>) {
@@ -1168,6 +1182,13 @@ impl qobject::SplitApp {
         else {
             return;
         };
+        if crate::models::trust_needs_approval(&sg) {
+            let msg = format!(
+                "Launch blocked for {sg}: approve the pending permission changes first."
+            );
+            self.as_mut().set_status_message(QString::from(msg.as_str()));
+            return;
+        }
         let pl = players.clamp(1, 4) as u8;
         let netns_ovr = (netns_cur != cfg.netns.unwrap_or(false)).then_some(netns_cur);
         let def_pads: Vec<i32> = (0..pl as i32).collect();
@@ -2870,6 +2891,101 @@ impl qobject::SplitApp {
         self.as_mut().recipe_options_model_updated(slug.clone());
     }
 
+    pub fn load_trust_card(mut self: Pin<&mut Self>, slug: &QString) {
+        let sg = slug.to_string();
+        let Some(paths) = self.rust().paths.clone() else {
+            return;
+        };
+        match build_trust_card_bundle(&paths, &sg) {
+            Ok(bundle) => {
+                crate::models::publish_trust_card(bundle);
+            }
+            Err(e) => {
+                crate::models::clear_trust_card(&sg);
+                let msg = format!("Trust card error ({sg}): {e}");
+                self.as_mut().set_status_message(QString::from(msg.as_str()));
+            }
+        }
+        self.as_mut().trust_card_model_updated(slug.clone());
+    }
+
+    pub fn approve_trust_update(mut self: Pin<&mut Self>, slug: &QString) -> QString {
+        let sg = slug.to_string();
+        let Some(paths) = self.rust().paths.clone() else {
+            let msg = "Paths unavailable.";
+            self.as_mut().set_status_message(QString::from(msg));
+            return QString::from(msg);
+        };
+        if !valid_slug(&sg) {
+            let msg = "Invalid game slug.";
+            self.as_mut().set_status_message(QString::from(msg));
+            return QString::from(msg);
+        }
+        let resolved = match split_core::handler_plan::load_recipe_v2_for_slug(&paths, &sg) {
+            Ok(Some((_src, resolved))) => resolved,
+            Ok(None) => {
+                let msg = format!("No recipe.toml v2 found for '{sg}'.");
+                self.as_mut().set_status_message(QString::from(msg.as_str()));
+                return QString::from(msg.as_str());
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.as_mut().set_status_message(QString::from(msg.as_str()));
+                return QString::from(msg.as_str());
+            }
+        };
+        if let Err(e) = split_core::trust_card::approve_trust_baseline(&paths, &sg, &resolved) {
+            let msg = e.to_string();
+            self.as_mut().set_status_message(QString::from(msg.as_str()));
+            return QString::from(msg.as_str());
+        }
+        match build_trust_card_bundle(&paths, &sg) {
+            Ok(bundle) => crate::models::publish_trust_card(bundle),
+            Err(e) => {
+                crate::models::clear_trust_card(&sg);
+                let msg = format!("Trust card error ({sg}): {e}");
+                self.as_mut().set_status_message(QString::from(msg.as_str()));
+            }
+        }
+        let msg = format!("Approved trust baseline for {sg}");
+        self.as_mut().set_status_message(QString::from(msg.as_str()));
+        self.as_mut().trust_card_model_updated(slug.clone());
+        QString::default()
+    }
+
+    pub fn inspect_sgh_trust(self: Pin<&mut Self>, path: &QString) -> QString {
+        let raw_p = file_url_to_local_path(&path.to_string());
+        let p = Path::new(raw_p.trim());
+        if !p.is_file() {
+            return QString::from(
+                json!({"ok": false, "error": "Not a regular file."}).to_string().as_str(),
+            );
+        }
+        let options = SghPackOptions::default();
+        let policy = TrustPolicy::allow_unsigned();
+        match split_trust::inspect_sgh_file(p, options, &policy) {
+            Ok(contents) => {
+                let rep = &contents.report;
+                QString::from(
+                    json!({
+                        "ok": true,
+                        "tier": rep.trust_tier.as_str(),
+                        "sha256": rep.payload_sha256,
+                        "slug": rep.recipe_slug,
+                        "signer": rep.signer_key_id,
+                        "files": rep.file_count,
+                        "bytes": rep.total_bytes,
+                    })
+                    .to_string()
+                    .as_str(),
+                )
+            }
+            Err(e) => QString::from(
+                json!({"ok": false, "error": e.to_string()}).to_string().as_str(),
+            ),
+        }
+    }
+
     pub fn set_recipe_option(
         mut self: Pin<&mut Self>,
         slug: &QString,
@@ -3577,6 +3693,148 @@ fn build_recipe_options_bundle(
     ))
 }
 
+/// Renders the QR module matrix (with quiet zone) as JSON for the QML canvas.
+fn qr_matrix_json_for(uri: &str) -> String {
+    match split_core::qr::QrCode::encode_text(uri) {
+        Ok(qr) => {
+            let quiet = split_core::qr::QUIET_ZONE;
+            let bm = qr.bitmap_with_quiet_zone(quiet);
+            let mut rows = Vec::with_capacity(bm.size);
+            for r in 0..bm.size {
+                let mut line = String::with_capacity(bm.size);
+                for c in 0..bm.size {
+                    line.push(if bm.is_dark(r, c) { '1' } else { '0' });
+                }
+                rows.push(line);
+            }
+            json!({"size": bm.size, "quiet": quiet, "rows": rows}).to_string()
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// Maps a [`split_core::trust_card::TrustCardView`] onto the GUI bundle (permissions, diff rows, QR).
+fn trust_bundle_from_view(
+    slug: &str,
+    view: &split_core::trust_card::TrustCardView,
+) -> crate::models::TrustCardBundle {
+    // Plain recipe.toml (or built-in) recipes are unsigned; .sgh inspection reports its own tier.
+    let trust = "unsigned".to_string();
+    let qr_uri = match view.source_sha256.as_deref() {
+        Some(sha) => split_core::qr::verification_uri(
+            slug,
+            &view.version,
+            &view.tier.to_string(),
+            &trust,
+            sha,
+        )
+        .unwrap_or_default(),
+        None => String::new(),
+    };
+    let qr_matrix_json = if qr_uri.is_empty() {
+        String::new()
+    } else {
+        qr_matrix_json_for(&qr_uri)
+    };
+
+    let mut added_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut removed_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut diff_rows = Vec::new();
+    let (tier_before, tier_after, tier_raised) = match &view.diff {
+        Some(d) => {
+            for p in &d.added {
+                added_ids.insert(p.id.as_str());
+                diff_rows.push(crate::models::PermissionRow {
+                    id: p.id.clone(),
+                    kind: p.kind.clone(),
+                    target: p.target().to_string(),
+                    added: true,
+                    removed: false,
+                });
+            }
+            for p in &d.removed {
+                removed_ids.insert(p.id.as_str());
+                diff_rows.push(crate::models::PermissionRow {
+                    id: p.id.clone(),
+                    kind: p.kind.clone(),
+                    target: p.target().to_string(),
+                    added: false,
+                    removed: true,
+                });
+            }
+            (
+                d.tier_before.to_string(),
+                d.tier_after.to_string(),
+                d.tier_raised,
+            )
+        }
+        None => (String::new(), String::new(), false),
+    };
+
+    let permissions = view
+        .permissions
+        .iter()
+        .map(|p| crate::models::PermissionRow {
+            id: p.id.clone(),
+            kind: p.kind.clone(),
+            target: p.target().to_string(),
+            added: added_ids.contains(p.id.as_str()),
+            removed: removed_ids.contains(p.id.as_str()),
+        })
+        .collect();
+
+    crate::models::TrustCardBundle {
+        slug: slug.to_string(),
+        name: view.name.clone(),
+        version: view.version.clone(),
+        tier: view.tier.to_string(),
+        trust,
+        sha256: view.source_sha256.clone().unwrap_or_default(),
+        qr_uri,
+        qr_matrix_json,
+        has_baseline: view.baseline.is_some(),
+        baseline_version: view
+            .baseline
+            .as_ref()
+            .map_or_else(String::new, |b| b.version.clone()),
+        needs_approval: view.needs_approval,
+        tier_raised,
+        tier_before,
+        tier_after,
+        permissions,
+        diff_rows,
+    }
+}
+
+fn build_trust_card_bundle(
+    paths: &SplitPaths,
+    slug: &str,
+) -> Result<crate::models::TrustCardBundle, String> {
+    if !valid_slug(slug) {
+        return Ok(crate::models::TrustCardBundle {
+            slug: slug.to_string(),
+            ..Default::default()
+        });
+    }
+    let Some((src_path, resolved)) =
+        split_core::handler_plan::load_recipe_v2_for_slug(paths, slug)
+            .map_err(|e| e.to_string())?
+    else {
+        return Ok(crate::models::TrustCardBundle {
+            slug: slug.to_string(),
+            ..Default::default()
+        });
+    };
+    let view = split_core::trust_card::build_trust_card(
+        paths,
+        slug,
+        src_path.as_deref(),
+        &resolved,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(trust_bundle_from_view(slug, &view))
+}
+
 fn set_recipe_option_for_slug(
     paths: &SplitPaths,
     slug: &str,
@@ -3923,5 +4181,119 @@ ready_when = "gamescope_ready_fd"
         assert_eq!(reset.rows[1].value, "coop");
         assert_eq!(reset.rows[2].value, "4981");
         assert_eq!(reset.rows[3].value, "room1");
+    }
+
+    const TRUST_RECIPE_V1: &str = r#"
+schema = "splitgames.recipe/v2"
+
+[meta]
+slug = "trust-gui"
+name = "Trust GUI Demo"
+version = "1.0.0"
+min_players = 1
+max_players = 2
+
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "lan"
+
+[launch]
+exe = "Game.exe"
+umu_gameid = "480"
+umu_store = "steam"
+ready_when = "gamescope_ready_fd"
+"#;
+
+    const TRUST_RECIPE_V2: &str = r#"
+schema = "splitgames.recipe/v2"
+
+[meta]
+slug = "trust-gui"
+name = "Trust GUI Demo"
+version = "2.0.0"
+min_players = 1
+max_players = 2
+
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "lan"
+allowed_ports = [{ proto = "tcp", port = 47584 }]
+
+[launch]
+exe = "Game.exe"
+umu_gameid = "480"
+umu_store = "steam"
+ready_when = "gamescope_ready_fd"
+"#;
+
+    #[test]
+    fn trust_card_bundle_tracks_first_load_diff_and_approval() {
+        let td = TestDir::new();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        let hdir = paths.handlers_dir().join("trust-gui");
+        fs::create_dir_all(&hdir).unwrap();
+        let recipe_path = hdir.join("recipe.toml");
+
+        // First load: baseline written, no diff, QR payload built from the recipe SHA-256.
+        fs::write(&recipe_path, TRUST_RECIPE_V1).unwrap();
+        let first = build_trust_card_bundle(&paths, "trust-gui").unwrap();
+        crate::models::publish_trust_card(first.clone());
+        assert!(!first.needs_approval);
+        assert!(first.has_baseline);
+        assert_eq!(first.baseline_version, "1.0.0");
+        assert_eq!(first.tier, "tier0");
+        assert_eq!(first.trust, "unsigned");
+        assert!(first.diff_rows.is_empty());
+        assert!(!first.sha256.is_empty());
+        assert!(first.qr_uri.starts_with("splitgames://verify?slug=trust-gui"));
+        assert!(first.qr_uri.contains(&format!("sha256={}", first.sha256)));
+        let qr: Value = serde_json::from_str(&first.qr_matrix_json).unwrap();
+        let size = qr["size"].as_i64().unwrap() as usize;
+        let quiet = qr["quiet"].as_i64().unwrap() as usize;
+        let rows = qr["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), size);
+        assert!(size >= 21 + 8); // version 1+ plus quiet zone
+        assert_eq!(quiet, split_core::qr::QUIET_ZONE);
+        assert!(!crate::models::trust_needs_approval("trust-gui"));
+
+        // Recipe update adds a port permission: diff requires approval, launch is blocked.
+        fs::write(&recipe_path, TRUST_RECIPE_V2).unwrap();
+        let second = build_trust_card_bundle(&paths, "trust-gui").unwrap();
+        crate::models::publish_trust_card(second.clone());
+        assert!(second.needs_approval);
+        assert!(!second.tier_raised);
+        assert!(second
+            .diff_rows
+            .iter()
+            .any(|r| r.added && r.id == "port:tcp/47584"));
+        assert!(second.permissions.iter().any(|p| p.added && p.id == "port:tcp/47584"));
+        assert_eq!(second.baseline_version, "1.0.0");
+        assert!(crate::models::trust_needs_approval("trust-gui"));
+
+        // Approve the new baseline; the diff clears and launching is allowed again.
+        let resolved = split_core::handler_plan::load_recipe_v2_for_slug(&paths, "trust-gui")
+            .unwrap()
+            .map(|(_, r)| r)
+            .expect("recipe present");
+        split_core::trust_card::approve_trust_baseline(&paths, "trust-gui", &resolved).unwrap();
+        let third = build_trust_card_bundle(&paths, "trust-gui").unwrap();
+        crate::models::publish_trust_card(third.clone());
+        assert!(!third.needs_approval);
+        assert!(third.diff_rows.is_empty());
+        assert_eq!(third.baseline_version, "2.0.0");
+        assert!(!crate::models::trust_needs_approval("trust-gui"));
+    }
+
+    #[test]
+    fn trust_card_bundle_invalid_slug_yields_default() {
+        let td = TestDir::new();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        let bundle = build_trust_card_bundle(&paths, "../evil").unwrap();
+        assert_eq!(bundle.slug, "../evil");
+        assert!(!bundle.has_baseline);
+        assert!(bundle.qr_uri.is_empty());
+        assert!(bundle.qr_matrix_json.is_empty());
     }
 }

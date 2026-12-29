@@ -41,6 +41,17 @@ Window {
     property bool sleepPendingSession: false
     property bool bpExitOpen: false
     property int bpExitChoice: 0
+    property bool trustQrOpen: false
+    property string trustQrSlug: ""
+    // Normalized JS values from the Big Picture trust card model (QString qproperties).
+    readonly property string bpTier: String(bpTrustCard.tier || "")
+    readonly property string bpTrust: String(bpTrustCard.trust || "")
+    readonly property string bpName: String(bpTrustCard.name || "")
+    readonly property string bpVersion: String(bpTrustCard.version || "")
+    readonly property string bpQrUri: String(bpTrustCard.qrUri || "")
+    readonly property string bpMatrixJson: String(bpTrustCard.qrMatrixJson || "")
+    readonly property string bpSha256: String(bpTrustCard.sha256 || "")
+    readonly property bool bpNeedsApproval: bpTrustCard.needsApproval
     readonly property string wpMode: String(appBackend.wallpaperMode || "builtin")
     readonly property bool hasWallpaper: (wpMode === "builtin") || (wpMode === "custom" && bgWallpaper.status === Image.Ready)
     property int lastNormalW: 1240
@@ -51,6 +62,8 @@ Window {
     GameListModel { id: sharedGameModel }
     PadListModel { id: sharedPadModel }
     ProfileListModel { id: sharedProfileModel }
+    TrustCardModel { id: bpTrustCard }
+    TrustDiffModel { id: bpTrustDiff }
 
     // Legacy alias object so not-yet-rewritten subpages inherit the new palette immediately.
     readonly property var pal: ({
@@ -130,6 +143,28 @@ Window {
         root.persistWindowState()
         appBackend.prepareQuit()
         Qt.quit()
+    }
+    function openTrustQr(slug) {
+        if (!slug) return
+        root.trustQrSlug = slug
+        bpTrustCard.syncForSlug(slug)
+        bpTrustDiff.syncForSlug(slug)
+        root.trustQrOpen = true
+        trustQrOverlay.forceActiveFocus()
+    }
+    function closeTrustQr() {
+        if (!root.trustQrOpen) return
+        root.trustQrOpen = false
+        appFocusScope.forceActiveFocus()
+    }
+    function confirmTrustQr() {
+        // Approve a pending permission diff, otherwise copy the verification payload.
+        if (root.bpNeedsApproval) {
+            const err = String(appBackend.approveTrustUpdate(root.trustQrSlug) || "")
+            if (!err) { bpTrustCard.syncForSlug(root.trustQrSlug); bpTrustDiff.syncForSlug(root.trustQrSlug) }
+        } else if (root.bpQrUri.length > 0) {
+            appBackend.copyText(root.bpQrUri, I18n.t("trust.qr_copied"))
+        }
     }
     function hideToTrayOrMinimize() {
         if (appBackend.trayAvailable) root.hide()
@@ -303,6 +338,11 @@ Window {
         }
         function onPadNavAction(action) {
             if (root.sleeping || appBackend.anySessionRunning || !root.active || !root.navEnabled) return
+            if (root.trustQrOpen) {
+                if (action === "back") root.closeTrustQr()
+                else if (action === "confirm") root.confirmTrustQr()
+                return
+            }
             if (root.bpExitOpen) {
                 if (action === "back") root.closeBpExitDialog()
                 else if (action === "left" || action === "right" || action === "up" || action === "down") {
@@ -888,6 +928,155 @@ Window {
                     variant: "danger"
                     visible: appBackend.anySessionRunning
                     onClicked: appBackend.stopAll(libPage.selDebug)
+                }
+            }
+        }
+    }
+
+    // Big Picture QR source-verification card (opens from the Library trust card;
+    // B/O/Esc closes, A/Enter approves a pending diff or copies the payload).
+    Rectangle {
+        id: trustQrOverlay
+        anchors.fill: parent
+        z: 901
+        visible: root.trustQrOpen
+        focus: root.trustQrOpen
+        color: Qt.rgba(0.02, 0.02, 0.03, 0.82)
+
+        Keys.onEscapePressed: (ev) => { root.closeTrustQr(); ev.accepted = true }
+        Keys.onReturnPressed: (ev) => { root.confirmTrustQr(); ev.accepted = true }
+        Keys.onEnterPressed: (ev) => { root.confirmTrustQr(); ev.accepted = true }
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.closeTrustQr()
+        }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(480, root.width - 48)
+            implicitHeight: trustQrCol.implicitHeight + 48
+            radius: Theme.radiusLg
+            color: Theme.elevated
+            border.width: 1
+            border.color: Theme.borderStrong
+
+            MouseArea { anchors.fill: parent }
+
+            ColumnLayout {
+                id: trustQrCol
+                anchors.fill: parent
+                anchors.margins: 24
+                spacing: 14
+
+                Text {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    text: I18n.t("trust.qr_verify")
+                    color: Theme.text
+                    font.pixelSize: 20
+                    font.weight: Font.DemiBold
+                }
+                Text {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    text: root.bpName.length > 0 ? root.bpName : root.trustQrSlug
+                    color: Theme.textMuted
+                    font.pixelSize: Theme.fontMd
+                    elide: Text.ElideRight
+                }
+
+                RowLayout {
+                    Layout.alignment: Qt.AlignHCenter
+                    spacing: 8
+                    Rectangle {
+                        Layout.preferredWidth: badgeRow.implicitWidth + 16
+                        Layout.preferredHeight: 24
+                        radius: Theme.radiusMd
+                        color: root.bpTier === "tier0" ? Theme.okSoft : (root.bpTier === "tier1" ? Theme.warnSoft : (root.bpTier === "tier2" ? Theme.accentSoft : Theme.dangerSoft))
+                        border.width: 1
+                        border.color: root.bpTier === "tier0" ? Theme.ok : (root.bpTier === "tier1" ? Theme.warn : (root.bpTier === "tier2" ? Theme.accent : Theme.danger))
+                        RowLayout {
+                            id: badgeRow
+                            anchors.centerIn: parent
+                            spacing: 4
+                            Text {
+                                text: root.bpTier === "legacy" ? I18n.t("trust.tier_legacy") : I18n.tf("trust.tier_n", { n: root.bpTier.replace("tier", "") })
+                                color: root.bpTier === "tier0" ? Theme.ok : (root.bpTier === "tier1" ? Theme.warn : (root.bpTier === "tier2" ? Theme.accent : Theme.danger))
+                                font.pixelSize: Theme.fontXs
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                    }
+                    Text {
+                        text: root.bpTrust === "author_signed" ? I18n.t("trust.trust_author_signed") : (root.bpTrust === "hub_verified" ? I18n.t("trust.trust_hub_verified") : I18n.t("trust.trust_unsigned"))
+                        color: root.bpTrust === "unsigned" ? Theme.textMuted : Theme.ok
+                        font.pixelSize: Theme.fontXs
+                    }
+                    Text {
+                        visible: root.bpVersion.length > 0
+                        text: "v" + root.bpVersion
+                        color: Theme.textSubtle
+                        font.pixelSize: Theme.fontXs
+                    }
+                }
+
+                SgQrCode {
+                    Layout.alignment: Qt.AlignHCenter
+                    backend: appBackend
+                    payload: root.bpQrUri
+                    matrixJson: root.bpMatrixJson
+                    renderSize: 300
+                }
+
+                Text {
+                    visible: root.bpSha256.length > 0
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    text: "SHA-256: " + root.bpSha256
+                    color: Theme.textSubtle
+                    font.pixelSize: Theme.fontXs
+                    font.family: Theme.monoFamily
+                    wrapMode: Text.WrapAnywhere
+                    maximumLineCount: 2
+                    elide: Text.ElideMiddle
+                }
+
+                Rectangle {
+                    visible: root.bpNeedsApproval
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 32
+                    radius: Theme.radiusMd
+                    color: Theme.dangerSoft
+                    border.width: 1
+                    border.color: Theme.danger
+                    Text {
+                        anchors.centerIn: parent
+                        text: I18n.t("trust.pending_warning")
+                        color: Theme.danger
+                        font.pixelSize: Theme.fontSm
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 6
+                    spacing: 12
+
+                    Item { Layout.fillWidth: true }
+
+                    SgButton {
+                        variant: "ghost"
+                        implicitHeight: 40
+                        text: I18n.t("common.close")
+                        onClicked: root.closeTrustQr()
+                    }
+                    SgButton {
+                        variant: "primary"
+                        implicitHeight: 40
+                        text: root.bpNeedsApproval ? I18n.t("trust.approve") : I18n.t("common.copy")
+                        onClicked: root.confirmTrustQr()
+                    }
                 }
             }
         }

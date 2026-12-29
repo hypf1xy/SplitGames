@@ -104,7 +104,21 @@ QtObject {
         "recopts.reset_tip": "Reset recipe options to their default values.",
         "recopts.pad_tip": "Toggle gamepad focus for Recipe Options (D-Pad/Stick navigate & adjust, B exits).",
         "theme.obsidian": "Obsidian Peach", "theme.slate": "Nordic Slate", "theme.moss": "Mineral Moss",
-        "theme.paper": "Warm Paper (Light)", "theme.system": "Follow System"
+        "theme.paper": "Warm Paper (Light)", "theme.system": "Follow System",
+        "trust.tier_legacy": "Legacy (unsandboxed)", "trust.tier_n": "Tier {n}",
+        "trust.trust_unsigned": "Unsigned", "trust.trust_author_signed": "Author-signed", "trust.trust_hub_verified": "Hub-verified",
+        "trust.permissions": "Permissions ({count})", "trust.no_permissions": "No sandbox permissions",
+        "trust.qr_verify": "Verify source", "trust.qr_copied": "Verification link copied",
+        "trust.pending_warning": "Permission changes need approval before launch.",
+        "trust.review": "Review changes", "trust.update_title": "Permission changes",
+        "trust.update_body": "This game's recipe changed its permissions or capability tier. Review the diff and approve before launching.",
+        "trust.approve": "Approve", "trust.cancel": "Cancel",
+        "trust.tier_raise": "Capability tier raised: {before} → {after}",
+        "trust.diff_summary": "+{added} added, −{removed} removed",
+        "perms.fs_read": "Read files", "perms.fs_write": "Write files", "perms.network_mode": "Network mode",
+        "perms.network_strategy": "Network strategy", "perms.port": "Open port", "perms.vfs_layer": "VFS layer",
+        "perms.vfs_persistent": "Persistent path", "perms.capability": "Capability", "perms.patch": "Config patch",
+        "perms.config": "Config write"
     })
 
     readonly property var trStrings: ({
@@ -151,7 +165,21 @@ QtObject {
         "recopts.reset_tip": "Tarif seçeneklerini varsayılan değerlere sıfırla.",
         "recopts.pad_tip": "Tarif Seçenekleri için gamepad odağını aç/kapat (Yön tuşları ile gezin/değiştir, B çıkar).",
         "theme.obsidian": "Obsidian Peach", "theme.slate": "Nordic Slate", "theme.moss": "Mineral Moss",
-        "theme.paper": "Warm Paper (Açık)", "theme.system": "Sistemi Takip Et"
+        "theme.paper": "Warm Paper (Açık)", "theme.system": "Sistemi Takip Et",
+        "trust.tier_legacy": "Eski (izolesiz)", "trust.tier_n": "Seviye {n}",
+        "trust.trust_unsigned": "İmzasız", "trust.trust_author_signed": "Yazar imzalı", "trust.trust_hub_verified": "Hub doğrulamalı",
+        "trust.permissions": "İzinler ({count})", "trust.no_permissions": "İzolasyon izni yok",
+        "trust.qr_verify": "Kaynak doğrulama", "trust.qr_copied": "Doğrulama bağlantısı kopyalandı",
+        "trust.pending_warning": "Başlatmadan önce izin değişiklikleri onaylanmalı.",
+        "trust.review": "Değişiklikleri incele", "trust.update_title": "İzin değişiklikleri",
+        "trust.update_body": "Bu oyunun tarifi izinlerini veya yetenek seviyesini değiştirdi. Farkı inceleyip başlatmadan önce onaylayın.",
+        "trust.approve": "Onayla", "trust.cancel": "Vazgeç",
+        "trust.tier_raise": "Yetenek seviyesi yükseltildi: {before} → {after}",
+        "trust.diff_summary": "+{added} eklendi, −{removed} kaldırıldı",
+        "perms.fs_read": "Dosya okuma", "perms.fs_write": "Dosya yazma", "perms.network_mode": "Ağ modu",
+        "perms.network_strategy": "Ağ stratejisi", "perms.port": "Açık port", "perms.vfs_layer": "VFS katmanı",
+        "perms.vfs_persistent": "Kalıcı yol", "perms.capability": "Yetenek", "perms.patch": "Yapılandırma yaması",
+        "perms.config": "Yapılandırma yazma"
     })
 
     readonly property var enHelp: ({

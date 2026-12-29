@@ -3317,6 +3317,7 @@ dependencies = [
  "split-core",
  "split-handler-spec",
  "split-scan",
+ "split-trust",
 ]
 
 [[package]]

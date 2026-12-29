@@ -6,6 +6,7 @@
 pub mod error;
 pub mod lock;
 pub mod mixin;
+pub mod permissions;
 pub mod plan;
 pub mod receipt;
 pub mod recipe;
@@ -22,6 +23,7 @@ pub use mixin::{
     PartialRemotePlaySpec, PartialVfsSpec, ResolvedRecipe, parse_mixin_toml, resolve_recipe,
     resolve_recipe_toml, validate_mixin,
 };
+pub use permissions::{PermissionDiff, PermissionItem, PermissionSummary};
 pub use plan::{
     ConfigDiffAction, ConfigKeyDiff, HostSummary, PLAN_LOCK_SCHEMA, PatchPlanStatus, PlanLock,
     PlannedPatch, SeatPlan,

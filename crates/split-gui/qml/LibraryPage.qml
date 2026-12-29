@@ -35,6 +35,7 @@ Item {
     property int selMon: 0
     property bool recipePadActive: false
     property int recipePadRow: 0
+    property bool trustDlgOpen: false
     signal clearPickRequested()
 
     readonly property bool narrowMode: lib.width < 880
@@ -50,6 +51,8 @@ Item {
 
     GameListModel { id: filteredGamesModel }
     RecipeOptionsModel { id: libRecipeOpts }
+    TrustCardModel { id: libTrust }
+    TrustDiffModel { id: libTrustDiff }
     function syncFiltered() { filteredGamesModel.syncFromStore() }
 
     function refreshSelectedMeta(sg) {
@@ -80,6 +83,8 @@ Item {
         if (!forceReload && sg === lastSlug) {
             refreshSelectedMeta(sg)
             libRecipeOpts.syncForSlug(sg)
+            libTrust.syncForSlug(sg)
+            libTrustDiff.syncForSlug(sg)
             return
         }
         lastSlug = sg
@@ -99,6 +104,7 @@ Item {
 
         refreshSelectedMeta(sg)
         lib.backend.loadRecipeOptions(sg)
+        lib.backend.loadTrustCard(sg)
 
         lib.clearPickRequested()
         lib.backend.updatePreview(selPlayers, selVert, selForceSplit)
@@ -145,6 +151,17 @@ Item {
                 libRecipeOpts.syncForSlug(lib.backend.selectedSlug)
                 if (lib.recipePadRow >= libRecipeOpts.count) lib.recipePadRow = Math.max(0, libRecipeOpts.count - 1)
                 if (libRecipeOpts.count === 0) lib.recipePadActive = false
+            }
+        }
+        function onTrustCardModelUpdated(updatedSlug) {
+            if (!updatedSlug || updatedSlug === lib.backend.selectedSlug) {
+                const sg = lib.backend.selectedSlug
+                libTrust.syncForSlug(sg)
+                libTrustDiff.syncForSlug(sg)
+                if (libTrust.needsApproval && !lib.trustDlgOpen) {
+                    lib.trustDlgOpen = true
+                    trustUpdateDlg.open()
+                }
             }
         }
     }
@@ -718,6 +735,19 @@ Item {
                         }
                     }
 
+                    // Trust card: tier badge, trust chip, pending permission diff (compact).
+                    TrustCard {
+                        backend: lib.backend
+                        rootWin: lib.rootWin
+                        slug: lib.backend.selectedSlug
+                        trustModel: libTrust
+                        compact: true
+                        onReviewRequested: {
+                            lib.trustDlgOpen = true
+                            trustUpdateDlg.open()
+                        }
+                    }
+
                     // Collapsible Advanced Overrides (keeps mockup razor clean!)
                     SgButton {
                         Layout.fillWidth: true
@@ -905,5 +935,13 @@ Item {
             border.color: Theme.borderStrong
             radius: Theme.radiusLg
         }
+    }
+
+    TrustUpdateDialog {
+        id: trustUpdateDlg
+        backend: lib.backend
+        diffModel: libTrustDiff
+        slug: lib.backend.selectedSlug
+        onClosed: lib.trustDlgOpen = false
     }
 }

@@ -24,6 +24,9 @@ Item {
     property int tabIdx: 0
 
     RecipeOptionsModel { id: edRecipeOpts }
+    TrustCardModel { id: edTrust }
+    TrustDiffModel { id: edTrustDiff }
+    property bool trustDlgOpen: false
 
     readonly property bool wideNav: ed.width >= 860
     readonly property var runnersList: { try { const a = JSON.parse(backend.runnersJson || "[]"); return Array.isArray(a) ? a : [] } catch (e) { return [] } }
@@ -87,6 +90,16 @@ Item {
         function onRecipeOptionsModelUpdated(updatedSlug) {
             if (!updatedSlug || updatedSlug === ed.slug) edRecipeOpts.syncForSlug(ed.slug)
         }
+        function onTrustCardModelUpdated(updatedSlug) {
+            if (!updatedSlug || updatedSlug === ed.slug) {
+                edTrust.syncForSlug(ed.slug)
+                edTrustDiff.syncForSlug(ed.slug)
+                if (edTrust.needsApproval && !ed.trustDlgOpen) {
+                    ed.trustDlgOpen = true
+                    edTrustUpdateDlg.open()
+                }
+            }
+        }
     }
 
     function loadGame(targetSlug) {
@@ -144,6 +157,7 @@ Item {
         if (d.env && typeof d.env === "object") { const keys = Object.keys(d.env); for (let i = 0; i < keys.length; i++) envModel.append({ envKey: keys[i], envVal: String(d.env[keys[i]] ?? "") }) }
         jsonEdit.text = JSON.stringify(d, null, 2); jsonDirty = false; loading = false; loadedSnap = JSON.stringify(collectDict(false)); loadEmuCfg()
         backend.loadRecipeOptions(targetSlug)
+        backend.loadTrustCard(targetSlug)
     }
     function loadEmuCfg() {
         if (!slug) return
@@ -356,6 +370,17 @@ Item {
                                 optionsModel: edRecipeOpts
                                 compact: false
                             }
+                            TrustCard {
+                                backend: ed.backend
+                                rootWin: ed.rootWin
+                                slug: ed.slug
+                                trustModel: edTrust
+                                compact: false
+                                onReviewRequested: {
+                                    ed.trustDlgOpen = true
+                                    edTrustUpdateDlg.open()
+                                }
+                            }
                             SgSection {
                                 title: I18n.tr("General & Screen", "Genel ve Ekran")
                                 SgSettingRow { label: I18n.tr("Game Name", "Oyun Adı"); helpText: I18n.tr("Display name shown in Library.", "Kütüphanede görünen oyun adı."); SgTextField { id: edName; Layout.fillWidth: true } }
@@ -566,5 +591,13 @@ Item {
         id: infoDialog; title: ed.msgTitle; modal: true; anchors.centerIn: parent; implicitWidth: 440; width: Math.min(440, ed.width - 40); standardButtons: Basic.Dialog.Ok
         contentItem: ColumnLayout { spacing: 12; Text { text: ed.msgBody; color: Theme.text; font.pixelSize: Theme.fontMd; wrapMode: Text.WordWrap; Layout.fillWidth: true } SgButton { visible: ed.msgOfferAdd && ed.slug.length > 0; variant: "primary"; text: I18n.tr("Run split-add now", "Şimdi split-add çalıştır"); onClicked: { infoDialog.close(); ed.runSlugAct("split-add", "split-add", []) } } }
         background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
+    }
+
+    TrustUpdateDialog {
+        id: edTrustUpdateDlg
+        backend: ed.backend
+        diffModel: edTrustDiff
+        slug: ed.slug
+        onClosed: ed.trustDlgOpen = false
     }
 }
