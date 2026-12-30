@@ -3,22 +3,26 @@
 
 //! `split-probe teach` — offline two-round snapshot diff.
 //! `split-probe solve` — offline budget-limited search over launch axes.
-//! Neither subcommand launches a game.
+//! `split-probe trace` — offline static + captured-trace draft generation.
+//! None of the subcommands launches a game.
 
 use std::path::Path;
 
 use serde::Serialize;
 
+use crate::draft::{DraftOptions, render_draft_recipe};
 use crate::render::render_config_fragment;
 use crate::snapshot::load_snapshot;
 use crate::solve::{
     SolveBudget, SolveOptions, render_candidate_toml, simulate_trial, solve,
 };
+use crate::static_inspect::{inspect_binary_file, scan_layout};
 use crate::teach::{TeachOptions, teach, parse_root};
+use crate::trace::{build_report, parse_fanotify_jsonl, parse_strace, parse_winedebug, merge_facts, TraceFacts};
 
 pub fn print_usage() {
     println!(
-        "Usage:\n  split-probe teach <baseline-dir> <round1-dir> <round2-dir> [--root game|windata|home|prefix] [--slug SLUG] [--out FRAGMENT.toml] [--json]\n  split-probe solve <recipe.toml> --simulate [--max-trials N] [--max-time-ms N] [--ladder] [--legacy-netns] [--ntsync|--no-ntsync] [--out CANDIDATE.toml] [--json]"
+        "Usage:\n  split-probe teach <baseline-dir> <round1-dir> <round2-dir> [--root game|windata|home|prefix] [--slug SLUG] [--out FRAGMENT.toml] [--json]\n  split-probe solve <recipe.toml> --simulate [--max-trials N] [--max-time-ms N] [--ladder] [--legacy-netns] [--ntsync|--no-ntsync] [--out CANDIDATE.toml] [--json]\n  split-probe trace <game-dir> [--exe REL_EXE] [--strace FILE] [--winedebug FILE] [--fanotify FILE.jsonl] [--slug SLUG] [--name NAME] [--umu-gameid ID] [--umu-store STORE] [--out DRAFT.toml] [--json]"
     );
 }
 
@@ -44,6 +48,9 @@ pub fn cli_main(args: &[String]) -> i32 {
     }
     if args[0] == "solve" {
         return cli_solve(&args[1..]);
+    }
+    if args[0] == "trace" {
+        return cli_trace(&args[1..]);
     }
     if args[0] != "teach" {
         eprintln!("ERROR: unknown subcommand: {}", args[0]);
@@ -346,6 +353,201 @@ fn cli_solve(args: &[String]) -> i32 {
             }
         }
     }
+    0
+}
+
+#[derive(Debug, Serialize)]
+struct TraceReportJson {
+    report: crate::trace::TraceReport,
+    draft: String,
+}
+
+fn derive_slug(game_root: &Path) -> String {
+    let raw = game_root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "game".to_owned());
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' || lower == '.' {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.contains("..") {
+        slug = slug.replace("..", ".");
+    }
+    let cleaned = slug.trim_matches(['-', '.']).to_owned();
+    if cleaned.is_empty() {
+        "game".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn cli_trace(args: &[String]) -> i32 {
+    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        print_usage();
+        return 0;
+    }
+    let mut positional: Vec<String> = Vec::new();
+    let mut exe_rel: Option<String> = None;
+    let mut strace: Option<String> = None;
+    let mut winedebug: Option<String> = None;
+    let mut fanotify: Option<String> = None;
+    let mut slug: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut umu_gameid: Option<String> = None;
+    let mut umu_store: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--exe" | "--strace" | "--winedebug" | "--fanotify" | "--slug" | "--name"
+            | "--umu-gameid" | "--umu-store" | "--out" if i + 1 < args.len() => {
+                let value = args[i + 1].clone();
+                match args[i].as_str() {
+                    "--exe" => exe_rel = Some(value),
+                    "--strace" => strace = Some(value),
+                    "--winedebug" => winedebug = Some(value),
+                    "--fanotify" => fanotify = Some(value),
+                    "--slug" => slug = Some(value),
+                    "--name" => name = Some(value),
+                    "--umu-gameid" => umu_gameid = Some(value),
+                    "--umu-store" => umu_store = Some(value),
+                    "--out" => out = Some(value),
+                    _ => unreachable!(),
+                }
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            _ if !args[i].starts_with('-') => {
+                positional.push(args[i].clone());
+                i += 1;
+            }
+            _ => {
+                eprintln!("ERROR: unknown argument: {}", args[i]);
+                print_usage();
+                return 2;
+            }
+        }
+    }
+    if positional.len() != 1 {
+        eprintln!("ERROR: trace requires exactly one game directory.");
+        print_usage();
+        return 2;
+    }
+    let game_root = Path::new(&positional[0]);
+    let exe_rel = match exe_rel {
+        Some(e) => e,
+        None => match scan_layout(game_root, 4) {
+            Ok(profile) => match profile.draft.executable.strip_prefix(game_root) {
+                Ok(rel) => rel.to_string_lossy().into_owned(),
+                Err(_) => {
+                    eprintln!("ERROR: scanned executable is outside the game directory.");
+                    return 1;
+                }
+            },
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                return 1;
+            }
+        },
+    };
+    let static_inspect = match inspect_binary_file(&game_root.join(&exe_rel)) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("WARNING: static inspection failed for {exe_rel}: {e}");
+            None
+        }
+    };
+    let mut facts = TraceFacts::default();
+    if let Some(path) = &strace {
+        match std::fs::read_to_string(path) {
+            Ok(text) => facts = merge_facts(facts, parse_strace(&text, game_root)),
+            Err(e) => {
+                eprintln!("ERROR: cannot read strace file {path}: {e}");
+                return 1;
+            }
+        }
+    }
+    if let Some(path) = &winedebug {
+        match std::fs::read_to_string(path) {
+            Ok(text) => facts = merge_facts(facts, parse_winedebug(&text, game_root)),
+            Err(e) => {
+                eprintln!("ERROR: cannot read WINEDEBUG file {path}: {e}");
+                return 1;
+            }
+        }
+    }
+    if let Some(path) = &fanotify {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match parse_fanotify_jsonl(&text, game_root) {
+                Ok(f) => facts = merge_facts(facts, f),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return 1;
+                }
+            },
+            Err(e) => {
+                eprintln!("ERROR: cannot read fanotify file {path}: {e}");
+                return 1;
+            }
+        }
+    }
+    let report = build_report(static_inspect, facts);
+    let slug = slug.unwrap_or_else(|| derive_slug(game_root));
+    let name = name.unwrap_or_else(|| {
+        game_root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Unnamed Game".to_owned())
+    });
+    let draft = match render_draft_recipe(
+        &report,
+        &DraftOptions {
+            slug,
+            name,
+            exe_rel,
+            umu_gameid,
+            umu_store,
+        },
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return 1;
+        }
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&TraceReportJson { report, draft }).unwrap_or_default()
+        );
+        return 0;
+    }
+    if let Some(out_path) = &out {
+        if let Err(e) = write_atomic(Path::new(out_path), &draft) {
+            eprintln!("ERROR: failed writing {out_path}: {e}");
+            return 1;
+        }
+        eprintln!("Wrote draft recipe: {out_path}");
+        return 0;
+    }
+    print!("{draft}");
     0
 }
 

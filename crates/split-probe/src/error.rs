@@ -35,6 +35,10 @@ pub enum ProbeError {
     InvalidBudget(String),
     #[error("recipe parse error: {0}")]
     RecipeParse(String),
+    #[error("trace parse error: {0}")]
+    TraceParse(String),
+    #[error("generated draft failed validation: {0}")]
+    DraftInvalid(String),
 }
 
 impl From<std::io::Error> for ProbeError {

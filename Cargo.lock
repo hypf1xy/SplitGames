@@ -4245,11 +4245,13 @@ dependencies = [
 name = "split-probe"
 version = "3.4.15"
 dependencies = [
+ "goblin",
  "libc",
  "serde",
  "serde_json",
  "split-core",
  "split-handler-spec",
+ "split-scan",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
