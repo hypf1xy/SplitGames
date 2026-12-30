@@ -63,6 +63,8 @@ MULTICALL_LINKS=(
   split-backup
   split-pad
   split-scan
+  split-probe
+  split-import
 )
 
 if [ "$FORCE_BUILD" -eq 1 ] || [ ! -d "$ROOT_DIR/bin" ]; then

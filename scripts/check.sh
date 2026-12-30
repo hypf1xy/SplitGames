@@ -19,12 +19,12 @@ cleanup() {
 trap cleanup EXIT
 
 PKGS=()
-for p in core cli backdrop tui net scan net-shim padfwd rtc handler-spec trust sandbox orchestrator probe; do PKGS+=(-p "split-$p"); done
+for p in core cli backdrop tui net scan net-shim padfwd rtc handler-spec trust sandbox orchestrator probe import; do PKGS+=(-p "split-$p"); done
 
 cargo clippy --locked "${PKGS[@]}" --all-targets --message-format=short -- -D warnings
 cargo test -q --locked -p split-core --lib
 cargo test -q --locked -p split-net -p split-scan -p split-net-shim -p split-padfwd \
-  -p split-rtc -p split-backdrop -p split-tui -p split-handler-spec -p split-trust -p split-sandbox -p split-orchestrator -p split-probe
+  -p split-rtc -p split-backdrop -p split-tui -p split-handler-spec -p split-trust -p split-sandbox -p split-orchestrator -p split-probe -p split-import
 
 if command -v shellcheck >/dev/null; then
   shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag \

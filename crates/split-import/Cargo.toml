@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "split-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml_edit.workspace = true
+zip.workspace = true
+oxc_parser.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_span.workspace = true
+oxc_syntax.workspace = true
+split-handler-spec = { path = "../split-handler-spec" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

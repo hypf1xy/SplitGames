@@ -16,6 +16,7 @@ members = [
     "crates/split-sandbox",
     "crates/split-orchestrator",
     "crates/split-probe",
+    "crates/split-import",
 ]
 
 [workspace.package]
@@ -73,6 +74,11 @@ hex = "0.4.3"
 landlock = "0.4.8"
 seccompiler = "0.5.0"
 tokio = { version = "=1.55.0", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process", "signal"] }
+oxc_parser = "0.164.0"
+oxc_allocator = "0.164.0"
+oxc_ast = "0.164.0"
+oxc_span = "0.164.0"
+oxc_syntax = "0.164.0"
 split-core = { path = "crates/split-core" }
 
 [profile.release-lto]
