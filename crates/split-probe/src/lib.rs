@@ -14,6 +14,7 @@ pub mod diff;
 pub mod error;
 pub mod render;
 pub mod snapshot;
+pub mod solve;
 pub mod teach;
 
 pub use cli::cli_main;
@@ -22,3 +23,8 @@ pub use error::ProbeError;
 pub use render::render_config_fragment;
 pub use snapshot::{Snapshot, SnapshotFile, load_snapshot};
 pub use teach::{RejectedChange, RejectionReason, TeachOptions, TeachResult, parse_root, teach};
+pub use solve::{
+    BootChoice, Candidate, ProbeCheck, SolveBudget, SolveOptions, SolveResult, SyncChoice,
+    TrialOutcome, TrialRecord, Wow64Choice, apply_candidate, baseline_boot, baseline_provider,
+    baseline_sync, baseline_wow64, render_candidate_toml, simulate_trial, solve,
+};

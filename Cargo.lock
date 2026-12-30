@@ -3389,6 +3389,7 @@ dependencies = [
  "split-handler-spec",
  "tempfile",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]

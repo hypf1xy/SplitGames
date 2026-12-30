@@ -31,6 +31,10 @@ pub enum ProbeError {
         format: String,
         message: String,
     },
+    #[error("invalid solve budget: {0}")]
+    InvalidBudget(String),
+    #[error("recipe parse error: {0}")]
+    RecipeParse(String),
 }
 
 impl From<std::io::Error> for ProbeError {

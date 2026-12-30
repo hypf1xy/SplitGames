@@ -551,6 +551,60 @@ fn resolve_isolation(
     Ok((NetIsolationBackend::None, None))
 }
 
+/// Evaluates a single ladder candidate against `[needs]`/`[capabilities]` and
+/// local artifact availability, using the same rules as [`select_provider`].
+pub fn evaluate_provider_candidate(
+    strategy: NetworkStrategy,
+    recipe: &RecipeV2,
+    avail: &ProviderAvailability,
+) -> ProviderCandidateStatus {
+    if !allowed_by_network_mode(strategy, recipe.capabilities.network) {
+        return ProviderCandidateStatus {
+            strategy,
+            eligible: false,
+            available: false,
+            reason: format!(
+                "exceeds capabilities.network ({:?})",
+                recipe.capabilities.network
+            ),
+        };
+    }
+    if strategy == NetworkStrategy::NativeLan && recipe.needs.distinct_identity {
+        return ProviderCandidateStatus {
+            strategy,
+            eligible: false,
+            available: true,
+            reason: "needs.distinct_identity requires an identity-providing backend"
+                .to_string(),
+        };
+    }
+    if strategy == NetworkStrategy::SplitNetns && !avail.legacy_netns_opt_in {
+        return ProviderCandidateStatus {
+            strategy,
+            eligible: false,
+            available: avail.legacy_netns_available,
+            reason: "legacy split-netns is opt-in only (DECISIONS.md #5)".to_string(),
+        };
+    }
+    if strategy == NetworkStrategy::ColdClientLoader
+        && recipe.launch.runner == RunnerKind::NativeLinux
+    {
+        return ProviderCandidateStatus {
+            strategy,
+            eligible: false,
+            available: false,
+            reason: "ColdClientLoader is Windows/Proton-only".to_string(),
+        };
+    }
+    let (available, art_reason) = check_artifact_available(strategy, recipe.launch.runner, avail);
+    ProviderCandidateStatus {
+        strategy,
+        eligible: true,
+        available,
+        reason: art_reason.to_string(),
+    }
+}
+
 fn select_provider_inner(
     recipe: &RecipeV2,
     avail: &ProviderAvailability,
@@ -562,63 +616,16 @@ fn select_provider_inner(
     let mut chosen_planned: Option<(NetworkStrategy, String)> = None;
 
     for &strategy in &candidates {
-        if !allowed_by_network_mode(strategy, recipe.capabilities.network) {
-            evaluated.push(ProviderCandidateStatus {
-                strategy,
-                eligible: false,
-                available: false,
-                reason: format!(
-                    "exceeds capabilities.network ({:?})",
-                    recipe.capabilities.network
-                ),
-            });
-            continue;
+        let status = evaluate_provider_candidate(strategy, recipe, avail);
+        if status.eligible {
+            if status.available && chosen_available.is_none() {
+                chosen_available = Some((strategy, status.reason.clone()));
+            }
+            if chosen_planned.is_none() {
+                chosen_planned = Some((strategy, status.reason.clone()));
+            }
         }
-        if strategy == NetworkStrategy::NativeLan && recipe.needs.distinct_identity {
-            evaluated.push(ProviderCandidateStatus {
-                strategy,
-                eligible: false,
-                available: true,
-                reason: "needs.distinct_identity requires an identity-providing backend"
-                    .to_string(),
-            });
-            continue;
-        }
-        if strategy == NetworkStrategy::SplitNetns && !avail.legacy_netns_opt_in {
-            evaluated.push(ProviderCandidateStatus {
-                strategy,
-                eligible: false,
-                available: avail.legacy_netns_available,
-                reason: "legacy split-netns is opt-in only (DECISIONS.md #5)".to_string(),
-            });
-            continue;
-        }
-        if strategy == NetworkStrategy::ColdClientLoader
-            && recipe.launch.runner == RunnerKind::NativeLinux
-        {
-            evaluated.push(ProviderCandidateStatus {
-                strategy,
-                eligible: false,
-                available: false,
-                reason: "ColdClientLoader is Windows/Proton-only".to_string(),
-            });
-            continue;
-        }
-
-        let (available, art_reason) = check_artifact_available(strategy, recipe.launch.runner, avail);
-        evaluated.push(ProviderCandidateStatus {
-            strategy,
-            eligible: true,
-            available,
-            reason: art_reason.to_string(),
-        });
-
-        if available && chosen_available.is_none() {
-            chosen_available = Some((strategy, art_reason.to_string()));
-        }
-        if chosen_planned.is_none() {
-            chosen_planned = Some((strategy, art_reason.to_string()));
-        }
+        evaluated.push(status);
     }
 
     let (provider, provider_available_locally, mut reason) = if let Some((s, r)) = chosen_available {
