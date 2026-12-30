@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "wasm-host-test-good"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64.1"
+
+[workspace]

@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "split-wasm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "split-wasm-host"
+path = "src/main.rs"
+
+[features]
+default = []
+# Enables the wasmtime component host (wasmtime >= 52.0.1, MSRV 1.98.0).
+# Without it the binary refuses every hook (fail-closed).
+wasm-hooks = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:futures", "dep:split-sandbox", "dep:split-trust"]
+# Reserved: WASI p3 (wasmtime-wasi::p3) linking is deferred until a
+# WasiView implementation exists; the flag alone changes no semantics.
+experimental-wasip3 = ["wasm-hooks"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+split-handler-spec = { path = "../split-handler-spec" }
+split-sandbox = { path = "../split-sandbox", optional = true }
+split-trust = { path = "../split-trust", optional = true }
+wasmtime = { version = "52.0.1", optional = true, features = ["component-model", "async", "component-model-async", "wat"] }
+wasmtime-wasi = { version = "52.0.1", optional = true, default-features = false, features = ["p2"] }
+futures = { version = "0.3", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+wasmtime-wasi = { version = "52.0.1", default-features = false, features = ["p2"] }
+
+[lints]
+workspace = true

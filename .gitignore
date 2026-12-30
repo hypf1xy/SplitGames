@@ -1,4 +1,6 @@
 /target/
+crates/split-wasm-host/tests/fixtures/**/target/
+crates/split-wasm-host/tests/fixtures/**/Cargo.lock
 *.bak
 *.orig
 *.swp

@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: 2026 SplitGames Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Wasm plugin contract (Handler Rework Section 6.6). Typed `variant` errors
+// only; no WASI imports (wasi:filesystem / wasi:sockets / wasi:http denied
+// by default, structurally: the world imports only host-* interfaces).
+package splitgames:handler@2.0.0;
+
+interface types {
+    enum log-level { trace, debug, info, warn, error }
+
+    enum capability-kind {
+        fs-read,
+        fs-write,
+        patch-ast,
+        patch-aob,
+        net-virtual-lan,
+        net-internet,
+        window-ipc,
+        ui-prompt,
+    }
+
+    variant host-error {
+        policy-denied(capability-kind),
+        quota-exceeded,
+        not-found(string),
+        invalid-argument(string),
+        timeout,
+        io-error(string),
+        other(option<string>),
+    }
+
+    variant handler-error {
+        unsupported-build(string),
+        config-invalid(string),
+        dependency-missing(string),
+        runtime-failed(string),
+        cancelled,
+        other(option<string>),
+    }
+
+    record tile-rect { x: s32, y: s32, width: u32, height: u32 }
+
+    record seat-context {
+        session-id: string,
+        seat: u8,
+        total-seats: u8,
+        player-name: string,
+        steam-id: u64,
+        virtual-ip: option<string>,
+        hostname: string,
+        tile: tile-rect,
+        is-remote: bool,
+        build-id: option<string>,
+        options: list<tuple<string, string>>,
+    }
+
+    record launch-patch {
+        extra-args: list<string>,
+        extra-env: list<tuple<string, string>>,
+    }
+
+    enum resize-action { none, relaunch-seat, ipc-notified }
+}
+
+interface host-log {
+    use types.{log-level};
+    emit: func(level: log-level, message: string);
+}
+
+interface host-fs-and-patch {
+    use types.{host-error};
+
+    /// Allowed alias roots: "gamedir", "saves", "windata", "config",
+    /// "mod_overlay", "tmp"
+    read-bytes: func(alias: string, rel-path: string) -> result<list<u8>, host-error>;
+    write-bytes: func(alias: string, rel-path: string, data: list<u8>) -> result<_, host-error>;
+    exists: func(alias: string, rel-path: string) -> result<bool, host-error>;
+    patch-ini: func(alias: string, rel-path: string, section: string, key: string, value: string) -> result<_, host-error>;
+    patch-json-pointer: func(alias: string, rel-path: string, pointer: string, value-json: string) -> result<_, host-error>;
+    apply-aob: func(alias: string, rel-path: string, pattern: string, offset: u32, bytes-hex: string, expected: u32) -> result<u32, host-error>;
+}
+
+interface host-events {
+    use types.{host-error};
+    wait-window-mapped: async func(seat: u8, timeout-ms: u32) -> result<_, host-error>;
+    wait-port: async func(seat: u8, protocol: string, port: u16, timeout-ms: u32) -> result<_, host-error>;
+    wait-log-match: async func(seat: u8, pattern: string, timeout-ms: u32) -> result<string, host-error>;
+    subscribe-seat-logs: func(seat: u8) -> result<stream<string>, host-error>;
+}
+
+interface host-net {
+    use types.{host-error};
+    peer-ips: func() -> result<list<tuple<u8, string>>, host-error>;
+}
+
+interface host-ui {
+    use types.{host-error};
+    prompt-user: func(key: string, label: string, default-val: string) -> result<string, host-error>;
+}
+
+world game-handler {
+    use types.{seat-context, tile-rect, launch-patch, resize-action, handler-error};
+    import host-log;
+    import host-fs-and-patch;
+    import host-events;
+    import host-net;
+    import host-ui;
+
+    export before-launch: func(ctx: seat-context) -> result<launch-patch, handler-error>;
+    export on-ready: async func(ctx: seat-context) -> result<_, handler-error>;
+    export on-seat-resized: async func(ctx: seat-context, tile: tile-rect) -> result<resize-action, handler-error>;
+    export on-teardown: func(ctx: seat-context) -> result<_, handler-error>;
+}

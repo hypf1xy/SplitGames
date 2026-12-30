@@ -17,6 +17,7 @@ members = [
     "crates/split-orchestrator",
     "crates/split-probe",
     "crates/split-import",
+    "crates/split-wasm-host",
 ]
 
 [workspace.package]
