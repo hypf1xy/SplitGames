@@ -14,7 +14,9 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use crate::error::OrchestratorError;
+use crate::ipc::{HudRegion, ModIpcMessage, ModIpcTransport, SeatRegion, SeatStateKind};
 use crate::lobby::{LobbyJoiner, PeerDiscovery};
+use crate::remote::{CaptureBackend, HybridRemotePlan, RemoteSeatLauncher};
 use crate::ready::{ReadyContext, clamp_timeout_ms, evaluate_ready_expr};
 use crate::rollback::RollbackRegistry;
 use crate::state::{LiveEvent, SeatStatus, SessionEventLog, SessionState, TileRect};
@@ -304,6 +306,10 @@ pub struct Orchestrator {
     rollback: RollbackRegistry,
     lobby_joiner: Option<Arc<dyn LobbyJoiner>>,
     peer_discovery: Option<Arc<dyn PeerDiscovery>>,
+    mod_ipc: Option<Arc<dyn ModIpcTransport>>,
+    hybrid_remote: Option<HybridRemotePlan>,
+    remote_launcher: Option<Arc<dyn RemoteSeatLauncher>>,
+    capture_backend: Option<Arc<dyn CaptureBackend>>,
     next_instance_id: AtomicU64,
     inner: Mutex<InnerState>,
 }
@@ -327,6 +333,10 @@ impl Orchestrator {
             rollback: RollbackRegistry::new(),
             lobby_joiner: None,
             peer_discovery: None,
+            mod_ipc: None,
+            hybrid_remote: None,
+            remote_launcher: None,
+            capture_backend: None,
             next_instance_id: AtomicU64::new(1),
             inner: Mutex::new(InnerState {
                 state: SessionState::Planned,
@@ -344,6 +354,96 @@ impl Orchestrator {
         self.lobby_joiner = Some(joiner);
         self.peer_discovery = Some(discovery);
         self
+    }
+
+    /// Attaches the `single-copy-mod` IPC transport (Section 6.8). When
+    /// attached, seat assignments, reflows and seat states are sent to the
+    /// mod; failures fail the session closed.
+    pub fn with_mod_ipc(mut self, transport: Arc<dyn ModIpcTransport>) -> Self {
+        self.mod_ipc = Some(transport);
+        self
+    }
+
+    /// Attaches a validated `hybrid-remote` plan (2 local + N remote seats).
+    /// Remote seats are launched via `remote_launcher` (headless `gamescope`)
+    /// with capture started via `capture_backend`; the plan is re-validated
+    /// against the session seats in `start_session`. Remote seats require
+    /// `BootPolicy::SequentialUntilReady`.
+    pub fn with_hybrid_remote(
+        mut self,
+        plan: HybridRemotePlan,
+        remote_launcher: Arc<dyn RemoteSeatLauncher>,
+        capture_backend: Arc<dyn CaptureBackend>,
+    ) -> Self {
+        self.hybrid_remote = Some(plan);
+        self.remote_launcher = Some(remote_launcher);
+        self.capture_backend = Some(capture_backend);
+        self
+    }
+
+    fn send_mod_ipc(&self, msg: &ModIpcMessage) -> Result<(), OrchestratorError> {
+        if let Some(transport) = &self.mod_ipc {
+            transport.send(msg)?;
+        }
+        Ok(())
+    }
+
+    fn notify_seat_state(&self, seat: u8, state: SeatStateKind) -> Result<(), OrchestratorError> {
+        self.send_mod_ipc(&ModIpcMessage::SeatState {
+            v: crate::ipc::IPC_PROTOCOL_VERSION,
+            seat,
+            state,
+        })
+    }
+
+    fn send_assign_seats(&self, tiles: &[(u8, TileRect)]) -> Result<(), OrchestratorError> {
+        for (seat, tile) in tiles {
+            let input_backend = if self
+                .hybrid_remote
+                .as_ref()
+                .map(|p| p.is_remote(*seat))
+                .unwrap_or(false)
+            {
+                "libei"
+            } else {
+                "local"
+            };
+            self.send_mod_ipc(&ModIpcMessage::AssignSeat {
+                v: crate::ipc::IPC_PROTOCOL_VERSION,
+                seat: *seat,
+                profile_id: format!("seat-{seat}"),
+                display_name: format!("P{seat}"),
+                input_backend: input_backend.to_string(),
+                hud_region: HudRegion {
+                    x: tile.x,
+                    y: tile.y,
+                    width: tile.width,
+                    height: tile.height,
+                },
+            })?;
+        }
+        Ok(())
+    }
+
+    fn send_reflow(&self, tiles: &[(u8, TileRect)]) -> Result<(), OrchestratorError> {
+        if tiles.is_empty() {
+            return Ok(());
+        }
+        self.send_mod_ipc(&ModIpcMessage::Reflow {
+            v: crate::ipc::IPC_PROTOCOL_VERSION,
+            regions: tiles
+                .iter()
+                .map(|(seat, tile)| SeatRegion {
+                    seat: *seat,
+                    region: HudRegion {
+                        x: tile.x,
+                        y: tile.y,
+                        width: tile.width,
+                        height: tile.height,
+                    },
+                })
+                .collect(),
+        })
     }
 
     pub fn rollback_registry(&self) -> RollbackRegistry {
@@ -397,9 +497,50 @@ impl Orchestrator {
         ready_ctx: ReadyContext,
     ) -> Result<(RunningSeat, String), OrchestratorError> {
         let instance_id = self.alloc_instance_id();
-        let handle = self.launcher.spawn_seat(&spec, instance_id, &ready_ctx).await?;
         let seat_num = spec.seat;
         let stop_handle = instance_id;
+        let handle = if spec.is_remote {
+            // hybrid-remote: headless gamescope seat via the remote launcher,
+            // with capture started first (fail-closed when plan/backend missing).
+            let Some(plan) = &self.hybrid_remote else {
+                return Err(OrchestratorError::CapabilityDenied(
+                    format!("remote seat {seat_num} without a hybrid-remote plan"),
+                ));
+            };
+            let Some(rspec) = plan.remote_seat(seat_num) else {
+                return Err(OrchestratorError::InvalidConfig(format!(
+                    "remote seat {seat_num} not in hybrid-remote plan"
+                )));
+            };
+            let Some(capture) = &self.capture_backend else {
+                return Err(OrchestratorError::CapabilityDenied(
+                    "remote seat without CaptureBackend".to_string(),
+                ));
+            };
+            capture.start_capture(
+                seat_num,
+                rspec.capture,
+                plan.effective_bitrate(seat_num),
+            )?;
+            let Some(remote_launcher) = &self.remote_launcher else {
+                return Err(OrchestratorError::CapabilityDenied(
+                    "remote seat without RemoteSeatLauncher".to_string(),
+                ));
+            };
+            // Headless seats get the full monitor tile here; SeatBind refines
+            // the grid afterwards.
+            let full_tile = TileRect {
+                x: self.cfg.monitor.x,
+                y: self.cfg.monitor.y,
+                width: self.cfg.monitor.width,
+                height: self.cfg.monitor.height,
+            };
+            remote_launcher
+                .launch_remote_seat(rspec, full_tile, instance_id)
+                .await?
+        } else {
+            self.launcher.spawn_seat(&spec, instance_id, &ready_ctx).await?
+        };
 
         // Evaluate ready_when; if it fails, stop the spawned seat before returning the error.
         let ready_reason = match evaluate_ready_expr(&spec.ready_when, &ready_ctx, None).await {
@@ -409,6 +550,7 @@ impl Orchestrator {
                 return Err(err);
             }
         };
+        self.notify_seat_state(seat_num, SeatStateKind::Active)?;
 
         let window_id = ready_ctx.window_id().or_else(|| handle.window_id());
         let status = SeatStatus {
@@ -438,6 +580,37 @@ impl Orchestrator {
         &self,
         seats: Vec<(SeatSpec, ReadyContext)>,
     ) -> Result<(), OrchestratorError> {
+        // hybrid-remote plan must match the requested seats exactly
+        // (fail-closed before any DAG transition).
+        if let Some(plan) = &self.hybrid_remote {
+            plan.validate()?;
+            if self.cfg.lifecycle.boot_policy != BootPolicy::SequentialUntilReady {
+                return Err(OrchestratorError::InvalidConfig(
+                    "hybrid-remote requires BootPolicy::SequentialUntilReady".to_string(),
+                ));
+            }
+            for (spec, _) in &seats {
+                if spec.is_remote != plan.is_remote(spec.seat) {
+                    return Err(OrchestratorError::InvalidConfig(format!(
+                        "seat {} is_remote={} does not match hybrid-remote plan",
+                        spec.seat, spec.is_remote
+                    )));
+                }
+            }
+            for seat in plan.local_seats.iter().copied().chain(
+                plan.remote_seats.iter().map(|r| r.seat),
+            ) {
+                if !seats.iter().any(|(spec, _)| spec.seat == seat) {
+                    return Err(OrchestratorError::InvalidConfig(format!(
+                        "hybrid-remote plan seat {seat} is not in the session seats"
+                    )));
+                }
+            }
+        } else if seats.iter().any(|(spec, _)| spec.is_remote) {
+            return Err(OrchestratorError::InvalidConfig(
+                "remote seat without a hybrid-remote plan".to_string(),
+            ));
+        }
         if seats.is_empty() {
             return Err(OrchestratorError::InvalidConfig(
                 "session must contain at least one seat".to_string(),
@@ -713,8 +886,9 @@ impl Orchestrator {
             SessionState::SeatBind,
             "layout_changed",
             None,
-            Some(LiveEvent::LayoutChanged { tiles }),
+            Some(LiveEvent::LayoutChanged { tiles: tiles.clone() }),
         )?;
+        self.send_assign_seats(&tiles)?;
 
         self.transition(SessionState::ConnectMesh, None, "connect_mesh", None, None)
             .await?;
@@ -1055,6 +1229,7 @@ impl Orchestrator {
             }),
         )
         .await?;
+        self.send_reflow(&tiles)?;
 
         Ok(tiles)
     }
@@ -1120,6 +1295,7 @@ impl Orchestrator {
             }),
         )
         .await?;
+        self.send_reflow(&tiles)?;
 
         Ok(tiles)
     }
@@ -1139,6 +1315,7 @@ impl Orchestrator {
             Some(LiveEvent::SeatCrashed { seat, exit_code }),
         )
         .await?;
+        let _ = self.notify_seat_state(seat, SeatStateKind::Error);
 
         {
             let mut inner = self.inner.lock().await;
@@ -1324,6 +1501,12 @@ impl Orchestrator {
         }
 
         let _ = self.rollback.rollback();
+
+        let _ = self.send_mod_ipc(&ModIpcMessage::Shutdown {
+            v: crate::ipc::IPC_PROTOCOL_VERSION,
+            reason: "graceful_stop".to_string(),
+            timeout_ms: 5000,
+        });
 
         self.transition(SessionState::Stopped, None, "stopped", None, None)
             .await?;

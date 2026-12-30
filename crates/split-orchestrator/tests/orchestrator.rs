@@ -11,16 +11,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use split_handler_spec::{
-    BootPolicy, LifecycleSpec, LobbyJoinMethod, LobbySpec, Protocol, ReadyExpr, RestartPolicy,
+    BootPolicy, LifecycleSpec, LobbyJoinMethod, LobbySpec, Protocol, ReadyExpr, RemotePlaySpec,
+    RestartPolicy,
 };
 use split_orchestrator::{
-    CompositorBackend, CrashOutcome, DEFAULT_READY_TIMEOUT_MS, FileAliases, GamescopeBackend,
-    GamescopeLaunchConfig, GamescopeVersion, GamescopeWatchdogAction, LobbyJoiner, LobbyState,
-    LogBuffer, MAX_READY_TIMEOUT_MS, MeshConnector, MonitorSize, NoopLifecycleHooks, Orchestrator,
-    OrchestratorError, PeerDiscovery, PortProbe, ReadyContext, ReadyFdSignal, RollbackRegistry,
-    SeatHandle, SeatLauncher, SeatSpec, SessionConfig, SessionEventLog, SessionLifecycleHooks,
-    SessionState, TileRect, WindowProbe, build_gamescope_command, clamp_timeout_ms,
-    decide_hang_fallback, evaluate_ready_expr, parse_gamescope_version, resolve_gamescope_exit_code,
+    CaptureBackend, CompositorBackend, CrashOutcome, DEFAULT_READY_TIMEOUT_MS, FileAliases,
+    GamescopeBackend, GamescopeLaunchConfig, GamescopeVersion, GamescopeWatchdogAction,
+    HybridRemotePlan, LobbyJoiner, LobbyState, LogBuffer, MAX_READY_TIMEOUT_MS, MeshConnector,
+    ModIpcMessage, ModIpcTransport, MonitorSize, NoopLifecycleHooks, Orchestrator,
+    OrchestratorError, PeerDiscovery, PortProbe, ReadyContext, ReadyFdSignal, RemoteCaptureKind,
+    RemoteSeatLauncher, RemoteSeatSpec, RollbackRegistry, SeatHandle, SeatLauncher, SeatSpec,
+    SessionConfig, SessionEventLog, SessionLifecycleHooks, SessionState, TileRect, WindowProbe,
+    build_gamescope_command, clamp_timeout_ms, decide_hang_fallback, evaluate_ready_expr,
+    parse_gamescope_version, resolve_gamescope_exit_code,
 };
 
 #[derive(Default)]
@@ -215,6 +218,282 @@ impl MeshConnector for FakeMesh {
         self.disconnected.lock().unwrap().push(seat);
         Box::pin(async { Ok(()) })
     }
+}
+
+#[derive(Default)]
+struct RecordingTransport {
+    sent: Mutex<Vec<ModIpcMessage>>,
+}
+
+impl ModIpcTransport for RecordingTransport {
+    fn send(&self, msg: &ModIpcMessage) -> Result<(), OrchestratorError> {
+        self.sent.lock().unwrap().push(msg.clone());
+        Ok(())
+    }
+
+    fn recv(&self) -> Result<ModIpcMessage, OrchestratorError> {
+        Err(OrchestratorError::InvalidConfig("no recorded messages".to_string()))
+    }
+}
+
+#[derive(Default)]
+struct FakeRemoteLauncher {
+    launches: Mutex<Vec<(u8, u64)>>,
+    stops: Arc<Mutex<Vec<(u8, u64)>>>,
+}
+
+impl RemoteSeatLauncher for FakeRemoteLauncher {
+    fn launch_remote_seat<'a>(
+        &'a self,
+        spec: &'a RemoteSeatSpec,
+        _tile: TileRect,
+        instance_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn SeatHandle>, OrchestratorError>> + Send + 'a>>
+    {
+        self.launches.lock().unwrap().push((spec.seat, instance_id));
+        let handle: Box<dyn SeatHandle> = Box::new(FakeSeatHandle {
+            seat: spec.seat,
+            instance_id,
+            window_id: Some(format!("remote-win-{}", spec.seat)),
+            stops: Arc::clone(&self.stops),
+        });
+        Box::pin(async move { Ok(handle) })
+    }
+}
+
+#[derive(Default)]
+struct FakeCaptureBackend {
+    starts: Mutex<Vec<(u8, RemoteCaptureKind, u32)>>,
+}
+
+impl CaptureBackend for FakeCaptureBackend {
+    fn start_capture(
+        &self,
+        seat: u8,
+        kind: RemoteCaptureKind,
+        bitrate_mbps: u32,
+    ) -> Result<(), OrchestratorError> {
+        self.starts.lock().unwrap().push((seat, kind, bitrate_mbps));
+        Ok(())
+    }
+}
+
+fn remote_seat_spec(seat: u8) -> SeatSpec {
+    SeatSpec {
+        seat,
+        is_remote: true,
+        ready_when: ReadyExpr::AllOf(vec![
+            ReadyExpr::GamescopeReadyFd,
+            ReadyExpr::WindowMapped { timeout_ms: 500 },
+        ]),
+        borderless: true,
+    }
+}
+
+fn hybrid_plan() -> HybridRemotePlan {
+    let mut remote = RemoteSeatSpec::new(3);
+    remote.bitrate_mbps = Some(50);
+    HybridRemotePlan::new(
+        vec![1, 2],
+        vec![remote],
+        4,
+        RemotePlaySpec {
+            supported: true,
+            default_max_bitrate_mbps: Some(25),
+            preferred_input: Some("libei".to_string()),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hybrid_orchestrator(
+    dir: &tempfile::TempDir,
+    launcher: Arc<FakeLauncher>,
+    compositor: Arc<FakeCompositor>,
+    mesh: Arc<FakeMesh>,
+    transport: Arc<RecordingTransport>,
+    remote_launcher: Arc<FakeRemoteLauncher>,
+    capture: Arc<FakeCaptureBackend>,
+    plan: HybridRemotePlan,
+) -> Orchestrator {
+    let events = Arc::new(
+        SessionEventLog::open("sess-hybrid", dir.path().join("session-events.jsonl")).unwrap(),
+    );
+    let cfg = SessionConfig {
+        monitor: MonitorSize {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        vertical_2p: false,
+        lifecycle: LifecycleSpec {
+            boot_policy: BootPolicy::SequentialUntilReady,
+            ..Default::default()
+        },
+    };
+    Orchestrator::new(
+        cfg,
+        events,
+        Arc::clone(&launcher) as Arc<dyn SeatLauncher>,
+        Arc::clone(&compositor) as Arc<dyn CompositorBackend>,
+        Arc::clone(&mesh) as Arc<dyn MeshConnector>,
+        Arc::new(NoopLifecycleHooks),
+    )
+    .with_mod_ipc(Arc::clone(&transport) as Arc<dyn ModIpcTransport>)
+    .with_hybrid_remote(
+        plan,
+        Arc::clone(&remote_launcher) as Arc<dyn RemoteSeatLauncher>,
+        Arc::clone(&capture) as Arc<dyn CaptureBackend>,
+    )
+}
+
+#[tokio::test]
+async fn hybrid_remote_2_local_1_remote_uses_remote_launcher_and_ipc() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(FakeLauncher::default());
+    let compositor = Arc::new(FakeCompositor::default());
+    let mesh = Arc::new(FakeMesh::default());
+    let transport = Arc::new(RecordingTransport::default());
+    let remote_launcher = Arc::new(FakeRemoteLauncher::default());
+    let capture = Arc::new(FakeCaptureBackend::default());
+    let orch = hybrid_orchestrator(
+        &dir,
+        Arc::clone(&launcher),
+        Arc::clone(&compositor),
+        Arc::clone(&mesh),
+        Arc::clone(&transport),
+        Arc::clone(&remote_launcher),
+        Arc::clone(&capture),
+        hybrid_plan(),
+    );
+
+    orch.start_session(vec![
+        (seat_spec(1), ready_ctx_immediately_ready(1)),
+        (seat_spec(2), ready_ctx_immediately_ready(2)),
+        (remote_seat_spec(3), ready_ctx_immediately_ready(3)),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(orch.state().await, SessionState::Active);
+    // Local seats via SeatLauncher, remote seat via RemoteSeatLauncher only.
+    assert_eq!(launcher.spawn_count_for(1), 1);
+    assert_eq!(launcher.spawn_count_for(2), 1);
+    assert_eq!(launcher.spawn_count_for(3), 0);
+    assert_eq!(remote_launcher.launches.lock().unwrap().len(), 1);
+    assert_eq!(
+        capture.starts.lock().unwrap().clone(),
+        vec![(3, RemoteCaptureKind::PipewireVaapi, 50)]
+    );
+
+    let (assigns, seat_states) = {
+        let sent = transport.sent.lock().unwrap();
+        let assigns: Vec<u8> = sent
+            .iter()
+            .filter_map(|m| match m {
+                ModIpcMessage::AssignSeat { seat, .. } => Some(*seat),
+                _ => None,
+            })
+            .collect();
+        let seat_states = sent
+            .iter()
+            .filter(|m| matches!(m, ModIpcMessage::SeatState { .. }))
+            .count();
+        (assigns, seat_states)
+    };
+    assert_eq!(assigns, vec![1, 2, 3]);
+    assert_eq!(seat_states, 3);
+
+    // Drop-in local seat 4 -> reflow sent, healthy seats untouched.
+    orch.add_seat(seat_spec(4), ready_ctx_immediately_ready(4))
+        .await
+        .unwrap();
+    {
+        let sent = transport.sent.lock().unwrap();
+        assert!(sent.iter().any(|m| match m {
+            ModIpcMessage::Reflow { regions, .. } => regions.len() == 4,
+            _ => false,
+        }));
+    }
+    assert_eq!(launcher.spawn_count_for(1), 1);
+
+    orch.stop_graceful().await.unwrap();
+    assert_eq!(orch.state().await, SessionState::Stopped);
+    assert!(transport
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| matches!(m, ModIpcMessage::Shutdown { .. })));
+}
+
+#[tokio::test]
+async fn hybrid_remote_plan_with_single_local_is_rejected_before_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(FakeLauncher::default());
+    let compositor = Arc::new(FakeCompositor::default());
+    let mesh = Arc::new(FakeMesh::default());
+    let transport = Arc::new(RecordingTransport::default());
+    let remote_launcher = Arc::new(FakeRemoteLauncher::default());
+    let capture = Arc::new(FakeCaptureBackend::default());
+    let mut bad_plan = hybrid_plan();
+    bad_plan.local_seats = vec![1];
+    let orch = hybrid_orchestrator(
+        &dir,
+        Arc::clone(&launcher),
+        Arc::clone(&compositor),
+        Arc::clone(&mesh),
+        Arc::clone(&transport),
+        Arc::clone(&remote_launcher),
+        Arc::clone(&capture),
+        bad_plan,
+    );
+    let err = orch
+        .start_session(vec![
+            (seat_spec(1), ready_ctx_immediately_ready(1)),
+            (remote_seat_spec(3), ready_ctx_immediately_ready(3)),
+        ])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OrchestratorError::InvalidConfig(_)));
+    assert_eq!(orch.state().await, SessionState::Planned);
+    assert!(transport.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn remote_seat_without_hybrid_remote_plan_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Arc::new(
+        SessionEventLog::open("sess-no-plan", dir.path().join("session-events.jsonl")).unwrap(),
+    );
+    let orch = Orchestrator::new(
+        SessionConfig {
+            monitor: MonitorSize {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            vertical_2p: false,
+            lifecycle: LifecycleSpec {
+                boot_policy: BootPolicy::SequentialUntilReady,
+                ..Default::default()
+            },
+        },
+        events,
+        Arc::new(FakeLauncher::default()) as Arc<dyn SeatLauncher>,
+        Arc::new(FakeCompositor::default()) as Arc<dyn CompositorBackend>,
+        Arc::new(FakeMesh::default()) as Arc<dyn MeshConnector>,
+        Arc::new(NoopLifecycleHooks),
+    );
+    assert!(orch
+        .start_session(vec![
+            (seat_spec(1), ready_ctx_immediately_ready(1)),
+            (remote_seat_spec(2), ready_ctx_immediately_ready(2)),
+        ])
+        .await
+        .is_err());
+    assert_eq!(orch.state().await, SessionState::Planned);
 }
 
 fn ready_ctx_immediately_ready(seat: u8) -> ReadyContext {

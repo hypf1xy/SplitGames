@@ -15,8 +15,10 @@
 
 pub mod error;
 pub mod gamescope;
+pub mod ipc;
 pub mod lobby;
 pub mod orchestrator;
+pub mod remote;
 pub mod ready;
 pub mod rollback;
 pub mod state;
@@ -27,7 +29,16 @@ pub use gamescope::{
     GamescopeVersion, GamescopeWatchdogAction, build_gamescope_command, decide_hang_fallback,
     parse_gamescope_version, resolve_gamescope_exit_code,
 };
+pub use ipc::{
+    IPC_PROTOCOL_VERSION, MAX_LINE_BYTES, MAX_SEATS, ModIpcMessage, ModIpcTransport,
+    SeatRegion, SeatStateKind, StdUnixTransport, HudRegion, bind_mod_ipc_socket,
+    socket_path_from_env, socket_path_in, validate_session_id,
+};
 pub use lobby::{LobbyJoiner, LobbyState, PeerDiscovery};
+pub use remote::{
+    CaptureBackend, HybridRemotePlan, RemoteCaptureKind, RemoteInputBackend, RemoteInputKind,
+    RemoteSeatLauncher, RemoteSeatSpec, build_remote_gamescope_command, gamescope_headless_available,
+};
 pub use orchestrator::{
     CompositorBackend, CrashOutcome, MeshConnector, MonitorSize, NoopLifecycleHooks, Orchestrator,
     SeatHandle, SeatLauncher, SeatSpec, SessionConfig, SessionLifecycleHooks, compute_grid_tiles,
