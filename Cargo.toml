@@ -15,6 +15,7 @@ members = [
     "crates/split-trust",
     "crates/split-sandbox",
     "crates/split-orchestrator",
+    "crates/split-probe",
 ]
 
 [workspace.package]

@@ -168,6 +168,248 @@ impl ParsedConfigDoc {
             Self::Registry(d) => Ok(d.get(key)),
         }
     }
+
+    /// Enumerates every leaf key/value pair in the parsed document.
+    ///
+    /// Keys use the same addressing convention as [`Self::get`]:
+    /// `Section.Key` (INI), XML element/attribute paths, RFC 6901 pointers
+    /// (JSON/YAML), `/`-joined paths (TOML/VDF), `cmd.key` (CFG) and
+    /// `Section\\Path|ValueName` (registry). The map is sorted for deterministic
+    /// diffing by `split-probe` (P2-01); containers themselves are not emitted.
+    pub fn entries(&self) -> Result<BTreeMap<String, Value>, String> {
+        let mut out = BTreeMap::new();
+        match self {
+            Self::Ini(d) => {
+                for (key, value) in ini_entries(d) {
+                    out.insert(key, Value::String(value.to_string()));
+                }
+            }
+            Self::Xml { xml } => xml_entries(xml, &mut out)?,
+            Self::Json(v) => flatten_json_value(v, String::new(), &mut out),
+            Self::Toml(d) => flatten_toml_item(d.as_item(), Vec::new(), &mut out),
+            Self::Yaml(v) => flatten_json_value(v, String::new(), &mut out),
+            Self::Vdf(d) => flatten_vdf_entries(&d.entries, Vec::new(), &mut out),
+            Self::Cfg(d) => {
+                for line in &d.lines {
+                    if let CfgLine::Entry { cmd, key, value, .. } = line {
+                        out.insert(cfg_logical_key(cmd, key), Value::String(value.clone()));
+                    }
+                }
+            }
+            Self::Registry(d) => {
+                for section in &d.sections {
+                    for entry in &section.entries {
+                        if let RegEntry::Kv { name, raw_value } = entry {
+                            let key = if name.is_empty() {
+                                format!("{}|@", section.path)
+                            } else {
+                                format!("{}|{name}", section.path)
+                            };
+                            out.insert(key, registry_entry_value(raw_value));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn ini_entries(d: &IniDoc) -> Vec<(String, &str)> {
+    let mut out = Vec::new();
+    for line in &d.preamble {
+        if let IniLine::Kv { key, value, .. } = line {
+            out.push((key.clone(), value.as_str()));
+        }
+    }
+    for (section, _, entries) in &d.sections {
+        for line in entries {
+            if let IniLine::Kv { key, value, .. } = line {
+                out.push((format!("{section}.{key}"), value.as_str()));
+            }
+        }
+    }
+    out
+}
+
+fn escape_pointer_segment(seg: &str) -> String {
+    seg.replace('~', "~0").replace('/', "~1")
+}
+
+fn flatten_json_value(value: &Value, prefix: String, out: &mut BTreeMap<String, Value>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                flatten_json_value(
+                    v,
+                    format!("{}/{segment}", prefix, segment = escape_pointer_segment(k)),
+                    out,
+                );
+            }
+        }
+        Value::Array(arr) => {
+            for (i, v) in arr.iter().enumerate() {
+                flatten_json_value(v, format!("{prefix}/{i}"), out);
+            }
+        }
+        scalar => {
+            if !prefix.is_empty() {
+                out.insert(prefix, scalar.clone());
+            }
+        }
+    }
+}
+
+fn toml_scalar_to_json(val: &toml_edit::Value) -> Option<Value> {
+    match val {
+        toml_edit::Value::String(s) => Some(Value::String(s.value().clone())),
+        toml_edit::Value::Integer(i) => Some(Value::Number(Number::from(*i.value()))),
+        toml_edit::Value::Float(f) => Number::from_f64(*f.value()).map(Value::Number),
+        toml_edit::Value::Boolean(b) => Some(Value::Bool(*b.value())),
+        toml_edit::Value::Datetime(d) => Some(Value::String(d.value().to_string())),
+        toml_edit::Value::Array(_) | toml_edit::Value::InlineTable(_) => None,
+    }
+}
+
+fn flatten_toml_item(item: &toml_edit::Item, path: Vec<String>, out: &mut BTreeMap<String, Value>) {
+    match item {
+        toml_edit::Item::Table(t) => {
+            for (k, v) in t.iter() {
+                let mut next = path.clone();
+                next.push(escape_pointer_segment(k));
+                flatten_toml_item(v, next, out);
+            }
+        }
+        toml_edit::Item::Value(v) => match v {
+            toml_edit::Value::Array(arr) => {
+                for (i, elem) in arr.iter().enumerate() {
+                    let mut next = path.clone();
+                    next.push(i.to_string());
+                    flatten_toml_item(&toml_edit::Item::Value(elem.clone()), next, out);
+                }
+            }
+            toml_edit::Value::InlineTable(t) => {
+                for (k, v) in t.iter() {
+                    let mut next = path.clone();
+                    next.push(escape_pointer_segment(k));
+                    flatten_toml_item(&toml_edit::Item::Value(v.clone()), next, out);
+                }
+            }
+            _ => {
+                if let Some(scalar) = toml_scalar_to_json(v) {
+                    out.insert(format!("/{}", path.join("/")), scalar);
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+fn flatten_vdf_entries(
+    entries: &[VdfEntry],
+    path: Vec<String>,
+    out: &mut BTreeMap<String, Value>,
+) {
+    for entry in entries {
+        if let VdfEntry::Node(node) = entry {
+            match node {
+                VdfNode::Value { key, val } => {
+                    let mut next = path.clone();
+                    next.push(escape_pointer_segment(key));
+                    out.insert(format!("/{}", next.join("/")), Value::String(val.clone()));
+                }
+                VdfNode::Block { key, children } => {
+                    let mut next = path.clone();
+                    next.push(escape_pointer_segment(key));
+                    flatten_vdf_entries(children, next, out);
+                }
+            }
+        }
+    }
+}
+
+fn registry_entry_value(raw: &str) -> Value {
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Value::String(format!("\"{inner}\""))
+    } else {
+        Value::String(raw.to_string())
+    }
+}
+
+fn xml_entries(xml: &str, out: &mut BTreeMap<String, Value>) -> Result<(), String> {
+    validate_xml_safe(xml)?;
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    struct Frame {
+        tag: String,
+        text: String,
+        child_count: usize,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(bs)) => {
+                let tag = bs.name().into_inner().to_string();
+                let attrs = collect_xml_attrs(&bs)?;
+                let path = stack
+                    .iter()
+                    .map(|f| f.tag.as_str())
+                    .chain(std::iter::once(tag.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                for (k, v) in &attrs {
+                    out.insert(format!("/{path}/@{k}"), Value::String(v.clone()));
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.child_count += 1;
+                }
+                stack.push(Frame {
+                    tag,
+                    text: String::new(),
+                    child_count: 0,
+                });
+            }
+            Ok(Event::Empty(bs)) => {
+                let tag = bs.name().into_inner().to_string();
+                let attrs = collect_xml_attrs(&bs)?;
+                let path = stack
+                    .iter()
+                    .map(|f| f.tag.as_str())
+                    .chain(std::iter::once(tag.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                for (k, v) in &attrs {
+                    out.insert(format!("/{path}/@{k}"), Value::String(v.clone()));
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.child_count += 1;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(t.as_ref());
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some(frame) = stack.pop()
+                    && frame.child_count == 0
+                    && !frame.text.trim().is_empty()
+                {
+                    let path = stack
+                        .iter()
+                        .map(|f| f.tag.as_str())
+                        .chain(std::iter::once(frame.tag.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    out.insert(format!("/{path}"), Value::String(frame.text.trim().to_string()));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("Invalid XML: {e}")),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Normalizes a desired recipe value for comparison / hashing against a format's native model.
@@ -2830,6 +3072,110 @@ mod tests {
         assert_eq!(
             doc.get("Software\\Demo\\Video|Width").unwrap(),
             Some(json!("dword:000003c0"))
+        );
+    }
+
+    #[test]
+    fn entries_enumerates_leaf_keys_for_all_formats() {
+        let ini = ParsedConfigDoc::parse(
+            ConfigFormat::Ini,
+            b"[Video]\nWidth=1920\nHeight=1080\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ini.entries().unwrap(),
+            BTreeMap::from([
+                ("Video.Height".to_string(), json!("1080")),
+                ("Video.Width".to_string(), json!("1920")),
+            ])
+        );
+
+        let json_doc = ParsedConfigDoc::parse(
+            ConfigFormat::Json,
+            br#"{"a": {"b": 1}, "arr": [true, 2]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            json_doc.entries().unwrap(),
+            BTreeMap::from([
+                ("/a/b".to_string(), json!(1)),
+                ("/arr/0".to_string(), json!(true)),
+                ("/arr/1".to_string(), json!(2)),
+            ])
+        );
+
+        let toml_doc = ParsedConfigDoc::parse(
+            ConfigFormat::Toml,
+            b"[video]\nwidth = 1920\nfullscreen = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            toml_doc.entries().unwrap(),
+            BTreeMap::from([
+                ("/video/fullscreen".to_string(), json!(true)),
+                ("/video/width".to_string(), json!(1920)),
+            ])
+        );
+
+        let yaml_doc = ParsedConfigDoc::parse(
+            ConfigFormat::Yaml,
+            b"video:\n  width: 1920\n",
+        )
+        .unwrap();
+        assert_eq!(
+            yaml_doc.entries().unwrap(),
+            BTreeMap::from([("/video/width".to_string(), json!(1920))])
+        );
+
+        let vdf_doc = ParsedConfigDoc::parse(
+            ConfigFormat::Vdf,
+            b"\"root\"\n{\n\t\"width\"\t\t\"1920\"\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            vdf_doc.entries().unwrap(),
+            BTreeMap::from([("/root/width".to_string(), json!("1920"))])
+        );
+
+        let cfg_doc = ParsedConfigDoc::parse(ConfigFormat::Cfg, b"bind \"1\" \"attack\"\nrate \"128000\"\n").unwrap();
+        assert_eq!(
+            cfg_doc.entries().unwrap(),
+            BTreeMap::from([
+                ("bind.1".to_string(), json!("attack")),
+                ("rate".to_string(), json!("128000")),
+            ])
+        );
+
+        let reg_doc = ParsedConfigDoc::parse(
+            ConfigFormat::Registry,
+            b"WINE REGISTRY Version 2\n\n[Software\\\\Demo\\\\Video]\n\"Width\"=dword:00000780\n@=\"Default\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            reg_doc.entries().unwrap(),
+            BTreeMap::from([
+                (
+                    "Software\\\\Demo\\\\Video|Width".to_string(),
+                    json!("dword:00000780"),
+                ),
+                (
+                    "Software\\\\Demo\\\\Video|@".to_string(),
+                    json!("\"Default\""),
+                ),
+            ])
+        );
+
+        let xml_doc = ParsedConfigDoc::parse(
+            ConfigFormat::Xml,
+            b"<config><video width=\"1920\">1080</video></config>",
+        )
+        .unwrap();
+        assert_eq!(
+            xml_doc.entries().unwrap(),
+            BTreeMap::from([
+                ("/config/video".to_string(), json!("1080")),
+                ("/config/video/@width".to_string(), json!("1920")),
+            ])
         );
     }
 }

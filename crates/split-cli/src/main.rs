@@ -10,7 +10,7 @@ fn print_usage() {
     println!(
         "SplitGames CLI (multicall binary) v{}\n\
          Usage:\n\
-           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|doctor|stream|remote|backup|pad|scan> [args...]\n\
+           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|doctor|stream|remote|backup|pad|scan|probe> [args...]\n\
          Or invoke via symlink named split-<tool>.",
         env!("CARGO_PKG_VERSION")
     );
@@ -104,6 +104,7 @@ fn main() -> ExitCode {
         "split-backup" => backup::cli_main(&rest),
         "split-pad" => virtual_pad::cli_main(&rest),
         "split-scan" => scan_cli_main(&rest),
+        "split-probe" => split_probe::cli_main(&rest),
         _ => match rest.first().map(String::as_str) {
             Some("run" | "split-run") => run::cli_main(&rest[1..]),
             Some("wrap" | "split-wrap") => wrap::cli_main(&rest[1..]),
@@ -129,6 +130,7 @@ fn main() -> ExitCode {
             Some("backup" | "split-backup") => backup::cli_main(&rest[1..]),
             Some("pad" | "split-pad") => virtual_pad::cli_main(&rest[1..]),
             Some("scan" | "split-scan") => scan_cli_main(&rest[1..]),
+            Some("probe" | "split-probe") => split_probe::cli_main(&rest[1..]),
             Some("__ns-helper") => ns::inner::cli_main(&rest[1..]),
             Some("-h" | "--help" | "help") => {
                 print_usage();
