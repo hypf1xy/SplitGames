@@ -426,3 +426,59 @@ unknown_key = true
     );
     assert!(parse_mixin_toml(&bad).is_err());
 }
+
+#[test]
+fn mixin_lobby_merges_field_by_field_and_recipe_overrides() {
+    let mut reg = MixinRegistry::empty();
+    reg.insert_toml(&format!(
+        r#"
+schema = "{MIXIN_V1_SCHEMA}"
+id = "test:lobby@1"
+[lifecycle]
+[lifecycle.lobby]
+enabled = true
+host_ready = {{ port_listening = {{ proto = "udp", port = 47584, timeout_ms = 5000 }} }}
+join_timeout_ms = 5000
+expected_peers = 3
+join_method = "config"
+"#
+    ))
+    .unwrap();
+
+    let resolved = resolve_recipe_toml(
+        r#"
+schema = "splitgames.recipe/v2"
+extends = ["test:lobby@1"]
+
+[meta]
+slug = "lobby-merge"
+name = "Lobby Merge"
+version = "1.0.0"
+min_players = 2
+max_players = 4
+
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "virtual_lan_only"
+
+[launch]
+exe = "Game.exe"
+umu_gameid = "1"
+umu_store = "steam"
+ready_when = "gamescope_ready_fd"
+
+[lifecycle]
+[lifecycle.lobby]
+join_timeout_ms = 1000
+"#,
+        &reg,
+    )
+    .expect("mixin lobby merges");
+    let lobby = resolved.recipe.lifecycle.lobby.expect("lobby merged");
+    assert!(lobby.enabled);
+    assert_eq!(lobby.host_seat, 1);
+    assert_eq!(lobby.expected_peers, Some(3));
+    assert_eq!(lobby.join_timeout_ms, Some(1000)); // recipe last-write-wins
+    assert!(lobby.host_ready.is_some());
+}

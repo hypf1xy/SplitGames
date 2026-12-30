@@ -32,6 +32,9 @@ pub enum SessionState {
     ProbeReady,
     SeatBind,
     ConnectMesh,
+    LobbyHostReady,
+    LobbyJoining,
+    LobbyVerified,
     Active,
     DynamicReflow,
     Crashed,
@@ -54,6 +57,9 @@ impl SessionState {
             Self::ProbeReady => "probe_ready",
             Self::SeatBind => "seat_bind",
             Self::ConnectMesh => "connect_mesh",
+            Self::LobbyHostReady => "lobby_host_ready",
+            Self::LobbyJoining => "lobby_joining",
+            Self::LobbyVerified => "lobby_verified",
             Self::Active => "active",
             Self::DynamicReflow => "dynamic_reflow",
             Self::Crashed => "crashed",
@@ -82,6 +88,14 @@ impl SessionState {
                 | (Self::ProbeReady, Self::SeatBind)
                 | (Self::SeatBind, Self::ConnectMesh)
                 | (Self::ConnectMesh, Self::Active)
+                // Optional lobby orchestration (Section 6.4): host-ready ->
+                // sequential joins -> peers_discovered verification -> Active.
+                | (Self::ConnectMesh, Self::LobbyHostReady)
+                | (Self::LobbyHostReady, Self::LobbyJoining)
+                | (Self::LobbyHostReady, Self::Failed)
+                | (Self::LobbyJoining, Self::LobbyVerified)
+                | (Self::LobbyJoining, Self::Failed)
+                | (Self::LobbyVerified, Self::Active)
                 // DynamicReflow loop
                 | (Self::Active, Self::DynamicReflow)
                 | (Self::DynamicReflow, Self::Active)
@@ -337,6 +351,18 @@ mod tests {
         assert!(SessionState::Planned.can_transition_to(SessionState::TeardownRollback));
         assert!(!SessionState::Planned.can_transition_to(SessionState::Active));
         assert!(!SessionState::Stopped.can_transition_to(SessionState::Active));
+    }
+
+    #[test]
+    fn dag_lobby_edges_are_sequential_and_reject_skips() {
+        assert!(SessionState::ConnectMesh.can_transition_to(SessionState::LobbyHostReady));
+        assert!(SessionState::LobbyHostReady.can_transition_to(SessionState::LobbyJoining));
+        assert!(SessionState::LobbyJoining.can_transition_to(SessionState::LobbyVerified));
+        assert!(SessionState::LobbyVerified.can_transition_to(SessionState::Active));
+        assert!(SessionState::LobbyJoining.can_transition_to(SessionState::Failed));
+        assert!(!SessionState::ConnectMesh.can_transition_to(SessionState::LobbyVerified));
+        assert!(!SessionState::LobbyHostReady.can_transition_to(SessionState::Active));
+        assert!(!SessionState::LobbyVerified.can_transition_to(SessionState::LobbyJoining));
     }
 
     #[test]

@@ -10,15 +10,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use split_handler_spec::{BootPolicy, LifecycleSpec, Protocol, ReadyExpr, RestartPolicy};
+use split_handler_spec::{
+    BootPolicy, LifecycleSpec, LobbyJoinMethod, LobbySpec, Protocol, ReadyExpr, RestartPolicy,
+};
 use split_orchestrator::{
     CompositorBackend, CrashOutcome, DEFAULT_READY_TIMEOUT_MS, FileAliases, GamescopeBackend,
-    GamescopeLaunchConfig, GamescopeVersion, GamescopeWatchdogAction, LogBuffer,
-    MAX_READY_TIMEOUT_MS, MeshConnector, MonitorSize, NoopLifecycleHooks, Orchestrator,
-    OrchestratorError, PortProbe, ReadyContext, ReadyFdSignal, RollbackRegistry, SeatHandle,
-    SeatLauncher, SeatSpec, SessionConfig, SessionEventLog, SessionLifecycleHooks, SessionState,
-    TileRect, WindowProbe, build_gamescope_command, clamp_timeout_ms, decide_hang_fallback,
-    evaluate_ready_expr, parse_gamescope_version, resolve_gamescope_exit_code,
+    GamescopeLaunchConfig, GamescopeVersion, GamescopeWatchdogAction, LobbyJoiner, LobbyState,
+    LogBuffer, MAX_READY_TIMEOUT_MS, MeshConnector, MonitorSize, NoopLifecycleHooks, Orchestrator,
+    OrchestratorError, PeerDiscovery, PortProbe, ReadyContext, ReadyFdSignal, RollbackRegistry,
+    SeatHandle, SeatLauncher, SeatSpec, SessionConfig, SessionEventLog, SessionLifecycleHooks,
+    SessionState, TileRect, WindowProbe, build_gamescope_command, clamp_timeout_ms,
+    decide_hang_fallback, evaluate_ready_expr, parse_gamescope_version, resolve_gamescope_exit_code,
 };
 
 #[derive(Default)]
@@ -729,4 +731,307 @@ async fn drop_guard_triggers_even_when_unused_flag_is_checked() {
     let guard = reg.clone().into_drop_guard();
     drop(guard);
     assert!(ran.load(Ordering::SeqCst));
+}
+
+#[derive(Default)]
+struct FakeLobbyJoiner {
+    joins: Mutex<Vec<(u8, u8, LobbyJoinMethod)>>,
+    fail_seat: Option<u8>,
+}
+
+impl LobbyJoiner for FakeLobbyJoiner {
+    fn join_seat<'a>(
+        &'a self,
+        seat: u8,
+        host_seat: u8,
+        join_method: LobbyJoinMethod,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>> {
+        if self.fail_seat == Some(seat) {
+            Box::pin(async move {
+                Err(OrchestratorError::ProbeFailed(format!(
+                    "fake join failed for seat {seat}"
+                )))
+            })
+        } else {
+            self.joins.lock().unwrap().push((seat, host_seat, join_method));
+            Box::pin(async move { Ok(()) })
+        }
+    }
+}
+
+#[derive(Default)]
+struct FakePeerDiscovery {
+    count: u8,
+    calls: Mutex<Vec<u8>>,
+}
+
+impl PeerDiscovery for FakePeerDiscovery {
+    fn discovered_peers<'a>(
+        &'a self,
+        host_seat: u8,
+    ) -> Pin<Box<dyn Future<Output = Result<u8, OrchestratorError>> + Send + 'a>> {
+        self.calls.lock().unwrap().push(host_seat);
+        let count = self.count;
+        Box::pin(async move { Ok(count) })
+    }
+}
+
+fn ready_ctx_host_ready(seat: u8, udp_open: bool) -> ReadyContext {
+    let fd = ReadyFdSignal::new();
+    fd.mark_ready("ok");
+    let win = Arc::new(FakeWindowProbe::default());
+    win.set(seat, Some(&format!("win-{seat}")));
+    let port = Arc::new(FakePortProbe::default());
+    port.set(Protocol::Udp, 47584, udp_open);
+    port.set(Protocol::Tcp, 27015, true);
+    let logs = LogBuffer::new();
+    logs.push_line("LOBBY READY");
+    ReadyContext::new(seat, fd, win, port, logs, FileAliases::new())
+}
+
+fn lobby_lifecycle(
+    anti_cheat: bool,
+    expected_peers: Option<u8>,
+) -> LifecycleSpec {
+    LifecycleSpec {
+        boot_policy: BootPolicy::SequentialUntilReady,
+        lobby: Some(LobbySpec {
+            enabled: true,
+            host_ready: Some(ReadyExpr::PortListening {
+                proto: Protocol::Udp,
+                port: 47584,
+                timeout_ms: Some(500),
+            }),
+            join_timeout_ms: Some(500),
+            host_seat: 1,
+            expected_peers,
+            join_method: LobbyJoinMethod::Config,
+            anti_cheat,
+        }),
+        ..Default::default()
+    }
+}
+
+fn lobby_orchestrator(
+    events: Arc<SessionEventLog>,
+    lifecycle: LifecycleSpec,
+    joiner: FakeLobbyJoiner,
+    discovery: FakePeerDiscovery,
+) -> Orchestrator {
+    let launcher = Arc::new(FakeLauncher::default());
+    let compositor = Arc::new(FakeCompositor::default());
+    let mesh = Arc::new(FakeMesh::default());
+    let cfg = SessionConfig {
+        monitor: MonitorSize {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        vertical_2p: false,
+        lifecycle,
+    };
+    Orchestrator::new(
+        cfg,
+        Arc::clone(&events),
+        Arc::clone(&launcher) as Arc<dyn SeatLauncher>,
+        Arc::clone(&compositor) as Arc<dyn CompositorBackend>,
+        Arc::clone(&mesh) as Arc<dyn MeshConnector>,
+        Arc::new(NoopLifecycleHooks),
+    )
+    .with_lobby(
+        Arc::new(joiner) as Arc<dyn LobbyJoiner>,
+        Arc::new(discovery) as Arc<dyn PeerDiscovery>,
+    )
+}
+
+#[tokio::test]
+async fn lobby_happy_path_joins_sequentially_and_verifies_peers() {
+    let events = Arc::new(SessionEventLog::in_memory("sess-lobby-ok"));
+    let joiner = FakeLobbyJoiner::default();
+    let discovery = FakePeerDiscovery {
+        count: 2,
+        calls: Mutex::new(Vec::new()),
+    };
+    let orch = lobby_orchestrator(
+        Arc::clone(&events),
+        lobby_lifecycle(false, Some(2)),
+        joiner,
+        discovery,
+    );
+    orch.start_session(vec![
+        (seat_spec(1), ready_ctx_host_ready(1, true)),
+        (seat_spec(2), ready_ctx_immediately_ready(2)),
+        (seat_spec(3), ready_ctx_immediately_ready(3)),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(orch.state().await, SessionState::Active);
+    let snapshot = events.snapshot();
+    let tos: Vec<&str> = snapshot
+        .iter()
+        .map(|e| e.to.as_str())
+        .collect();
+    assert!(tos.contains(&"lobby_host_ready"), "{tos:?}");
+    assert!(tos.contains(&"lobby_joining"), "{tos:?}");
+    assert!(tos.contains(&"lobby_verified"), "{tos:?}");
+    assert_eq!(tos.last(), Some(&"active"));
+    assert!(LobbyState::Joining.can_transition_to(LobbyState::Verified));
+}
+
+#[tokio::test]
+async fn lobby_peer_mismatch_fails_with_probe_failed_and_teardown() {
+    let events = Arc::new(SessionEventLog::in_memory("sess-lobby-mismatch"));
+    let orch = lobby_orchestrator(
+        Arc::clone(&events),
+        lobby_lifecycle(false, Some(2)),
+        FakeLobbyJoiner::default(),
+        FakePeerDiscovery {
+            count: 1,
+            calls: Mutex::new(Vec::new()),
+        },
+    );
+    let err = orch
+        .start_session(vec![
+            (seat_spec(1), ready_ctx_host_ready(1, true)),
+            (seat_spec(2), ready_ctx_immediately_ready(2)),
+            (seat_spec(3), ready_ctx_immediately_ready(3)),
+        ])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OrchestratorError::ProbeFailed(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 51);
+    assert_eq!(orch.state().await, SessionState::TeardownRollback);
+}
+
+#[tokio::test]
+async fn lobby_host_ready_timeout_is_ready_timeout() {
+    let events = Arc::new(SessionEventLog::in_memory("sess-lobby-timeout"));
+    let orch = lobby_orchestrator(
+        Arc::clone(&events),
+        lobby_lifecycle(false, Some(1)),
+        FakeLobbyJoiner::default(),
+        FakePeerDiscovery {
+            count: 1,
+            calls: Mutex::new(Vec::new()),
+        },
+    );
+    let err = orch
+        .start_session(vec![
+            (seat_spec(1), ready_ctx_host_ready(1, false)),
+            (seat_spec(2), ready_ctx_immediately_ready(2)),
+        ])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OrchestratorError::ReadyTimeout(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 50);
+    assert_eq!(orch.state().await, SessionState::TeardownRollback);
+}
+
+#[tokio::test]
+async fn lobby_anti_cheat_skips_automation_in_start_session() {
+    let events = Arc::new(SessionEventLog::in_memory("sess-lobby-anticheat"));
+    let joiner = Arc::new(FakeLobbyJoiner::default());
+    let discovery = Arc::new(FakePeerDiscovery {
+        count: 1,
+        calls: Mutex::new(Vec::new()),
+    });
+    let launcher = Arc::new(FakeLauncher::default());
+    let compositor = Arc::new(FakeCompositor::default());
+    let mesh = Arc::new(FakeMesh::default());
+    let cfg = SessionConfig {
+        monitor: MonitorSize {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        vertical_2p: false,
+        lifecycle: lobby_lifecycle(true, Some(1)),
+    };
+    let orch = Orchestrator::new(
+        cfg,
+        Arc::clone(&events),
+        Arc::clone(&launcher) as Arc<dyn SeatLauncher>,
+        Arc::clone(&compositor) as Arc<dyn CompositorBackend>,
+        Arc::clone(&mesh) as Arc<dyn MeshConnector>,
+        Arc::new(NoopLifecycleHooks),
+    )
+    .with_lobby(
+        Arc::clone(&joiner) as Arc<dyn LobbyJoiner>,
+        Arc::clone(&discovery) as Arc<dyn PeerDiscovery>,
+    );
+    orch.start_session(vec![
+        (seat_spec(1), ready_ctx_host_ready(1, true)),
+        (seat_spec(2), ready_ctx_immediately_ready(2)),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(orch.state().await, SessionState::Active);
+    assert!(joiner.joins.lock().unwrap().is_empty());
+    assert!(discovery.calls.lock().unwrap().is_empty());
+    assert!(events
+        .snapshot()
+        .iter()
+        .any(|e| e.reason == "lobby_disabled_anti_cheat"));
+}
+
+#[tokio::test]
+async fn lobby_enabled_without_joiner_is_capability_denied() {
+    let events = Arc::new(SessionEventLog::in_memory("sess-lobby-nojoiner"));
+    let launcher = Arc::new(FakeLauncher::default());
+    let compositor = Arc::new(FakeCompositor::default());
+    let mesh = Arc::new(FakeMesh::default());
+    let cfg = SessionConfig {
+        monitor: MonitorSize {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        vertical_2p: false,
+        lifecycle: lobby_lifecycle(false, Some(1)),
+    };
+    let orch = Orchestrator::new(
+        cfg,
+        Arc::clone(&events),
+        Arc::clone(&launcher) as Arc<dyn SeatLauncher>,
+        Arc::clone(&compositor) as Arc<dyn CompositorBackend>,
+        Arc::clone(&mesh) as Arc<dyn MeshConnector>,
+        Arc::new(NoopLifecycleHooks),
+    );
+    let err = orch
+        .start_session(vec![
+            (seat_spec(1), ready_ctx_host_ready(1, true)),
+            (seat_spec(2), ready_ctx_immediately_ready(2)),
+        ])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OrchestratorError::CapabilityDenied(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 20);
+}
+
+#[tokio::test]
+async fn run_lobby_phase_rejects_anti_cheat_directly() {
+    let events = Arc::new(SessionEventLog::in_memory("sess-lobby-direct"));
+    let orch = lobby_orchestrator(
+        Arc::clone(&events),
+        lobby_lifecycle(true, Some(1)),
+        FakeLobbyJoiner::default(),
+        FakePeerDiscovery {
+            count: 1,
+            calls: Mutex::new(Vec::new()),
+        },
+    );
+    let joiner = FakeLobbyJoiner::default();
+    let discovery = FakePeerDiscovery {
+        count: 1,
+        calls: Mutex::new(Vec::new()),
+    };
+    let err = orch
+        .run_lobby_phase(ready_ctx_host_ready(1, true), &joiner, &discovery)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OrchestratorError::CapabilityDenied(_)), "{err:?}");
+    assert_eq!(orch.state().await, SessionState::Planned);
 }

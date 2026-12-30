@@ -431,3 +431,73 @@ fn compat_report_and_receipt_enforce_zero_pii_and_deny_unknown_fields() {
         assert!(parse_compat_report_json(&bad).is_err(), "PII leaked past validator: {bad}");
     }
 }
+
+const LOBBY_OK: &str = r#"
+[lifecycle]
+[lifecycle.lobby]
+enabled = true
+host_ready = { port_listening = { proto = "udp", port = 47584, timeout_ms = 5000 } }
+join_timeout_ms = 5000
+host_seat = 1
+expected_peers = 3
+join_method = "config"
+"#;
+
+#[test]
+fn lobby_spec_validates_and_defaults() {
+    let recipe = parse_recipe_toml(&format!("{LETHAL_COMPANY_RECIPE}{LOBBY_OK}"))
+        .expect("valid lobby recipe");
+    let lobby = recipe.lifecycle.lobby.expect("lobby present");
+    assert!(lobby.enabled);
+    assert_eq!(lobby.host_seat, 1);
+    assert_eq!(lobby.expected_peers, Some(3));
+    assert!(!lobby.anti_cheat);
+
+    let bare = parse_recipe_toml(&format!(
+        "{LETHAL_COMPANY_RECIPE}\n[lifecycle]\n[lifecycle.lobby]\n"
+    ))
+    .expect("bare lobby defaults");
+    let lobby = bare.lifecycle.lobby.expect("lobby present");
+    assert!(!lobby.enabled);
+    assert_eq!(lobby.host_seat, 1);
+    assert_eq!(lobby.join_method, split_handler_spec::LobbyJoinMethod::Config);
+}
+
+#[test]
+fn lobby_spec_rejects_invalid_configurations() {
+    // Enabled without host_ready.
+    let missing_ready = format!(
+        "{LETHAL_COMPANY_RECIPE}\n[lifecycle]\n[lifecycle.lobby]\nenabled = true\n"
+    );
+    assert!(parse_recipe_toml(&missing_ready).is_err());
+
+    // host_seat above max_players (4).
+    let bad_seat = format!("{LETHAL_COMPANY_RECIPE}{LOBBY_OK}").replace(
+        "host_seat = 1",
+        "host_seat = 5",
+    );
+    assert!(parse_recipe_toml(&bad_seat).is_err());
+
+    // join_timeout_ms must be 1..=180000.
+    let bad_timeout = format!("{LETHAL_COMPANY_RECIPE}{LOBBY_OK}").replace(
+        "join_timeout_ms = 5000",
+        "join_timeout_ms = 0",
+    );
+    assert!(parse_recipe_toml(&bad_timeout).is_err());
+
+    // expected_peers must be <= max_players - 1.
+    let bad_peers = format!("{LETHAL_COMPANY_RECIPE}{LOBBY_OK}").replace(
+        "expected_peers = 3",
+        "expected_peers = 4",
+    );
+    assert!(parse_recipe_toml(&bad_peers).is_err());
+
+    // Anti-cheat + virtual input macro is fail-closed (E_CAPABILITY_DENIED).
+    let anti_cheat_macro = format!(
+        "{LETHAL_COMPANY_RECIPE}\n[lifecycle]\n[lifecycle.lobby]\nenabled = true\n\
+         host_ready = {{ port_listening = {{ proto = \"udp\", port = 47584, timeout_ms = 5000 }} }}\n\
+         join_method = \"virtual_input_macro\"\nanti_cheat = true\n"
+    );
+    let err = parse_recipe_toml(&anti_cheat_macro).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::CapabilityDenied, "got: {err}");
+}

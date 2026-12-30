@@ -435,6 +435,58 @@ pub enum RestartPolicy {
     HotRespawnSlot,
 }
 
+/// How a non-host seat is told to join the host's lobby (Section 6.4 priority:
+/// CLI arg -> console command -> config -> virtual input macro as last resort).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LobbyJoinMethod {
+    CliArg,
+    ConsoleCommand,
+    #[default]
+    Config,
+    VirtualInputMacro,
+}
+
+fn default_lobby_host_seat() -> u8 {
+    1
+}
+
+/// Optional lobby orchestration: host seat opens first, waits for `host_ready`,
+/// then the remaining seats join sequentially and `peers_discovered` is verified.
+/// Disabled (fail-closed) for games with online anti-cheat (Section 6.12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LobbySpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host_ready: Option<ReadyExpr>,
+    #[serde(default)]
+    pub join_timeout_ms: Option<u64>,
+    #[serde(default = "default_lobby_host_seat")]
+    pub host_seat: u8,
+    #[serde(default)]
+    pub expected_peers: Option<u8>,
+    #[serde(default)]
+    pub join_method: LobbyJoinMethod,
+    #[serde(default)]
+    pub anti_cheat: bool,
+}
+
+impl Default for LobbySpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host_ready: None,
+            join_timeout_ms: None,
+            host_seat: 1,
+            expected_peers: None,
+            join_method: LobbyJoinMethod::Config,
+            anti_cheat: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LifecycleSpec {
@@ -451,7 +503,7 @@ pub struct LifecycleSpec {
     #[serde(default)]
     pub restart_policy: RestartPolicy,
     #[serde(default)]
-    pub lobby: Option<String>,
+    pub lobby: Option<LobbySpec>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

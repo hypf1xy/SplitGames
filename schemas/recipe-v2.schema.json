@@ -457,9 +457,13 @@
           "default": false
         },
         "lobby": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LobbySpec"
+            },
+            {
+              "type": "null"
+            }
           ],
           "default": null
         },
@@ -472,6 +476,72 @@
           "default": "prompt"
         },
         "stagger_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "LobbyJoinMethod": {
+      "description": "How a non-host seat is told to join the host's lobby (Section 6.4 priority:\nCLI arg -> console command -> config -> virtual input macro as last resort).",
+      "type": "string",
+      "enum": [
+        "cli_arg",
+        "console_command",
+        "config",
+        "virtual_input_macro"
+      ]
+    },
+    "LobbySpec": {
+      "description": "Optional lobby orchestration: host seat opens first, waits for `host_ready`,\nthen the remaining seats join sequentially and `peers_discovered` is verified.\nDisabled (fail-closed) for games with online anti-cheat (Section 6.12).",
+      "type": "object",
+      "properties": {
+        "anti_cheat": {
+          "type": "boolean",
+          "default": false
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "expected_peers": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "default": null,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "host_ready": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReadyExpr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "host_seat": {
+          "type": "integer",
+          "format": "uint8",
+          "default": 1,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "join_method": {
+          "$ref": "#/$defs/LobbyJoinMethod",
+          "default": "config"
+        },
+        "join_timeout_ms": {
           "type": [
             "integer",
             "null"

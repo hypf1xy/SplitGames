@@ -143,6 +143,14 @@ impl SpecError {
         }
     }
 
+    pub fn capability_denied(message: impl Into<String>) -> Self {
+        Self::Validation {
+            code: ErrorCode::CapabilityDenied,
+            message: message.into(),
+            suggestion: None,
+        }
+    }
+
     pub fn capability_escalation(
         message: impl Into<String>,
         suggestion: impl Into<String>,

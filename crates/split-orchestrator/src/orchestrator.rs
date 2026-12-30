@@ -14,7 +14,8 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use crate::error::OrchestratorError;
-use crate::ready::{ReadyContext, evaluate_ready_expr};
+use crate::lobby::{LobbyJoiner, PeerDiscovery};
+use crate::ready::{ReadyContext, clamp_timeout_ms, evaluate_ready_expr};
 use crate::rollback::RollbackRegistry;
 use crate::state::{LiveEvent, SeatStatus, SessionEventLog, SessionState, TileRect};
 
@@ -301,6 +302,8 @@ pub struct Orchestrator {
     mesh: Arc<dyn MeshConnector>,
     hooks: Arc<dyn SessionLifecycleHooks>,
     rollback: RollbackRegistry,
+    lobby_joiner: Option<Arc<dyn LobbyJoiner>>,
+    peer_discovery: Option<Arc<dyn PeerDiscovery>>,
     next_instance_id: AtomicU64,
     inner: Mutex<InnerState>,
 }
@@ -322,12 +325,25 @@ impl Orchestrator {
             mesh,
             hooks,
             rollback: RollbackRegistry::new(),
+            lobby_joiner: None,
+            peer_discovery: None,
             next_instance_id: AtomicU64::new(1),
             inner: Mutex::new(InnerState {
                 state: SessionState::Planned,
                 seats: BTreeMap::new(),
             }),
         }
+    }
+
+    /// Attaches lobby join/discovery hooks used when `lifecycle.lobby.enabled`.
+    pub fn with_lobby(
+        mut self,
+        joiner: Arc<dyn LobbyJoiner>,
+        discovery: Arc<dyn PeerDiscovery>,
+    ) -> Self {
+        self.lobby_joiner = Some(joiner);
+        self.peer_discovery = Some(discovery);
+        self
     }
 
     pub fn rollback_registry(&self) -> RollbackRegistry {
@@ -427,6 +443,17 @@ impl Orchestrator {
                 "session must contain at least one seat".to_string(),
             ));
         }
+        if let Some(lobby) = &self.cfg.lifecycle.lobby
+            && lobby.enabled
+            && !seats
+                .iter()
+                .any(|(spec, _)| spec.seat == lobby.host_seat)
+        {
+            return Err(OrchestratorError::InvalidConfig(format!(
+                "lobby host seat {} is not in the session seats",
+                lobby.host_seat
+            )));
+        }
 
         let guard = self.rollback.clone().into_drop_guard();
 
@@ -481,6 +508,21 @@ impl Orchestrator {
             None,
         )
         .await?;
+
+        // Preserve the host seat's ready context for the lobby phase (cloned
+        // before `seats` is consumed by the boot-policy branches).
+        let host_ready_ctx = self
+            .cfg
+            .lifecycle
+            .lobby
+            .as_ref()
+            .filter(|l| l.enabled && !l.anti_cheat)
+            .and_then(|l| {
+                seats
+                    .iter()
+                    .find(|(spec, _)| spec.seat == l.host_seat)
+                    .map(|(_, ctx)| ctx.clone())
+            });
 
         let mut booted: Vec<(RunningSeat, String)> = Vec::with_capacity(seats.len());
         match self.cfg.lifecycle.boot_policy {
@@ -684,14 +726,206 @@ impl Orchestrator {
             self.mesh.connect_seat(seat, &active_seats).await?;
         }
 
+        // Optional lobby phase (Section 6.4): host-ready wait, sequential
+        // joins, then `peers_discovered` verification before going Active.
+        // Anti-cheat games skip lobby automation entirely (fail-closed).
+        let lobby_cfg = self.cfg.lifecycle.lobby.clone();
+        let lobby_reason = match &lobby_cfg {
+            Some(l) if l.enabled && !l.anti_cheat => {
+                let Some(joiner) = &self.lobby_joiner else {
+                    return Err(OrchestratorError::CapabilityDenied(
+                        "lobby enabled but no LobbyJoiner configured".to_string(),
+                    ));
+                };
+                let Some(discovery) = &self.peer_discovery else {
+                    return Err(OrchestratorError::CapabilityDenied(
+                        "lobby enabled but no PeerDiscovery configured".to_string(),
+                    ));
+                };
+                let Some(host_ctx) = host_ready_ctx else {
+                    return Err(OrchestratorError::InvalidConfig(
+                        "lobby host ready context missing".to_string(),
+                    ));
+                };
+                self.run_lobby_phase(host_ctx, &**joiner, &**discovery).await?;
+                "lobby_verified"
+            }
+            Some(l) if l.enabled && l.anti_cheat => "lobby_disabled_anti_cheat",
+            _ => "session_ready",
+        };
+
         {
             let mut inner = self.inner.lock().await;
             for rs in inner.seats.values_mut() {
                 rs.status.state = SessionState::Active;
             }
         }
-        self.transition(SessionState::Active, None, "session_ready", None, None)
+        self.transition(SessionState::Active, None, lobby_reason, None, None)
             .await?;
+        Ok(())
+    }
+
+    /// Runs the lobby phase from `ConnectMesh`:
+    /// `LobbyHostReady` (wait `host_ready`) -> `LobbyJoining` (join seats
+    /// sequentially, excluding the host) -> `LobbyVerified` (verify
+    /// `peers_discovered`). Any failure transitions to `Failed` and the
+    /// caller performs `TeardownRollback`.
+    pub async fn run_lobby_phase(
+        &self,
+        host_ready_ctx: ReadyContext,
+        joiner: &dyn LobbyJoiner,
+        discovery: &dyn PeerDiscovery,
+    ) -> Result<(), OrchestratorError> {
+        let Some(lobby) = &self.cfg.lifecycle.lobby else {
+            return Ok(());
+        };
+        if !lobby.enabled {
+            return Ok(());
+        }
+        if lobby.anti_cheat {
+            return Err(OrchestratorError::CapabilityDenied(
+                "lobby automation is disabled for anti-cheat games".to_string(),
+            ));
+        }
+        let Some(host_ready) = &lobby.host_ready else {
+            return Err(OrchestratorError::InvalidConfig(
+                "lobby.host_ready is required when lobby.enabled".to_string(),
+            ));
+        };
+        let join_timeout = Duration::from_millis(clamp_timeout_ms(lobby.join_timeout_ms));
+
+        self.transition(
+            SessionState::LobbyHostReady,
+            Some(lobby.host_seat),
+            "lobby_host_wait",
+            None,
+            None,
+        )
+        .await?;
+        let ready_reason = match evaluate_ready_expr(host_ready, &host_ready_ctx, None).await {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = self
+                    .transition(
+                        SessionState::Failed,
+                        Some(lobby.host_seat),
+                        "lobby_host_ready_failed",
+                        Some(err.to_string()),
+                        None,
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+
+        self.transition(
+            SessionState::LobbyJoining,
+            Some(lobby.host_seat),
+            &ready_reason,
+            None,
+            None,
+        )
+        .await?;
+
+        let active_seats: Vec<u8> = {
+            let inner = self.inner.lock().await;
+            inner.seats.keys().copied().collect()
+        };
+        for seat in active_seats.iter().copied().filter(|s| *s != lobby.host_seat) {
+            let res = tokio::time::timeout(
+                join_timeout,
+                joiner.join_seat(seat, lobby.host_seat, lobby.join_method),
+            )
+            .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let _ = self
+                        .transition(
+                            SessionState::Failed,
+                            Some(seat),
+                            "lobby_join_failed",
+                            Some(err.to_string()),
+                            None,
+                        )
+                        .await;
+                    return Err(err);
+                }
+                Err(_) => {
+                    let err = OrchestratorError::ReadyTimeout(format!(
+                        "lobby join timed out for seat {seat} after {join_timeout:?}"
+                    ));
+                    let _ = self
+                        .transition(
+                            SessionState::Failed,
+                            Some(seat),
+                            "lobby_join_timeout",
+                            Some(err.to_string()),
+                            None,
+                        )
+                        .await;
+                    return Err(err);
+                }
+            }
+        }
+
+        let expected = lobby
+            .expected_peers
+            .unwrap_or_else(|| active_seats.len().saturating_sub(1) as u8);
+        let discovered = match tokio::time::timeout(join_timeout, discovery.discovered_peers(lobby.host_seat)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => {
+                let _ = self
+                    .transition(
+                        SessionState::Failed,
+                        Some(lobby.host_seat),
+                        "lobby_peer_discovery_failed",
+                        Some(err.to_string()),
+                        None,
+                    )
+                    .await;
+                return Err(err);
+            }
+            Err(_) => {
+                let err = OrchestratorError::ReadyTimeout(format!(
+                    "peers_discovered timed out after {join_timeout:?}"
+                ));
+                let _ = self
+                    .transition(
+                        SessionState::Failed,
+                        Some(lobby.host_seat),
+                        "lobby_peer_discovery_timeout",
+                        Some(err.to_string()),
+                        None,
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+        if discovered != expected {
+            let err = OrchestratorError::ProbeFailed(format!(
+                "peers_discovered mismatch: expected {expected}, discovered {discovered}"
+            ));
+            let _ = self
+                .transition(
+                    SessionState::Failed,
+                    Some(lobby.host_seat),
+                    "peers_discovered_mismatch",
+                    Some(err.to_string()),
+                    None,
+                )
+                .await;
+            return Err(err);
+        }
+
+        self.transition(
+            SessionState::LobbyVerified,
+            Some(lobby.host_seat),
+            format!("peers_discovered:{discovered}"),
+            None,
+            None,
+        )
+        .await?;
         Ok(())
     }
 

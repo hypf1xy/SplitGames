@@ -18,7 +18,8 @@ pub use error::{CliErrorEnvelope, ErrorCode, SpecError, levenshtein, suggest_clo
 pub use lock::{ArtifactRole, ArtifactTargetLayer, LockArtifact, RECIPE_LOCK_SCHEMA, RecipeLock};
 pub use mixin::{
     MIXIN_V1_SCHEMA, MixinRegistry, MixinSpec, PartialAudioSpec, PartialCapabilitiesSpec,
-    PartialInputRoutingSpec, PartialLaunchSpec, PartialLifecycleSpec, PartialMatchSpec,
+    PartialInputRoutingSpec, PartialLaunchSpec, PartialLifecycleSpec, PartialLobbySpec,
+    PartialMatchSpec,
     PartialNeedsSpec, PartialNetworkIdentitySpec, PartialNetworkSpec, PartialPerformanceSpec,
     PartialRemotePlaySpec, PartialVfsSpec, ResolvedRecipe, parse_mixin_toml, resolve_recipe,
     resolve_recipe_toml, validate_mixin,
@@ -37,7 +38,8 @@ pub use receipt::{
 pub use recipe::{
     AudioProfile, AudioSpec, BootPolicy, CapabilitiesSpec, ConfigFormat, ConfigMergeMode, ConfigOp,
     ConfigPatchEntry, ConfigRoot, HwidMode, InputRoutingSpec, LanDiscoverySpec, LaunchSpec,
-    LifecycleSpec, MatchSpec, NeedsSpec, NetworkIdentitySpec, NetworkSpec, NetworkStrategy,
+    LifecycleSpec, LobbyJoinMethod, LobbySpec, MatchSpec, NeedsSpec, NetworkIdentitySpec,
+    NetworkSpec, NetworkStrategy,
     OptionSpec, OptionType, PadEventMode, PadIdentity, PatchKind, PatchMismatchPolicy, PatchOp,
     PerformanceSpec, RECIPE_V2_SCHEMA, ReadyExpr, RecipeMeta, RecipeV2, RemotePlaySpec,
     ResizePolicy, RestartPolicy, SteamIdMode, UpscalerMode, VerifyProbe, VfsLayer, VfsLayerKind,

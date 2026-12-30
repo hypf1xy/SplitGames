@@ -10,7 +10,9 @@ use serde_json::Value;
 use crate::error::{ErrorCode, SpecError, suggest_closest};
 use crate::lock::{RECIPE_LOCK_SCHEMA, RecipeLock};
 use crate::plan::{PLAN_LOCK_SCHEMA, PlanLock};
-use crate::recipe::{OptionSpec, OptionType, RECIPE_V2_SCHEMA, ReadyExpr, RecipeV2};
+use crate::recipe::{
+    LobbyJoinMethod, LobbySpec, OptionSpec, OptionType, RECIPE_V2_SCHEMA, ReadyExpr, RecipeV2,
+};
 use crate::types::RunnerKind;
 
 static SLUG_RE: LazyLock<Regex> =
@@ -175,6 +177,44 @@ fn validate_ready_expr(expr: &ReadyExpr) -> Result<(), SpecError> {
     }
 }
 
+fn validate_lobby(lobby: &LobbySpec, max_players: u8) -> Result<(), SpecError> {
+    if lobby.host_seat == 0 || lobby.host_seat > max_players {
+        return Err(SpecError::schema(format!(
+            "lifecycle.lobby.host_seat ({}) must be 1..=max_players ({max_players})",
+            lobby.host_seat
+        )));
+    }
+    if let Some(join_timeout_ms) = lobby.join_timeout_ms
+        && (join_timeout_ms == 0 || join_timeout_ms > 180_000)
+    {
+        return Err(SpecError::schema(
+            "lifecycle.lobby.join_timeout_ms must be 1..=180000",
+        ));
+    }
+    if let Some(expected_peers) = lobby.expected_peers
+        && expected_peers > max_players.saturating_sub(1)
+    {
+        return Err(SpecError::schema(format!(
+            "lifecycle.lobby.expected_peers ({expected_peers}) must be <= max_players-1 ({})",
+            max_players.saturating_sub(1)
+        )));
+    }
+    if lobby.anti_cheat && lobby.join_method == LobbyJoinMethod::VirtualInputMacro {
+        return Err(SpecError::capability_denied(
+            "lifecycle.lobby: virtual input macros are forbidden for anti-cheat games",
+        ));
+    }
+    if lobby.enabled {
+        let Some(host_ready) = &lobby.host_ready else {
+            return Err(SpecError::schema(
+                "lifecycle.lobby.host_ready is required when lobby.enabled = true",
+            ));
+        };
+        validate_ready_expr(host_ready)?;
+    }
+    Ok(())
+}
+
 fn validate_template_placeholders(
     arg: &str,
     option_ids: &BTreeSet<&str>,
@@ -298,6 +338,9 @@ pub fn validate_recipe(recipe: &RecipeV2) -> Result<(), SpecError> {
         }
     }
     validate_ready_expr(&recipe.launch.ready_when)?;
+    if let Some(lobby) = &recipe.lifecycle.lobby {
+        validate_lobby(lobby, recipe.meta.max_players)?;
+    }
 
     let mut option_ids = BTreeSet::new();
     for opt in &recipe.options {

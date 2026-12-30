@@ -14,10 +14,10 @@ use serde_json::Value;
 use crate::error::{SpecError, suggest_closest};
 use crate::recipe::{
     AudioProfile, AudioSpec, BootPolicy, CapabilitiesSpec, ConfigOp, HwidMode, InputRoutingSpec,
-    LanDiscoverySpec, LaunchSpec, LifecycleSpec, MatchSpec, NeedsSpec, NetworkSpec,
-    NetworkStrategy, OptionSpec, PadIdentity, PatchOp, PerformanceSpec, RECIPE_V2_SCHEMA,
-    ReadyExpr, RecipeMeta, RecipeV2, RemotePlaySpec, ResizePolicy, RestartPolicy, SteamIdMode,
-    UpscalerMode, VerifyProbe, VfsLayer, VfsLayerKind, VfsSpec,
+    LanDiscoverySpec, LaunchSpec, LifecycleSpec, LobbyJoinMethod, LobbySpec, MatchSpec,
+    NeedsSpec, NetworkSpec, NetworkStrategy, OptionSpec, PadIdentity, PatchOp, PerformanceSpec,
+    RECIPE_V2_SCHEMA, ReadyExpr, RecipeMeta, RecipeV2, RemotePlaySpec, ResizePolicy,
+    RestartPolicy, SteamIdMode, UpscalerMode, VerifyProbe, VfsLayer, VfsLayerKind, VfsSpec,
 };
 use crate::types::{
     CapabilityTier, FsReadAlias, FsWriteAlias, NetworkMode, NtsyncMode, PortRule, Protocol,
@@ -306,6 +306,25 @@ pub struct PartialNetworkSpec {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct PartialLobbySpec {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub host_ready: Option<ReadyExpr>,
+    #[serde(default)]
+    pub join_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub host_seat: Option<u8>,
+    #[serde(default)]
+    pub expected_peers: Option<u8>,
+    #[serde(default)]
+    pub join_method: Option<LobbyJoinMethod>,
+    #[serde(default)]
+    pub anti_cheat: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PartialLifecycleSpec {
     #[serde(default)]
     pub boot_policy: Option<BootPolicy>,
@@ -320,7 +339,7 @@ pub struct PartialLifecycleSpec {
     #[serde(default)]
     pub restart_policy: Option<RestartPolicy>,
     #[serde(default)]
-    pub lobby: Option<String>,
+    pub lobby: Option<PartialLobbySpec>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1080,8 +1099,29 @@ impl MergeAccumulator {
             if let Some(v) = lc.restart_policy {
                 self.lifecycle.restart_policy = v;
             }
-            if let Some(v) = &lc.lobby {
-                self.lifecycle.lobby = Some(v.clone());
+            if let Some(pl) = &lc.lobby {
+                let lobby = self.lifecycle.lobby.get_or_insert_with(LobbySpec::default);
+                if let Some(v) = pl.enabled {
+                    lobby.enabled = v;
+                }
+                if let Some(v) = &pl.host_ready {
+                    lobby.host_ready = Some(v.clone());
+                }
+                if let Some(v) = pl.join_timeout_ms {
+                    lobby.join_timeout_ms = Some(v);
+                }
+                if let Some(v) = pl.host_seat {
+                    lobby.host_seat = v;
+                }
+                if let Some(v) = pl.expected_peers {
+                    lobby.expected_peers = Some(v);
+                }
+                if let Some(v) = pl.join_method {
+                    lobby.join_method = v;
+                }
+                if let Some(v) = pl.anti_cheat {
+                    lobby.anti_cheat = v;
+                }
             }
         }
 
