@@ -9,7 +9,7 @@ Tarih: 2026-12-31. Durum: ana repo çalışma ağacı temiz; `main` `origin/main
 | `hypf1xy/SplitGames` (`main`) | `898ae5a` | push'landı, temiz |
 | `hypf1xy/SplitGames-Handlers` (`main`) | `2b04200` (iddia) | yerel checkout olmadığı için doğrulanmadı; ayrı repo'da doğrula |
 
-Versiyon: `Cargo.toml` `[workspace.package]` = **3.4.15**. Yerel `v3.4.15` tag'i eski commit `5a28547`'te bulunuyor — yeni release için önce sürüm yükseltmesi, sonra açık tag adı onayı gerekir (`release.yml`/`sign.yml` tetiklenir).
+Versiyon: `Cargo.toml` `[workspace.package]` = **3.5.0** (`v3.5.0` tag'i onaylandı; commit + tag push'u bekleniyor). Yerel `v3.4.15` tag'i eski commit `5a28547`'te bulunuyor; `v3.5.0` tag'i `release.yml`/`sign.yml` tetikler.
 
 ## Tamamlanan (bu oturumda)
 
@@ -40,9 +40,8 @@ Versiyon: `Cargo.toml` `[workspace.package]` = **3.4.15**. Yerel `v3.4.15` tag'i
 
 ## Kalan (onay / insan onayı gerektiren)
 
-1. **Tag/release**: `Cargo.toml` sürümü hâlâ `3.4.15` ve `v3.4.15` tag'i
-   `5a28547`'te var. Yeni release için önce sürüm yükseltmesi, sonra açık
-   tag adı onayı gerekir; `release.yml`/`sign.yml` tetiklenir.
+1. **Tag/release**: `3.5.0 / v3.5.0` onaylandı. Sürüm bump'ı yapıldı;
+   commit + `v3.5.0` annotated tag push'u bekleniyor (`release.yml`/`sign.yml` tetiklenir).
 2. **Gerçek donanım testi** (`docs/HARDWARE_TEST_PLAN.md`): 2–4 oyuncu,
    controller/hidraw, ses izolasyonu, native + Proton, tile/chord/stop.
    Ajan başlatmamalı; kullanıcı gözlemi gerekir. Offscreen smoke bunu kanıtlamaz.
@@ -64,9 +63,9 @@ Versiyon: `Cargo.toml` `[workspace.package]` = **3.4.15**. Yerel `v3.4.15` tag'i
 
 > `AGENTS.md` ve `docs/HANDOFF.md`'yi oku. Önce `git status --short` ve
 > `git log -n 3 --oneline --decorate` ile doğrula: HEAD `898ae5a`
-> (`origin/main` ile aynı, temiz), `Cargo.toml` 3.4.15, `v3.4.15` tag'i
-> `5a28547`'te. Sonra kalanlardan birini seç: (a) tag/release (önce sürüm
-> yükseltmesi, açık tag adı onayı), (b) gerçek donanım testi için yalnızca
+> (`origin/main` ile aynı, temiz), `Cargo.toml` 3.5.0 (`v3.5.0` onaylı,
+> commit/tag bekliyor), `v3.4.15` tag'i `5a28547`'te. Sonra kalanlardan
+> birini seç: (a) tag/release commit + `v3.5.0` tag push'u, (b) gerçek donanım testi için yalnızca
 > plan (`docs/HARDWARE_TEST_PLAN.md`), (c) release öncesi
 > `BLUEPRINT_STATUS.md`/`ROADMAP.md` senkronu. Gerçek donanım testi için
 > yalnızca plan ver, oyun başlatma. Commit/push/tag için açık onay al.

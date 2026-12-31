@@ -4227,7 +4227,7 @@ dependencies = [
 
 [[package]]
 name = "split-backdrop"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "nix 0.32.0",
  "smithay-client-toolkit",
@@ -4236,7 +4236,7 @@ dependencies = [
 
 [[package]]
 name = "split-cli"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "serde_json",
  "split-core",
@@ -4248,7 +4248,7 @@ dependencies = [
 
 [[package]]
 name = "split-core"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "crc32fast",
  "evdev",
@@ -4279,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "split-gui"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -4298,7 +4298,7 @@ dependencies = [
 
 [[package]]
 name = "split-handler-spec"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "regex",
  "schemars",
@@ -4312,7 +4312,7 @@ dependencies = [
 
 [[package]]
 name = "split-import"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "libc",
  "oxc_allocator",
@@ -4331,7 +4331,7 @@ dependencies = [
 
 [[package]]
 name = "split-mcp"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "rmcp",
  "schemars",
@@ -4349,7 +4349,7 @@ dependencies = [
 
 [[package]]
 name = "split-net"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "libc",
  "nix 0.32.0",
@@ -4359,7 +4359,7 @@ dependencies = [
 
 [[package]]
 name = "split-net-shim"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "libc",
  "rustix",
@@ -4370,7 +4370,7 @@ dependencies = [
 
 [[package]]
 name = "split-orchestrator"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "libc",
  "regex",
@@ -4385,14 +4385,14 @@ dependencies = [
 
 [[package]]
 name = "split-padfwd"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "split-probe"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "goblin",
  "libc",
@@ -4408,7 +4408,7 @@ dependencies = [
 
 [[package]]
 name = "split-rtc"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4420,7 +4420,7 @@ dependencies = [
 
 [[package]]
 name = "split-sandbox"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "landlock",
  "libc",
@@ -4435,7 +4435,7 @@ dependencies = [
 
 [[package]]
 name = "split-scan"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "goblin",
  "serde",
@@ -4446,7 +4446,7 @@ dependencies = [
 
 [[package]]
 name = "split-trust"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -4470,7 +4470,7 @@ dependencies = [
 
 [[package]]
 name = "split-tui"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -4480,7 +4480,7 @@ dependencies = [
 
 [[package]]
 name = "split-wasm-host"
-version = "3.4.15"
+version = "3.5.0"
 dependencies = [
  "futures",
  "serde",
