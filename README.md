@@ -7,7 +7,7 @@ Run 1–4 player local split-screen co-op on one Linux PC from a single game ins
 
 [![CI](https://github.com/hypf1xy/SplitGames/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hypf1xy/SplitGames/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/hypf1xy/SplitGames)](https://github.com/hypf1xy/SplitGames/releases)
-[![License: GPL-3-or-later](https://img.shields.io/badge/License-GPLv3--or--later-blue.svg)](LICENSE)
+[![License: GPL-3-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20KWin%20%C2%B7%20Hyprland%20%C2%B7%20niri-informational)
 
 [Install](#install) · [Quick start](#quick-start) · [Screenshots](#in-game-screenshots) · [How it works](#how-it-works) · [CLI reference](#cli-reference) · [Virtual LAN](#optional-virtual-lan-netns) · [Troubleshooting](#troubleshooting) · [Credits](#credits)
@@ -436,4 +436,6 @@ The rest of SplitGames runs on these projects:
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+Active development is licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full text.
+
+Unmodified assets and recipes from the v3.x baseline (up through v3.4.15) remain under the [MIT License](LICENSES/MIT.txt). File-level license assignments are tracked in [REUSE.toml](REUSE.toml), and external runtime dependencies are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
