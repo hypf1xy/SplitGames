@@ -37,6 +37,10 @@ if [ ! -x "$ROOT_DIR/target/release/split-gui" ] || [ ! -x "$ROOT_DIR/target/rel
     cd "$ROOT_DIR"
     cargo build --locked --release -p split-cli -p split-backdrop -p split-tui -p split-net
     cargo build --locked --release -p split-gui
+    # Standalone binaries (not multicall symlinks): split-mcp and the
+    # optional split-wasm-host helper (wasm-hooks feature).
+    cargo build --locked --release -p split-mcp
+    cargo build --locked --release -p split-wasm-host --features wasm-hooks
   )
 fi
 
@@ -92,6 +96,14 @@ install -m 0755 "$ROOT_DIR/target/release/split-gui" "$APPDIR/usr/bin/split-gui-
 install -m 0755 "$ROOT_DIR/target/release/splitgames" "$APPDIR/usr/bin/splitgames"
 install -m 0755 "$ROOT_DIR/target/release/split-backdrop" "$APPDIR/usr/bin/split-backdrop"
 install -m 0755 "$ROOT_DIR/target/release/split-tui" "$APPDIR/usr/bin/split-tui"
+# Standalone binaries (not multicall symlinks): split-mcp and the optional
+# split-wasm-host helper.
+if [ -x "$ROOT_DIR/target/release/split-mcp" ]; then
+  install -m 0755 "$ROOT_DIR/target/release/split-mcp" "$APPDIR/usr/bin/split-mcp"
+fi
+if [ -x "$ROOT_DIR/target/release/split-wasm-host" ]; then
+  install -m 0755 "$ROOT_DIR/target/release/split-wasm-host" "$APPDIR/usr/bin/split-wasm-host"
+fi
 
 # 4) Qt 6.10+ (libqwayland.so) veya eski Qt (libqwayland-egl/generic.so) otomatik algila
 WAYLAND_PLAT_PLUGINS=()

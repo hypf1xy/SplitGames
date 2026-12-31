@@ -32,8 +32,8 @@ pub use plan::{
 };
 pub use receipt::{
     COMPAT_REPORT_SCHEMA, CompatReportEntry, GpuVendor, ProbeCheckResult, ProbeStatus,
-    RECEIPT_SCHEMA, ReportOutcome, VerificationReceipt, contains_forbidden_pii,
-    parse_compat_report_json, parse_receipt_json, sanitize_no_pii_label,
+    RECEIPT_SCHEMA, ReportOutcome, VerificationReceipt, compat_success_badge,
+    contains_forbidden_pii, parse_compat_report_json, parse_receipt_json, sanitize_no_pii_label,
     validate_compat_report_entry, validate_receipt,
 };
 pub use recipe::{
@@ -42,7 +42,8 @@ pub use recipe::{
     LifecycleSpec, LobbyJoinMethod, LobbySpec, MatchSpec, NeedsSpec, NetworkIdentitySpec,
     NetworkSpec, NetworkStrategy,
     OptionSpec, OptionType, PadEventMode, PadIdentity, PatchKind, PatchMismatchPolicy, PatchOp,
-    PerformanceSpec, RECIPE_V2_SCHEMA, ReadyExpr, RecipeMeta, RecipeV2, RemotePlaySpec,
+    FrameGenTool, PerformanceSpec, RECIPE_V2_SCHEMA, ReadyExpr, RecipeMeta, RecipeV2,
+    RemotePlaySpec,
     ResizePolicy, RestartPolicy, SteamIdMode, UpscalerMode, VerifyProbe, VfsLayer, VfsLayerKind,
     VfsSpec,
 };

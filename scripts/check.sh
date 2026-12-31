@@ -32,9 +32,23 @@ cargo test -q --locked -p split-trust --features sigstore
 
 if command -v shellcheck >/dev/null; then
   shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag \
-    install.sh scripts/build-appimage.sh scripts/split-update scripts/check.sh
+    install.sh scripts/build-appimage.sh scripts/split-update scripts/check.sh \
+    scripts/check-packaging-parity.sh
 else
   echo "SKIPPED: shellcheck not installed" >&2
+fi
+
+# P3-06: dynamic multicall + standalone-binary packaging parity.
+scripts/check-packaging-parity.sh
+# Security gates: --frozen (== --locked --offline) keeps this runnable
+# in offline environments; advisories failing here must not be committed
+# as done without explicit user approval.
+cargo deny --all-features --frozen check licenses advisories bans sources
+cargo audit --deny unsound
+if command -v reuse >/dev/null; then
+  reuse lint
+else
+  echo "SKIPPED: reuse not installed" >&2
 fi
 
 if [ "$GUI" -eq 0 ]; then

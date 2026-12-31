@@ -353,12 +353,44 @@
             "type": "string"
           }
         },
+        "cgroup_cpu_weight": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "cgroup_io_weight": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
         "env": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
           },
           "default": {}
+        },
+        "frame_gen_tool": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "frame_gen_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "gamescope_args": {
           "type": "array",

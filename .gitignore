@@ -1,4 +1,6 @@
 /target/
+# Separate git repo (hypf1xy/SplitGames-Handlers); never commit its contents here.
+handlers/
 crates/split-wasm-host/tests/fixtures/**/target/
 crates/split-wasm-host/tests/fixtures/**/Cargo.lock
 *.bak

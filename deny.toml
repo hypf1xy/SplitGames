@@ -12,14 +12,8 @@ no-default-features = false
 version = 2
 yanked = "deny"
 unmaintained = "all"
-ignore = [
-    # ksni 0.3.9 pulls in zbus 5 crates (zvariant, zbus_names, zvariant_derive)
-    # which were merged into zbus 6.0. Upstream migration is tracked in iovxw/ksni#48.
-    # These are unmaintained notices (not exploitable vulnerabilities), mirrored from .cargo/audit.toml.
-    { id = "RUSTSEC-2026-0370", reason = "ksni 0.3.9 -> zbus 5 unmaintained notice (not a vulnerability); waiting for zbus 6 migration (iovxw/ksni#48)" },
-    { id = "RUSTSEC-2026-0371", reason = "ksni 0.3.9 -> zbus 5 unmaintained notice (not a vulnerability); waiting for zbus 6 migration (iovxw/ksni#48)" },
-    { id = "RUSTSEC-2026-0372", reason = "ksni 0.3.9 -> zbus 5 unmaintained notice (not a vulnerability); waiting for zbus 6 migration (iovxw/ksni#48)" },
-]
+# No ignores: ksni 0.4.0 (zbus 6) removed the zbus 5 / zvariant chain
+# that previously required RUSTSEC-2026-0370/0371/0372 ignores.
 
 [licenses]
 version = 2

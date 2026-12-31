@@ -11,7 +11,8 @@ use crate::error::{ErrorCode, SpecError, suggest_closest};
 use crate::lock::{RECIPE_LOCK_SCHEMA, RecipeLock};
 use crate::plan::{PLAN_LOCK_SCHEMA, PlanLock};
 use crate::recipe::{
-    LobbyJoinMethod, LobbySpec, OptionSpec, OptionType, RECIPE_V2_SCHEMA, ReadyExpr, RecipeV2,
+    FrameGenTool, LobbyJoinMethod, LobbySpec, OptionSpec, OptionType, PerformanceSpec,
+    RECIPE_V2_SCHEMA, ReadyExpr, RecipeV2,
 };
 use crate::types::RunnerKind;
 
@@ -341,6 +342,7 @@ pub fn validate_recipe(recipe: &RecipeV2) -> Result<(), SpecError> {
     if let Some(lobby) = &recipe.lifecycle.lobby {
         validate_lobby(lobby, recipe.meta.max_players)?;
     }
+    validate_performance(&recipe.performance)?;
 
     let mut option_ids = BTreeSet::new();
     for opt in &recipe.options {
@@ -500,6 +502,70 @@ pub fn validate_recipe(recipe: &RecipeV2) -> Result<(), SpecError> {
         }
     }
 
+    Ok(())
+}
+
+/// Validates `performance` (P3-05): cgroups v2 weight ranges (1..=10000),
+/// gamescope `--sharpness` 0..=20, `-m` scale >0 and <=4, `--prefer-vk-device`
+/// PCI-id shape, and fail-closed frame-generation attestation (tool requires
+/// `allow_frame_gen` + user attestation + exact pinned version).
+pub fn validate_performance(perf: &PerformanceSpec) -> Result<(), SpecError> {
+    for (field, weight) in [
+        ("performance.cgroups_weight", perf.cgroups_weight),
+        ("performance.cgroups_cpu_weight", perf.cgroups_cpu_weight),
+        ("performance.cgroups_io_weight", perf.cgroups_io_weight),
+    ] {
+        if let Some(w) = weight
+            && !(1..=10000).contains(&w)
+        {
+            return Err(SpecError::schema(format!(
+                "{field} ({w}) must be in cgroups v2 weight range 1..=10000"
+            )));
+        }
+    }
+    if let Some(s) = perf.sharpness
+        && (!s.is_finite() || !(0.0..=20.0).contains(&s))
+    {
+        return Err(SpecError::schema(
+            "performance.sharpness must be a finite number in 0..=20 (gamescope --sharpness)",
+        ));
+    }
+    if let Some(scale) = perf.render_scale_default
+        && (!scale.is_finite() || !(0.0..=4.0).contains(&scale) || scale <= 0.0)
+    {
+        return Err(SpecError::schema(
+            "performance.render_scale_default must be a finite number in (0, 4] (gamescope -m)",
+        ));
+    }
+    if let Some(dev) = &perf.prefer_vk_device {
+        let parts: Vec<&str> = dev.split(':').collect();
+        let ok = parts.len() == 2
+            && parts.iter().all(|p| p.len() == 4 && p.chars().all(|c| c.is_ascii_hexdigit()));
+        if !ok {
+            return Err(SpecError::schema(format!(
+                "performance.prefer_vk_device {dev:?} must be a PCI id like 1002:7300"
+            )));
+        }
+    }
+    if perf.frame_gen_tool != FrameGenTool::None {
+        if !perf.allow_frame_gen {
+            return Err(SpecError::schema(
+                "performance.frame_gen_tool requires performance.allow_frame_gen = true",
+            ));
+        }
+        if !perf.frame_gen_user_attested {
+            return Err(SpecError::schema(
+                "performance.frame_gen_tool requires performance.frame_gen_user_attested = true (user-installed, never distributed)",
+            ));
+        }
+        let pinned = perf.frame_gen_tool.pinned_version().unwrap();
+        if perf.frame_gen_version.as_deref() != Some(pinned) {
+            return Err(SpecError::schema(format!(
+                "performance.frame_gen_version must be exactly {pinned:?} for {:?}",
+                perf.frame_gen_tool
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -871,5 +937,50 @@ mod tests {
         };
         assert_eq!(validate_option_value(&s, "room_2").unwrap(), "room_2");
         assert!(validate_option_value(&s, "BAD SPACE!").is_err());
+    }
+
+    #[test]
+    fn validate_performance_rejects_bad_weights_sharpness_pci_and_unattested_frame_gen() {
+        fn perf(cpu: Option<u32>, sharpness: Option<f32>, device: Option<&str>) -> PerformanceSpec {
+            PerformanceSpec {
+                cgroups_cpu_weight: cpu,
+                sharpness,
+                prefer_vk_device: device.map(str::to_string),
+                ..Default::default()
+            }
+        }
+        assert!(validate_performance(&perf(Some(0), None, None)).is_err());
+        assert!(validate_performance(&perf(Some(10001), None, None)).is_err());
+        assert!(validate_performance(&perf(Some(100), Some(21.0), None)).is_err());
+        assert!(validate_performance(&perf(Some(100), Some(10.0), Some("1002"))).is_err());
+        assert!(validate_performance(&perf(Some(100), Some(10.0), Some("1002:7300"))).is_ok());
+        let fg = PerformanceSpec {
+            allow_frame_gen: true,
+            frame_gen_tool: FrameGenTool::LsfgVk,
+            frame_gen_user_attested: true,
+            frame_gen_version: Some("2.0.0".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_performance(&fg).is_err(), "wrong pinned version must fail");
+        let fg_ok = PerformanceSpec {
+            frame_gen_version: Some("2.1.0".to_string()),
+            ..fg
+        };
+        assert!(validate_performance(&fg_ok).is_ok());
+        let fg_mako = PerformanceSpec {
+            frame_gen_tool: FrameGenTool::Mako,
+            ..fg_ok
+        };
+        assert!(validate_performance(&fg_mako).is_err(), "MAKO requires 5.9.0");
+        let fg_mako_ok = PerformanceSpec {
+            frame_gen_version: Some("5.9.0".to_string()),
+            ..fg_mako
+        };
+        assert!(validate_performance(&fg_mako_ok).is_ok());
+        let fg_unattested = PerformanceSpec {
+            frame_gen_user_attested: false,
+            ..fg_mako_ok
+        };
+        assert!(validate_performance(&fg_unattested).is_err());
     }
 }

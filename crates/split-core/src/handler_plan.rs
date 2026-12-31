@@ -36,6 +36,9 @@ use crate::config_patch::{
     ConfigPatchOp, ParsedConfigDoc, apply_config_ops, normalize_value_for_format,
 };
 use crate::paths::SplitPaths;
+use crate::performance::{
+    effective_cgroup_weights, frame_gen_summary, gamescope_performance_args_checked,
+};
 use crate::provider::{
     NetIsolationBackend, ProviderAvailability, derive_seat_identity, plan_provider, strategy_id,
 };
@@ -1112,6 +1115,19 @@ pub fn compile_plan_with_registry(
         } else {
             Vec::new()
         };
+        // No live `gamescope --help` probe at plan time: `sgsr` fails
+        // closed here (unknown support) instead of breaking the launch.
+        let perf_args = gamescope_performance_args_checked(&recipe.performance, None).map_err(|e| {
+            PlanError::new(ErrorCode::SchemaInvalid, "performance", e, None)
+        })?;
+        let (cgroup_cpu_weight, cgroup_io_weight) = match effective_cgroup_weights(&recipe.performance) {
+            Some((cpu, io)) => (Some(cpu), Some(io)),
+            None => (None, None),
+        };
+        let (frame_gen_tool, frame_gen_version) = match frame_gen_summary(&recipe.performance) {
+            Some((tool, version)) => (Some(tool), Some(version)),
+            None => (None, None),
+        };
         seats.push(SeatPlan {
             seat,
             tile_width: seat_tile_w,
@@ -1122,11 +1138,18 @@ pub fn compile_plan_with_registry(
                 seat_tile_w.to_string(),
                 "-H".to_string(),
                 seat_tile_h.to_string(),
-            ],
+            ]
+            .into_iter()
+            .chain(perf_args)
+            .collect(),
             netns,
             env,
             launch_args,
             vfs_layers: layer_ids.clone(),
+            cgroup_cpu_weight,
+            cgroup_io_weight,
+            frame_gen_tool,
+            frame_gen_version,
         });
     }
 
@@ -3160,6 +3183,63 @@ ready_when = "gamescope_ready_fd"
         .expect_err("must reject cycle");
         assert_eq!(cyc_err.envelope.code, ErrorCode::MixinConflict);
         assert_eq!(cyc_err.exit_code(), 22);
+    }
+
+    #[test]
+    fn compile_plan_applies_performance_gamescope_and_cgroup_weights() {
+        let td = tempdir().unwrap();
+        let rp = td.path().join("perf.toml");
+        fs::write(
+            &rp,
+            r#"
+schema = "splitgames.recipe/v2"
+[meta]
+slug = "perf-coop"
+name = "Perf Coop"
+version = "1.0.0"
+min_players = 2
+max_players = 2
+[capabilities]
+network = "none"
+[launch]
+exe = "game"
+runner = "native-linux"
+ready_when = "gamescope_ready_fd"
+[performance]
+cgroups_cpu_weight = 300
+cgroups_io_weight = 100
+default_upscaler = "fsr"
+sharpness = 10.0
+render_scale_default = 1.5
+prefer_vk_device = "1002:7300"
+allow_frame_gen = true
+frame_gen_tool = "lsfg-vk"
+frame_gen_user_attested = true
+frame_gen_version = "2.1.0"
+"#,
+        )
+        .unwrap();
+        let plan = compile_plan(
+            &rp,
+            &PlanOptions {
+                players: 2,
+                tile_width: 960,
+                tile_height: 1080,
+                state_dir: Some(td.path().join("state")),
+                ..PlanOptions::default()
+            },
+            &sample_doctor(),
+        )
+        .expect("performance plan");
+        let seat = &plan.seats[0];
+        assert_eq!(
+            seat.gamescope_args,
+            vec!["-W", "960", "-H", "1080", "-F", "fsr", "--sharpness", "10", "-m", "1.50", "--prefer-vk-device", "1002:7300"]
+        );
+        assert_eq!(seat.cgroup_cpu_weight, Some(300));
+        assert_eq!(seat.cgroup_io_weight, Some(100));
+        assert_eq!(seat.frame_gen_tool.as_deref(), Some("lsfg-vk"));
+        assert_eq!(seat.frame_gen_version.as_deref(), Some("2.1.0"));
     }
 
     #[test]

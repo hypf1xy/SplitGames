@@ -244,6 +244,26 @@ fn ensure_no_pii_field(field: &str, value: &str) -> Result<(), SpecError> {
     Ok(())
 }
 
+/// Success badge label for an opt-in compat report (P3-05): only a `Pass`
+/// outcome where **every** probe is `Pass` or `HumanConfirmed` earns the
+/// badge. `HumanConfirmed` (e.g. `lobby_join` attested by a human) counts
+/// as positive evidence, not a skip. `Fail`, `Skipped` and `NotRun`
+/// probes earn none, so a badge never claims success that probes did not
+/// establish.
+pub fn compat_success_badge(entry: &CompatReportEntry) -> Option<&'static str> {
+    if entry.outcome != ReportOutcome::Pass || entry.probes.is_empty() {
+        return None;
+    }
+    if entry
+        .probes
+        .values()
+        .any(|s| !matches!(s, ProbeStatus::Pass | ProbeStatus::HumanConfirmed))
+    {
+        return None;
+    }
+    Some("verified")
+}
+
 /// Parses and validates a single `compat-report.jsonl` JSON line.
 pub fn parse_compat_report_json(input: &str) -> Result<CompatReportEntry, SpecError> {
     let entry: CompatReportEntry =
@@ -361,3 +381,52 @@ pub fn validate_receipt(receipt: &VerificationReceipt) -> Result<(), SpecError> 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn entry(outcome: ReportOutcome, probes: BTreeMap<String, ProbeStatus>) -> CompatReportEntry {
+        CompatReportEntry {
+            schema: COMPAT_REPORT_SCHEMA.to_string(),
+            recipe_slug: "sample-game".to_string(),
+            recipe_version: semver::Version::new(1, 0, 0),
+            game_build_sha256: None,
+            proton: None,
+            gamescope: None,
+            kernel: None,
+            gpu_vendor: GpuVendor::Amd,
+            compositor: None,
+            probes,
+            outcome,
+            failure_stage: None,
+        }
+    }
+
+    #[test]
+    fn compat_success_badge_only_for_passing_probes() {
+        let mut probes = BTreeMap::new();
+        probes.insert("window_visible".to_string(), ProbeStatus::Pass);
+        probes.insert("lobby_join".to_string(), ProbeStatus::HumanConfirmed);
+        assert_eq!(compat_success_badge(&entry(ReportOutcome::Pass, probes.clone())), Some("verified"));
+        assert_eq!(compat_success_badge(&entry(ReportOutcome::Fail, probes.clone())), None);
+        probes.insert("pad_events".to_string(), ProbeStatus::Fail);
+        assert_eq!(compat_success_badge(&entry(ReportOutcome::Pass, probes.clone())), None);
+        // Skipped / NotRun must never earn a badge, even with a Pass outcome.
+        let mut skipped = BTreeMap::new();
+        skipped.insert("window_visible".to_string(), ProbeStatus::Pass);
+        skipped.insert("pad_events".to_string(), ProbeStatus::Skipped);
+        assert_eq!(compat_success_badge(&entry(ReportOutcome::Pass, skipped)), None);
+        let mut not_run = BTreeMap::new();
+        not_run.insert("window_visible".to_string(), ProbeStatus::Pass);
+        not_run.insert("pad_events".to_string(), ProbeStatus::NotRun);
+        assert_eq!(compat_success_badge(&entry(ReportOutcome::Pass, not_run)), None);
+        // HumanConfirmed alone (no Pass probes) is positive evidence.
+        let mut human_only = BTreeMap::new();
+        human_only.insert("lobby_join".to_string(), ProbeStatus::HumanConfirmed);
+        assert_eq!(compat_success_badge(&entry(ReportOutcome::Pass, human_only.clone())), Some("verified"));
+        assert_eq!(compat_success_badge(&entry(ReportOutcome::Fail, human_only)), None);
+    }
+}
+

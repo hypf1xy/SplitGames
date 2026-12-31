@@ -102,8 +102,14 @@
       "$ref": "#/$defs/PerformanceSpec",
       "default": {
         "allow_frame_gen": false,
+        "cgroups_cpu_weight": null,
+        "cgroups_io_weight": null,
         "cgroups_weight": null,
         "default_upscaler": "none",
+        "frame_gen_tool": "none",
+        "frame_gen_user_attested": false,
+        "frame_gen_version": null,
+        "prefer_vk_device": null,
         "render_scale_default": null,
         "sharpness": null
       }
@@ -299,6 +305,27 @@
         "windata",
         "home",
         "prefix"
+      ]
+    },
+    "FrameGenTool": {
+      "description": "Opt-in frame-generation tool toggle (P3-05). The tool itself (shader /\n`Lossless.dll`) is never distributed by SplitGames; the user attests they\ninstalled and pinned it themselves.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "none"
+          ]
+        },
+        {
+          "description": "lsfg-vk (pinned 2.1.0; LSFG 4.0).",
+          "type": "string",
+          "const": "lsfg-vk"
+        },
+        {
+          "description": "MAKO (pinned 5.9.0).",
+          "type": "string",
+          "const": "mako"
+        }
       ]
     },
     "FsReadAlias": {
@@ -845,7 +872,28 @@
           "type": "boolean",
           "default": false
         },
+        "cgroups_cpu_weight": {
+          "description": "cgroups v2 `cpu.weight` (1..=10000).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "cgroups_io_weight": {
+          "description": "cgroups v2 `io.weight` (1..=10000).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
         "cgroups_weight": {
+          "description": "Legacy single weight: applies to both cpu.weight and io.weight when the\nsplit weights below are unset.",
           "type": [
             "integer",
             "null"
@@ -858,7 +906,32 @@
           "$ref": "#/$defs/UpscalerMode",
           "default": "none"
         },
+        "frame_gen_tool": {
+          "description": "Frame-generation tool toggle; requires `allow_frame_gen`, user attestation\nand the pinned version.",
+          "$ref": "#/$defs/FrameGenTool",
+          "default": "none"
+        },
+        "frame_gen_user_attested": {
+          "type": "boolean",
+          "default": false
+        },
+        "frame_gen_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "prefer_vk_device": {
+          "description": "gamescope `--prefer-vk-device` PCI id, e.g. `1002:7300`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "render_scale_default": {
+          "description": "gamescope `-m` maximum scale factor (>0, <=4).",
           "type": [
             "number",
             "null"
@@ -867,6 +940,7 @@
           "default": null
         },
         "sharpness": {
+          "description": "gamescope `--sharpness` (0..=20).",
           "type": [
             "number",
             "null"

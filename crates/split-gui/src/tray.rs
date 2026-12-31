@@ -147,7 +147,7 @@ impl Tray for SplitTray {
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         let _ = self.qt_thread.queue(|mut q| {
             q.as_mut().tray_toggle_requested();
         });
@@ -158,7 +158,7 @@ impl Tray for SplitTray {
         vec![
             StandardItem {
                 label: if tr { "Pencereyi Göster" } else { "Show Window" }.to_string(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _xdg_token: Option<String>| {
                     let _ = this.qt_thread.queue(|mut q| {
                         q.as_mut().ipc_show_requested();
                     });
@@ -174,7 +174,7 @@ impl Tray for SplitTray {
                     "Swap Screens (swap)"
                 }
                 .to_string(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _xdg_token: Option<String>| {
                     let _ = this.qt_thread.queue(|q| {
                         q.swap_live_screens();
                     });
@@ -189,7 +189,7 @@ impl Tray for SplitTray {
                     "Stop All (split-stop)"
                 }
                 .to_string(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _xdg_token: Option<String>| {
                     let _ = this.qt_thread.queue(|q| {
                         q.stop_all(false);
                     });
@@ -201,7 +201,7 @@ impl Tray for SplitTray {
             StandardItem {
                 label: if tr { "Çıkış" } else { "Quit" }.to_string(),
                 icon_name: "application-exit".to_string(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _xdg_token: Option<String>| {
                     let _ = this.qt_thread.queue(|mut q| {
                         q.as_mut().force_quit_requested();
                     });

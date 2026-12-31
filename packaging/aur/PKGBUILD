@@ -57,6 +57,10 @@ build() {
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release -p split-cli -p split-backdrop -p split-tui -p split-net
   cargo build --frozen --release -p split-gui
+  # Standalone binaries (not multicall symlinks): split-mcp and the
+  # optional split-wasm-host helper (wasm-hooks feature).
+  cargo build --frozen --release -p split-mcp
+  cargo build --frozen --release -p split-wasm-host --features wasm-hooks
 }
 
 check() {
@@ -77,6 +81,9 @@ package() {
   install -Dm755 target/release/split-gui "$pkgdir/usr/bin/split-gui-rs"
   install -Dm755 target/release/split-backdrop "$pkgdir/usr/bin/split-backdrop"
   install -Dm755 target/release/split-tui "$pkgdir/usr/bin/split-tui"
+  # Standalone binaries (not multicall symlinks).
+  install -Dm755 target/release/split-mcp "$pkgdir/usr/bin/split-mcp"
+  install -Dm755 target/release/split-wasm-host "$pkgdir/usr/bin/split-wasm-host"
 
   local link
   for link in \

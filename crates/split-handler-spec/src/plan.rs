@@ -73,6 +73,14 @@ pub struct SeatPlan {
     pub launch_args: Vec<String>,
     #[serde(default)]
     pub vfs_layers: Vec<String>,
+    #[serde(default)]
+    pub cgroup_cpu_weight: Option<u32>,
+    #[serde(default)]
+    pub cgroup_io_weight: Option<u32>,
+    #[serde(default)]
+    pub frame_gen_tool: Option<String>,
+    #[serde(default)]
+    pub frame_gen_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

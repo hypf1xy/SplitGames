@@ -13,9 +13,10 @@ use serde_json::Value;
 
 use crate::error::{SpecError, suggest_closest};
 use crate::recipe::{
-    AudioProfile, AudioSpec, BootPolicy, CapabilitiesSpec, ConfigOp, HwidMode, InputRoutingSpec,
-    LanDiscoverySpec, LaunchSpec, LifecycleSpec, LobbyJoinMethod, LobbySpec, MatchSpec,
-    NeedsSpec, NetworkSpec, NetworkStrategy, OptionSpec, PadIdentity, PatchOp, PerformanceSpec,
+    AudioProfile, AudioSpec, BootPolicy, CapabilitiesSpec, ConfigOp, FrameGenTool, HwidMode,
+    InputRoutingSpec, LanDiscoverySpec, LaunchSpec, LifecycleSpec, LobbyJoinMethod, LobbySpec,
+    MatchSpec, NeedsSpec, NetworkSpec, NetworkStrategy, OptionSpec, PadIdentity, PatchOp,
+    PerformanceSpec,
     RECIPE_V2_SCHEMA, ReadyExpr, RecipeMeta, RecipeV2, RemotePlaySpec, ResizePolicy,
     RestartPolicy, SteamIdMode, UpscalerMode, VerifyProbe, VfsLayer, VfsLayerKind, VfsSpec,
 };
@@ -348,13 +349,25 @@ pub struct PartialPerformanceSpec {
     #[serde(default)]
     pub cgroups_weight: Option<u32>,
     #[serde(default)]
+    pub cgroups_cpu_weight: Option<u32>,
+    #[serde(default)]
+    pub cgroups_io_weight: Option<u32>,
+    #[serde(default)]
     pub default_upscaler: Option<UpscalerMode>,
     #[serde(default)]
     pub sharpness: Option<f32>,
     #[serde(default)]
     pub render_scale_default: Option<f32>,
     #[serde(default)]
+    pub prefer_vk_device: Option<String>,
+    #[serde(default)]
     pub allow_frame_gen: Option<bool>,
+    #[serde(default)]
+    pub frame_gen_tool: Option<FrameGenTool>,
+    #[serde(default)]
+    pub frame_gen_user_attested: Option<bool>,
+    #[serde(default)]
+    pub frame_gen_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1138,8 +1151,26 @@ impl MergeAccumulator {
             if let Some(v) = perf.render_scale_default {
                 self.performance.render_scale_default = Some(v);
             }
+            if let Some(v) = perf.cgroups_cpu_weight {
+                self.performance.cgroups_cpu_weight = Some(v);
+            }
+            if let Some(v) = perf.cgroups_io_weight {
+                self.performance.cgroups_io_weight = Some(v);
+            }
+            if let Some(v) = &perf.prefer_vk_device {
+                self.performance.prefer_vk_device = Some(v.clone());
+            }
             if let Some(v) = perf.allow_frame_gen {
                 self.performance.allow_frame_gen = v;
+            }
+            if let Some(v) = perf.frame_gen_tool {
+                self.performance.frame_gen_tool = v;
+            }
+            if let Some(v) = perf.frame_gen_user_attested {
+                self.performance.frame_gen_user_attested = v;
+            }
+            if let Some(v) = &perf.frame_gen_version {
+                self.performance.frame_gen_version = Some(v.clone());
             }
         }
 

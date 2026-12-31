@@ -25,5 +25,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
    - If installed, also run `cargo hack check --workspace --each-feature --no-dev-deps --all-targets` and `cargo machete`.
 4. For `/usr/local/sbin` drift checks (when `system/` changed), optionally run `scripts/split-update`.
 5. Report **every** command with its exact exit code / summary. Never silently omit `advisories`, `reuse lint`, or GUI checks — list any skipped check explicitly with the reason.
+- Never revert or downgrade `Cargo.lock` security bumps (e.g. `zbus`, `zvariant`) without explicit user approval. Whenever `Cargo.lock` changed, inspect `git diff --stat Cargo.lock` and verify exact patched versions (`zbus` `>= 5.19.2` / `>= 6.10.0`, `zvariant` `>= 5.15.2`).
+- If `scripts/check-packaging-parity.sh` exists, run it whenever `crates/split-cli`, `install.sh`, `packaging/`, or `scripts/build-appimage.sh` changed.
+- When `cargo deny` or `cargo audit` fails, NEVER commit or hand off as done unless the user explicitly approves.
 
 Offscreen smoke tests do not prove window tiling, gamepad/`hidraw` isolation, audio isolation, or real game launch. For those, give the user a short manual Wayland test.

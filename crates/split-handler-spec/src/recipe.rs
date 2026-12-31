@@ -517,19 +517,67 @@ pub enum UpscalerMode {
     Integer,
 }
 
+/// Opt-in frame-generation tool toggle (P3-05). The tool itself (shader /
+/// `Lossless.dll`) is never distributed by SplitGames; the user attests they
+/// installed and pinned it themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum FrameGenTool {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    /// lsfg-vk (pinned 2.1.0; LSFG 4.0).
+    #[serde(rename = "lsfg-vk")]
+    LsfgVk,
+    /// MAKO (pinned 5.9.0).
+    #[serde(rename = "mako")]
+    Mako,
+}
+
+impl FrameGenTool {
+    /// Exact pinned version required for this tool (fail-closed).
+    pub fn pinned_version(self) -> Option<&'static str> {
+        match self {
+            FrameGenTool::None => None,
+            FrameGenTool::LsfgVk => Some("2.1.0"),
+            FrameGenTool::Mako => Some("5.9.0"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PerformanceSpec {
+    /// Legacy single weight: applies to both cpu.weight and io.weight when the
+    /// split weights below are unset.
     #[serde(default)]
     pub cgroups_weight: Option<u32>,
+    /// cgroups v2 `cpu.weight` (1..=10000).
+    #[serde(default)]
+    pub cgroups_cpu_weight: Option<u32>,
+    /// cgroups v2 `io.weight` (1..=10000).
+    #[serde(default)]
+    pub cgroups_io_weight: Option<u32>,
     #[serde(default)]
     pub default_upscaler: UpscalerMode,
+    /// gamescope `--sharpness` (0..=20).
     #[serde(default)]
     pub sharpness: Option<f32>,
+    /// gamescope `-m` maximum scale factor (>0, <=4).
     #[serde(default)]
     pub render_scale_default: Option<f32>,
+    /// gamescope `--prefer-vk-device` PCI id, e.g. `1002:7300`.
+    #[serde(default)]
+    pub prefer_vk_device: Option<String>,
     #[serde(default)]
     pub allow_frame_gen: bool,
+    /// Frame-generation tool toggle; requires `allow_frame_gen`, user attestation
+    /// and the pinned version.
+    #[serde(default)]
+    pub frame_gen_tool: FrameGenTool,
+    #[serde(default)]
+    pub frame_gen_user_attested: bool,
+    #[serde(default)]
+    pub frame_gen_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

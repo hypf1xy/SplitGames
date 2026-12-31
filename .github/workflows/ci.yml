@@ -142,7 +142,9 @@ jobs:
       - name: Security and unsoundness audit
         run: cargo audit --deny unsound
       - name: License, advisory, ban, and source gate (cargo-deny)
-        run: cargo deny check licenses advisories bans sources
+        run: cargo deny --all-features check licenses advisories bans sources
+      - name: Packaging parity (multicall + standalone binaries)
+        run: scripts/check-packaging-parity.sh
 
   reuse:
     if: github.event_name != 'schedule'

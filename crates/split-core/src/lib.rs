@@ -56,6 +56,7 @@ pub mod build_guard;
 pub mod input_filter;
 pub mod mangohud;
 pub mod ns;
+pub mod performance;
 pub mod pipewire_cfg;
 pub mod provider;
 pub mod recipe_matrix;

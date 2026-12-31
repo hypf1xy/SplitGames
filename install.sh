@@ -77,6 +77,10 @@ if [ "$FORCE_BUILD" -eq 1 ] || [ ! -d "$ROOT_DIR/bin" ]; then
     cd "$ROOT_DIR"
     cargo build --locked --release -p split-cli -p split-backdrop -p split-tui -p split-net
     cargo build --locked --release -p split-gui
+    # Standalone binaries (not multicall symlinks): split-mcp (stdio MCP
+    # server) and the optional split-wasm-host helper (wasm-hooks feature).
+    cargo build --locked --release -p split-mcp
+    cargo build --locked --release -p split-wasm-host --features wasm-hooks
   )
   SRC_BIN="$ROOT_DIR/target/release"
   GUI_SRC="$SRC_BIN/split-gui"
@@ -91,6 +95,14 @@ install -m 0755 "$SRC_BIN/splitgames" "$BIN_DIR/splitgames"
 install -m 0755 "$GUI_SRC" "$BIN_DIR/split-gui-rs"
 install -m 0755 "$SRC_BIN/split-backdrop" "$BIN_DIR/split-backdrop"
 install -m 0755 "$SRC_BIN/split-tui" "$BIN_DIR/split-tui"
+# Standalone binaries (installed as themselves, not multicall symlinks):
+# split-mcp is a separate stdio MCP server; split-wasm-host is an optional
+# wasm-hooks helper. Install when the built/prebuilt binary is present.
+for standalone in split-mcp split-wasm-host; do
+  if [ -x "$SRC_BIN/$standalone" ]; then
+    install -m 0755 "$SRC_BIN/$standalone" "$BIN_DIR/$standalone"
+  fi
+done
 
 echo "[install.sh] Creating ${#MULTICALL_LINKS[@]} multicall symlinks..."
 for link in "${MULTICALL_LINKS[@]}"; do
