@@ -394,6 +394,16 @@ pub mod qobject {
         #[cxx_name = "resetRecipeOptions"]
         fn reset_recipe_options_cmd(self: Pin<&mut SplitApp>, slug: &QString) -> QString;
         #[qinvokable]
+        #[cxx_name = "loadPerformanceJson"]
+        fn load_performance_json(self: &SplitApp, slug: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "savePerformanceJson"]
+        fn save_performance_json(
+            self: Pin<&mut SplitApp>,
+            slug: &QString,
+            json_str: &QString,
+        ) -> QString;
+        #[qinvokable]
         #[cxx_name = "pickNative"]
         fn pick_native(
             self: Pin<&mut SplitApp>,
@@ -3054,6 +3064,33 @@ impl qobject::SplitApp {
         }
     }
 
+    pub fn load_performance_json(&self, slug: &QString) -> QString {
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from(
+                json!({"ok": false, "error": "Paths unavailable."}).to_string().as_str(),
+            );
+        };
+        match performance_json_for_slug(&paths, &slug.to_string()) {
+            Ok(json_str) => QString::from(json_str.as_str()),
+            Err(e) => QString::from(json!({"ok": false, "error": e}).to_string().as_str()),
+        }
+    }
+
+    pub fn save_performance_json(mut self: Pin<&mut Self>, slug: &QString, json_str: &QString) -> QString {
+        let sg = slug.to_string();
+        let Some(paths) = self.rust().paths.clone() else {
+            return QString::from("Paths unavailable.");
+        };
+        match save_performance_for_slug(&paths, &sg, &json_str.to_string()) {
+            Ok(()) => {
+                let msg = format!("Saved {sg} performance settings.");
+                self.as_mut().set_status_message(QString::from(msg.as_str()));
+                QString::default()
+            }
+            Err(e) => QString::from(e.as_str()),
+        }
+    }
+
     pub fn on_cli_done_refresh(mut self: Pin<&mut Self>, kind: &str, code: i32) {
         match kind {
             "launch" => {
@@ -3957,6 +3994,169 @@ fn reset_recipe_options_for_slug(
     ))
 }
 
+/// Effective `PerformanceSpec` for `slug` as JSON, with `editable` only when a
+/// user-owned `recipe.toml` exists (built-in recipes are read-only).
+fn performance_json_for_slug(paths: &SplitPaths, slug: &str) -> Result<String, String> {
+    if !valid_slug(slug) {
+        return Err("Invalid game slug.".to_string());
+    }
+    let Some((src_path, resolved)) =
+        split_core::handler_plan::load_recipe_v2_for_slug(paths, slug)
+            .map_err(|e| e.to_string())?
+    else {
+        return Err(format!("No recipe.toml v2 found for '{slug}'."));
+    };
+    Ok(json!({
+        "ok": true,
+        "editable": src_path.is_some(),
+        "performance": serde_json::to_value(&resolved.recipe.performance)
+            .map_err(|e| e.to_string())?,
+    })
+    .to_string())
+}
+
+fn parse_performance_json(json_str: &str) -> Result<split_handler_spec::PerformanceSpec, String> {
+    serde_json::from_str::<split_handler_spec::PerformanceSpec>(json_str)
+        .map_err(|e| format!("Invalid performance JSON: {e}"))
+}
+
+fn toml_float(v: f32) -> String {
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn render_performance_table(perf: &split_handler_spec::PerformanceSpec) -> String {
+    let mut lines = vec!["[performance]".to_string()];
+    let push_u32 = |lines: &mut Vec<String>, key: &str, v: Option<u32>| {
+        if let Some(v) = v {
+            lines.push(format!("{key} = {v}"));
+        }
+    };
+    push_u32(&mut lines, "cgroups_weight", perf.cgroups_weight);
+    push_u32(&mut lines, "cgroups_cpu_weight", perf.cgroups_cpu_weight);
+    push_u32(&mut lines, "cgroups_io_weight", perf.cgroups_io_weight);
+    lines.push(format!(
+        "default_upscaler = \"{}\"",
+        match perf.default_upscaler {
+            split_handler_spec::UpscalerMode::None => "none",
+            split_handler_spec::UpscalerMode::Fsr => "fsr",
+            split_handler_spec::UpscalerMode::Nis => "nis",
+            split_handler_spec::UpscalerMode::Sgsr => "sgsr",
+            split_handler_spec::UpscalerMode::Integer => "integer",
+        }
+    ));
+    if let Some(v) = perf.sharpness {
+        lines.push(format!("sharpness = {}", toml_float(v)));
+    }
+    if let Some(v) = perf.render_scale_default {
+        lines.push(format!("render_scale_default = {}", toml_float(v)));
+    }
+    if let Some(v) = &perf.prefer_vk_device {
+        lines.push(format!("prefer_vk_device = \"{v}\""));
+    }
+    lines.push(format!("allow_frame_gen = {}", perf.allow_frame_gen));
+    let tool = match perf.frame_gen_tool {
+        split_handler_spec::FrameGenTool::None => "none",
+        split_handler_spec::FrameGenTool::LsfgVk => "lsfg-vk",
+        split_handler_spec::FrameGenTool::Mako => "mako",
+    };
+    lines.push(format!("frame_gen_tool = \"{tool}\""));
+    lines.push(format!(
+        "frame_gen_user_attested = {}",
+        perf.frame_gen_user_attested
+    ));
+    if perf.frame_gen_tool != split_handler_spec::FrameGenTool::None
+        && let Some(v) = &perf.frame_gen_version
+    {
+        lines.push(format!("frame_gen_version = \"{v}\""));
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Replaces (or appends) the top-level `[performance]` table, preserving all
+/// other TOML text verbatim. The candidate is re-resolved before writing, so a
+/// malformed replacement is never persisted.
+fn replace_performance_section(text: &str, rendered: &str) -> String {
+    let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let rendered_lines: Vec<String> = rendered.lines().map(|l| l.to_string()).collect();
+    let Some(start) = lines.iter().position(|l| l.trim() == "[performance]") else {
+        let mut out = lines;
+        if !out.is_empty() && !text.ends_with('\n') {
+            out.push(String::new());
+        }
+        out.extend(rendered_lines);
+        return out.join("\n") + "\n";
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .map(|i| start + 1 + i)
+        .unwrap_or(lines.len());
+    let mut out = Vec::with_capacity(lines.len() + rendered_lines.len());
+    out.extend(lines[..start].iter().cloned());
+    out.extend(rendered_lines);
+    out.extend(lines[end..].iter().cloned());
+    out.join("\n") + "\n"
+}
+
+fn read_recipe_file_capped(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("Cannot read recipe file: {e}"))?;
+    let meta = f.metadata().map_err(|e| format!("Cannot stat recipe file: {e}"))?;
+    if !meta.file_type().is_file() || meta.len() > MAX_BYTES {
+        return Err("Recipe file is not a regular file within size limit.".to_string());
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    f.take(MAX_BYTES.saturating_add(1)).read_to_end(&mut buf)
+        .map_err(|e| format!("Cannot read recipe file: {e}"))?;
+    if buf.len() as u64 > MAX_BYTES {
+        return Err("Recipe file exceeds size limit.".to_string());
+    }
+    String::from_utf8(buf).map_err(|e| format!("Recipe is not valid UTF-8: {e}"))
+}
+
+fn save_performance_for_slug(paths: &SplitPaths, slug: &str, json_str: &str) -> Result<(), String> {
+    if !valid_slug(slug) {
+        return Err("Invalid game slug.".to_string());
+    }
+    let perf = parse_performance_json(json_str)?;
+    split_handler_spec::validate::validate_performance(&perf)
+        .map_err(|e| e.to_string())?;
+    let Some(path) = split_core::handler_plan::find_recipe_v2_for_slug(paths, slug) else {
+        return Err(format!(
+            "No user-owned recipe.toml v2 found for '{slug}' (built-in recipes are read-only)."
+        ));
+    };
+    let text = read_recipe_file_capped(&path)?;
+    let candidate = replace_performance_section(&text, &render_performance_table(&perf));
+    let resolved = split_handler_spec::resolve_recipe_toml(
+        &candidate,
+        &split_handler_spec::MixinRegistry::builtin(),
+    )
+    .map_err(|e| e.to_string())?;
+    split_handler_spec::validate::validate_performance(&resolved.recipe.performance)
+        .map_err(|e| e.to_string())?;
+    // Re-check before the atomic replace: refuse a symlink that appeared meanwhile.
+    if !fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+    {
+        return Err("Recipe file became a symlink; refusing to write.".to_string());
+    }
+    split_core::atomic::atomic_write_bytes(&path, candidate.as_bytes(), 0o644)
+        .map_err(|e| format!("Cannot write recipe file: {e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4008,6 +4208,97 @@ mod tests {
             resolve_open_folder_target(&paths, "game_json", "demo", &[]),
             Some(paths.game_json("demo"))
         );
+    }
+
+    #[test]
+    fn render_and_replace_performance_section() {
+        let perf = split_handler_spec::PerformanceSpec {
+            cgroups_cpu_weight: Some(300),
+            cgroups_io_weight: Some(100),
+            default_upscaler: split_handler_spec::UpscalerMode::Fsr,
+            sharpness: Some(10.0),
+            render_scale_default: Some(1.5),
+            prefer_vk_device: Some("1002:7300".to_string()),
+            allow_frame_gen: true,
+            frame_gen_tool: split_handler_spec::FrameGenTool::LsfgVk,
+            frame_gen_user_attested: true,
+            frame_gen_version: Some("2.1.0".to_string()),
+            ..Default::default()
+        };
+        let rendered = render_performance_table(&perf);
+        assert!(rendered.contains("cgroups_cpu_weight = 300"));
+        assert!(rendered.contains("sharpness = 10.0"));
+        assert!(rendered.contains("render_scale_default = 1.5"));
+        assert!(rendered.contains("frame_gen_version = \"2.1.0\""));
+
+        let text = "schema = \"x\"\n[performance]\ncgroups_cpu_weight = 1\n[launch]\nexe = \"game\"\n";
+        let out = replace_performance_section(text, &rendered);
+        assert!(out.contains("[performance]\ncgroups_cpu_weight = 300"));
+        assert!(out.contains("[launch]\nexe = \"game\""));
+        assert!(!out.contains("cgroups_cpu_weight = 1"));
+
+        let appended = replace_performance_section("schema = \"x\"\n", &rendered);
+        assert!(appended.ends_with("frame_gen_version = \"2.1.0\"\n"));
+    }
+
+    #[test]
+    fn save_performance_rejects_unattested_frame_gen_and_missing_file() {
+        let td = TestDir::new();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        let unattested = json!({
+            "allow_frame_gen": true,
+            "frame_gen_tool": "lsfg-vk",
+            "frame_gen_user_attested": false,
+            "frame_gen_version": "2.1.0",
+        });
+        assert!(save_performance_for_slug(&paths, "demo", &unattested.to_string()).is_err());
+        assert!(save_performance_for_slug(&paths, "demo", "{}").is_err());
+        assert!(save_performance_for_slug(&paths, "../evil", "{}").is_err());
+    }
+
+    #[test]
+    fn save_and_load_performance_round_trips_user_recipe() {
+        let td = TestDir::new();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        let dir = paths.handlers_dir().join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("recipe.toml"),
+            r#"schema = "splitgames.recipe/v2"
+[meta]
+slug = "demo"
+name = "Demo"
+version = "1.0.0"
+min_players = 2
+max_players = 2
+[capabilities]
+network = "none"
+[launch]
+exe = "game"
+runner = "native-linux"
+ready_when = "gamescope_ready_fd"
+"#,
+        )
+        .unwrap();
+        let perf_json = json!({
+            "cgroups_cpu_weight": 300,
+            "cgroups_io_weight": 100,
+            "default_upscaler": "fsr",
+            "sharpness": 10.0,
+            "render_scale_default": 1.5,
+            "prefer_vk_device": "1002:7300",
+            "allow_frame_gen": true,
+            "frame_gen_tool": "lsfg-vk",
+            "frame_gen_user_attested": true,
+            "frame_gen_version": "2.1.0",
+        });
+        assert!(save_performance_for_slug(&paths, "demo", &perf_json.to_string()).is_ok());
+        let loaded = performance_json_for_slug(&paths, "demo").unwrap();
+        let v: Value = serde_json::from_str(&loaded).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["editable"], true);
+        assert_eq!(v["performance"]["cgroups_cpu_weight"], 300);
+        assert_eq!(v["performance"]["frame_gen_tool"], "lsfg-vk");
     }
 
     #[test]

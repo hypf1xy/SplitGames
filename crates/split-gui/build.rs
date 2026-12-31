@@ -2,7 +2,7 @@ use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
 
 const SINGLETON_QML: [&str; 2] = ["qml/Theme.qml", "qml/I18n.qml"];
 
-const COMPONENT_QML: [&str; 28] = [
+const COMPONENT_QML: [&str; 29] = [
     "qml/components/SgIcon.qml",
     "qml/components/SgToolTip.qml",
     "qml/components/SgInfoTip.qml",
@@ -21,6 +21,7 @@ const COMPONENT_QML: [&str; 28] = [
     "qml/GameCard.qml",
     "qml/LayoutPreview.qml",
     "qml/RecipeOptionsSection.qml",
+    "qml/PerformanceBuilder.qml",
     "qml/TrustCard.qml",
     "qml/TrustUpdateDialog.qml",
     "qml/LibraryPage.qml",

@@ -370,6 +370,10 @@ Item {
                                 optionsModel: edRecipeOpts
                                 compact: false
                             }
+                            PerformanceBuilder {
+                                backend: ed.backend
+                                slug: ed.slug
+                            }
                             TrustCard {
                                 backend: ed.backend
                                 rootWin: ed.rootWin
