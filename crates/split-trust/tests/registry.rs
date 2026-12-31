@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: 2026 SplitGames Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+use sha2::{Digest, Sha256};
+use split_handler_spec::Timestamp;
 use split_trust::{
-    GITHUB_OIDC_ISSUER, RegistryIndex, SigstoreTrustPolicy, generate_registry_index_schema,
-    generate_trust_policy_schema, parse_registry_index, parse_trust_policy,
+    GITHUB_OIDC_ISSUER, RegistryIndex, SigstoreTrustPolicy,
+    build_registry_index, generate_registry_index_schema, generate_trust_policy_schema,
+    pack_sgh_bytes, parse_registry_index, parse_trust_policy, registry_entry_from_archive,
+    serialize_registry_index, SghPackOptions,
 };
 
 const POLICY: &str = r#"{
@@ -245,4 +250,110 @@ fn schema_files_match_rust_types() {
 fn policy_and_index_types_are_directly_constructible() {
     let _policy: SigstoreTrustPolicy = serde_json::from_str(POLICY).expect("deserialize policy");
     let _index: RegistryIndex = serde_json::from_str(INDEX).expect("deserialize index");
+}
+
+fn fixture_archive_with_bundle() -> (Vec<u8>, Vec<u8>) {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/github-v0.1.0/handlers/sample-game");
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for name in ["README.md", "recipe.toml", "schema.lock"] {
+        files.insert(name.to_string(), fs::read(dir.join(name)).expect("fixture file"));
+    }
+    let bundle = fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/github-v0.1.0/bundle.sigstore.json"),
+    )
+    .expect("fixture bundle");
+    files.insert("bundle.sigstore.json".to_string(), bundle.clone());
+    let archive = pack_sgh_bytes(&files, SghPackOptions::default()).expect("pack .sgh");
+    (archive, bundle)
+}
+
+#[test]
+fn generate_index_from_archive_computes_all_digests_and_round_trips() {
+    let (archive, bundle) = fixture_archive_with_bundle();
+    let entry = registry_entry_from_archive(
+        "sample-game",
+        "1.0.0",
+        "https://github.com/hypf1xy/SplitGames-Handlers/releases/download/v0.1.0/sample-game-1.0.0.sgh",
+        &archive,
+    )
+    .expect("generate entry from archive");
+    assert_eq!(
+        entry.archive_sha256,
+        hex::encode(Sha256::digest(&archive)),
+        "archive_sha256 must be the SHA-256 of the archive bytes"
+    );
+    assert_eq!(
+        entry.bundle_sha256,
+        hex::encode(Sha256::digest(&bundle)),
+        "bundle_sha256 must be the SHA-256 of the embedded bundle bytes"
+    );
+    // The signed GitHub bundle's message digest is the payload digest, so the
+    // generated payload_sha256 must be the published fixture value.
+    assert_eq!(
+        entry.payload_sha256,
+        "26bc7b2236b25cbf43ea10f8465c5a794491ae646500aa006353cc0ad2194862"
+    );
+
+    let index = build_registry_index(
+        Timestamp::parse("2026-12-31T12:00:00Z").expect("timestamp"),
+        vec![entry.clone()],
+    )
+    .expect("build index");
+    assert_eq!(index.lookup("sample-game", "1.0.0"), Some(&entry));
+    let rendered = serialize_registry_index(&index).expect("serialize index");
+    let decoded = parse_registry_index(rendered.as_bytes()).expect("re-parse rendered index");
+    assert_eq!(decoded, index, "generated index.json must round-trip");
+}
+
+#[test]
+fn generate_index_rejects_missing_bundle_http_url_and_duplicates() {
+    // Archive without an embedded bundle must fail closed.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/github-v0.1.0/handlers/sample-game");
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for name in ["README.md", "recipe.toml", "schema.lock"] {
+        files.insert(name.to_string(), fs::read(dir.join(name)).expect("fixture file"));
+    }
+    let archive = pack_sgh_bytes(&files, SghPackOptions::default()).expect("pack without bundle");
+    assert!(
+        registry_entry_from_archive(
+            "sample-game",
+            "1.0.0",
+            "https://example.com/sample-game-1.0.0.sgh",
+            &archive,
+        )
+        .is_err(),
+        "archive without bundle.sigstore.json must be rejected"
+    );
+
+    let (archive, _bundle) = fixture_archive_with_bundle();
+    assert!(
+        registry_entry_from_archive(
+            "sample-game",
+            "1.0.0",
+            "http://example.com/sample-game-1.0.0.sgh",
+            &archive,
+        )
+        .is_err(),
+        "http:// URL must be rejected"
+    );
+
+    let entry = registry_entry_from_archive(
+        "sample-game",
+        "1.0.0",
+        "https://example.com/sample-game-1.0.0.sgh",
+        &archive,
+    )
+    .expect("entry");
+    let ts = Timestamp::parse("2026-12-31T12:00:00Z").expect("timestamp");
+    assert!(
+        build_registry_index(ts.clone(), vec![entry.clone(), entry]).is_err(),
+        "duplicate entries must be rejected"
+    );
+    assert!(
+        build_registry_index(ts, Vec::new()).is_err(),
+        "empty index must be rejected"
+    );
 }

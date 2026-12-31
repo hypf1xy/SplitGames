@@ -37,8 +37,9 @@ pub use sgh::{
 };
 pub use registry::{
     GITHUB_OIDC_ISSUER, REGISTRY_INDEX_SCHEMA, SIGSTORE_INSTANCE_PUBLIC_GOOD, TRUST_POLICY_SCHEMA,
-    RegistryEntry, RegistryIndex, SigstoreTrustPolicy, generate_registry_index_schema,
-    generate_trust_policy_schema, parse_registry_index, parse_trust_policy,
+    RegistryEntry, RegistryIndex, SigstoreTrustPolicy, build_registry_index,
+    generate_registry_index_schema, generate_trust_policy_schema, parse_registry_index,
+    parse_trust_policy, registry_entry_from_archive, serialize_registry_index,
 };
 #[cfg(feature = "sigstore")]
 pub use sigstore::{SigstoreVerificationReport, verify_registry_entry, verify_sigstore_bundle};

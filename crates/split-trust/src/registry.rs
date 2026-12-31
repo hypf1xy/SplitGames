@@ -26,10 +26,13 @@ use regex::Regex;
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use split_handler_spec::Timestamp;
 
 use crate::error::TrustError;
 use crate::policy::validate_sha256_hex;
+use crate::sgh::{SIGSTORE_BUNDLE_FILE, SghPackOptions, inspect_sgh_bytes};
+use crate::signing::TrustPolicy;
 
 pub const TRUST_POLICY_SCHEMA: &str = "splitgames.trust-policy/v1";
 pub const REGISTRY_INDEX_SCHEMA: &str = "splitgames.registry/v1";
@@ -279,4 +282,70 @@ pub fn generate_trust_policy_schema() -> Result<String, TrustError> {
 /// Generate the `index.json` JSON Schema (Draft 2020-12).
 pub fn generate_registry_index_schema() -> Result<String, TrustError> {
     registry_index_v1_schema_json()
+}
+
+/// Builds one registry entry from a local `.sgh` archive.
+///
+/// The archive is first passed through the same safe inspection used by
+/// `verify_registry_entry` (traversal, forbidden-binary, size caps), then
+/// `archive_sha256` (archive bytes), `payload_sha256` (canonical payload,
+/// excluding `manifest.sig`/`bundle.sigstore.json`) and `bundle_sha256`
+/// (embedded `bundle.sigstore.json` bytes) are computed and the entry is
+/// validated. This does **not** cryptographically verify the embedded
+/// Sigstore bundle — that is the `sigstore`-feature `verify_registry_entry`
+/// gate; publishing must sign the payload externally (e.g. `cosign sign-blob`)
+/// before calling this. Fails closed when the archive has no embedded bundle.
+pub fn registry_entry_from_archive(
+    slug: &str,
+    version: &str,
+    url: &str,
+    archive_bytes: &[u8],
+) -> Result<RegistryEntry, TrustError> {
+    let contents = inspect_sgh_bytes(
+        archive_bytes,
+        SghPackOptions::default(),
+        &TrustPolicy::allow_unsigned(),
+    )?;
+    let bundle_bytes = contents.files.get(SIGSTORE_BUNDLE_FILE).ok_or_else(|| {
+        TrustError::SignatureInvalid(
+            "registry entry requires embedded bundle.sigstore.json".to_string(),
+        )
+    })?;
+    let entry = RegistryEntry {
+        slug: slug.to_string(),
+        version: version.to_string(),
+        url: url.to_string(),
+        archive_sha256: hex::encode(Sha256::digest(archive_bytes)),
+        payload_sha256: contents.report.payload_sha256,
+        bundle_sha256: hex::encode(Sha256::digest(bundle_bytes)),
+    };
+    entry.validate()?;
+    Ok(entry)
+}
+
+/// Builds a validated `RegistryIndex` from entries (non-empty, no
+/// duplicate slug/version or digest pins).
+pub fn build_registry_index(
+    generated_at: Timestamp,
+    entries: Vec<RegistryEntry>,
+) -> Result<RegistryIndex, TrustError> {
+    let index = RegistryIndex {
+        schema: REGISTRY_INDEX_SCHEMA.to_string(),
+        generated_at,
+        entries,
+    };
+    index.validate()?;
+    Ok(index)
+}
+
+/// Serializes a registry index as pretty JSON (with trailing newline).
+/// The output is re-parsed and re-validated before returning, so a
+/// caller can publish the bytes without a separate parse step.
+pub fn serialize_registry_index(index: &RegistryIndex) -> Result<String, TrustError> {
+    index.validate()?;
+    let mut rendered = serde_json::to_string_pretty(index)
+        .map_err(|e| TrustError::Schema(format!("serialize index.json: {e}")))?;
+    rendered.push('\n');
+    RegistryIndex::parse_json(rendered.as_bytes())?;
+    Ok(rendered)
 }
