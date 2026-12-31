@@ -1,4 +1,10 @@
-# split-mcp rules
+---
+trigger: glob
+globs: "**/crates/split-mcp/**, **/schemas/mcp-tools.snapshot.json"
+description: "rmcp 3.17.0, stdio 1 MiB cap, 9 §6.9 tools, and fail-closed backend rules for split-mcp."
+---
+
+# split-mcp Rules
 
 - `rmcp 3.17.0`, `default-features = false`, features `server`/`macros`/`schemars`/`transport-io` only; `chrono` stays off (RUSTSEC-2026-0543).
 - Stdio only, 1 MiB message cap (`AsyncRwTransport::with_max_line_length`). No HTTP transport, no remote `$ref` fetching (SSRF).

@@ -52,7 +52,7 @@ fn vfs_backend_priority_and_cve_gates() {
     let sel = select_vfs_backend(VfsStrategy::Auto, &btrfs).expect("btrfs reflink");
     assert_eq!(sel.backend, VfsBackend::Reflink);
 
-    // Priority 2 (XFS CVE-2026-64600): unpatched kernel < 7.1 falls back to fuse-overlayfs >= 1.18.
+    // Priority 2 (XFS CVE-2026-64600): unpatched kernel < 7.1.4 falls back to fuse-overlayfs >= 1.18.
     let xfs_old = BackendProbe {
         unprivileged_overlayfs_ok: false,
         upper_fs: HostFsType::Xfs,
@@ -70,18 +70,36 @@ fn vfs_backend_priority_and_cve_gates() {
     assert_eq!(err.code(), ErrorCode::VfsFailed);
     assert!(err.to_string().contains("CVE-2026-64600"));
 
-    // XFS reflink allowed on kernel >= 7.1 or verified backport.
-    assert!(is_xfs_reflink_safe(Some(KernelVersion::new(7, 1, 0)), false));
+    // XFS reflink allowed only on kernel >= 7.1.4 or verified backport.
+    // 7.1.0..=7.1.3 is still vulnerable to CVE-2026-64600 (RefluXFS).
+    assert!(!is_xfs_reflink_safe(Some(KernelVersion::new(7, 1, 0)), false));
+    assert!(!is_xfs_reflink_safe(Some(KernelVersion::new(7, 1, 3)), false));
+    assert!(is_xfs_reflink_safe(Some(KernelVersion::new(7, 1, 4)), false));
+    assert!(is_xfs_reflink_safe(Some(KernelVersion::new(7, 2, 0)), false));
+    assert!(is_xfs_reflink_safe(Some(KernelVersion::new(8, 0, 0)), false));
     assert!(is_xfs_reflink_safe(Some(KernelVersion::new(6, 12, 0)), true));
+    // Verified backport still rescues a pre-7.1.4 kernel (LTS backport logic preserved).
+    assert!(is_xfs_reflink_safe(Some(KernelVersion::new(7, 1, 3)), true));
     assert!(!is_xfs_reflink_safe(Some(KernelVersion::new(7, 0, 9)), false));
     assert!(!is_xfs_reflink_safe(None, false));
 
     let xfs_patched = BackendProbe {
-        kernel_version: Some(KernelVersion::new(7, 1, 0)),
+        kernel_version: Some(KernelVersion::new(7, 1, 4)),
         ..xfs_old.clone()
     };
     let sel = select_vfs_backend(VfsStrategy::Auto, &xfs_patched).expect("xfs patched reflink");
     assert_eq!(sel.backend, VfsBackend::Reflink);
+
+    // 7.1.3 (still vulnerable) must not select XFS reflink, forced or Auto.
+    let xfs_713 = BackendProbe {
+        kernel_version: Some(KernelVersion::new(7, 1, 3)),
+        ..xfs_old.clone()
+    };
+    let err = select_vfs_backend(VfsStrategy::Reflink, &xfs_713).unwrap_err();
+    assert!(err.to_string().contains("CVE-2026-64600"));
+    let sel = select_vfs_backend(VfsStrategy::Auto, &xfs_713).expect("7.1.3 falls back to fuse");
+    assert_eq!(sel.backend, VfsBackend::FuseOverlayfs);
+    assert!(sel.warnings.iter().any(|w| w.contains("kernel < 7.1.4")));
 
     // FUSE upperdir rejected for kernel overlayfs.
     let fuse_upper = BackendProbe {

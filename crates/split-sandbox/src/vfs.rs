@@ -13,8 +13,8 @@
 //!
 //! Backend priority:
 //! 1. Unprivileged kernel `overlayfs` (non-FUSE upperdir, hardened mount options).
-//! 2. CoW reflink (`Btrfs` / `ZFS`, or `XFS` only on patched kernel `>= 7.1` / verified backport
-//!    due to `CVE-2026-64600` RefluXFS).
+//! 2. CoW reflink (`Btrfs` / `ZFS`, or `XFS` only on patched kernel `>= 7.1.4` / verified backport
+//!    due to `CVE-2026-64600` RefluXFS; `7.1.0..=7.1.3` is still vulnerable).
 //! 3. External `fuse-overlayfs >= 1.18.0` (`CVE-2026-52791`, `CVE-2026-77478`).
 //!
 //! `fuse-overlayfs` is invoked strictly as an external process (`std::process::Command`),
@@ -40,7 +40,9 @@ use std::time::Duration;
 pub const MIN_SAFE_FUSE_OVERLAYFS: (u32, u32, u32) = (1, 18, 0);
 
 /// Minimum kernel version with XFS reflink fix for `CVE-2026-64600` (RefluXFS).
-pub const MIN_SAFE_XFS_REFLINK_KERNEL: (u32, u32) = (7, 1);
+/// `7.1.0..=7.1.3` is still vulnerable; only `>= 7.1.4` (or a verified
+/// distro backport, see `is_xfs_reflink_safe`) is safe.
+pub const MIN_SAFE_XFS_REFLINK_KERNEL: (u32, u32, u32) = (7, 1, 4);
 
 /// Hardened kernel `overlayfs` options (`CVE-2026-143050`).
 pub const KERNEL_OVERLAYFS_SAFE_OPTS: &str = "userxattr,index=off,metacopy=off,nfs_export=off";
@@ -291,7 +293,8 @@ pub fn detect_fs_type(path: &Path) -> Result<HostFsType, SandboxError> {
 
 /// Returns `true` when XFS reflink is safe against `CVE-2026-64600` (RefluXFS).
 ///
-/// Requires kernel `>= 7.1` or an explicitly verified distro backport.
+/// Requires kernel `>= 7.1.4` (`7.1.0..=7.1.3` is still vulnerable) or an
+/// explicitly verified distro backport (backport logic preserved).
 #[must_use]
 pub const fn is_xfs_reflink_safe(
     kernel: Option<KernelVersion>,
@@ -304,7 +307,9 @@ pub const fn is_xfs_reflink_safe(
         Some(k) => {
             k.major > MIN_SAFE_XFS_REFLINK_KERNEL.0
                 || (k.major == MIN_SAFE_XFS_REFLINK_KERNEL.0
-                    && k.minor >= MIN_SAFE_XFS_REFLINK_KERNEL.1)
+                    && (k.minor > MIN_SAFE_XFS_REFLINK_KERNEL.1
+                        || (k.minor == MIN_SAFE_XFS_REFLINK_KERNEL.1
+                            && k.patch >= MIN_SAFE_XFS_REFLINK_KERNEL.2)))
         }
         None => false,
     }
@@ -372,7 +377,7 @@ pub fn select_vfs_backend(
                 true
             } else {
                 warnings.push(
-                    "XFS reflink disabled due to CVE-2026-64600 (RefluXFS): kernel < 7.1 and no verified backport."
+                    "XFS reflink disabled due to CVE-2026-64600 (RefluXFS): kernel < 7.1.4 and no verified backport."
                         .to_owned(),
                 );
                 false
@@ -403,7 +408,7 @@ pub fn select_vfs_backend(
                 && !is_xfs_reflink_safe(probe.kernel_version, probe.xfs_reflink_backport_verified)
             {
                 return Err(SandboxError::Vfs(
-                    "XFS reflink refused: kernel < 7.1 without verified CVE-2026-64600 (RefluXFS) backport"
+                    "XFS reflink refused: kernel < 7.1.4 without verified CVE-2026-64600 (RefluXFS) backport"
                         .to_owned(),
                 ));
             }

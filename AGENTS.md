@@ -69,3 +69,21 @@ Never invent filenames, APIs, test results, or token counts; separate static rev
 - Rust behavior changes: apply `tdd` + `rust-patterns` + `rust-testing`.
 - After every edit: follow `.agents/skills/verify/SKILL.md` (inner-loop clippy+test while iterating, `scripts/check.sh` before handoff) and run a `code-review` pass on `git diff`.
 - Keep all existing **Ask first** and **Never** boundaries above strictly enforced.
+
+## Area Rules Bridge (`.agents/rules/*.md`)
+Read the matching rule file before editing the listed area:
+
+| Rule file | Applies to |
+|---|---|
+| `.agents/rules/decisions.md` | Project decisions / phase order (`@docs/specs/DECISIONS.md` wins on conflict) |
+| `.agents/rules/split-gui.md` | `crates/split-gui/**` (CXX-Qt 0.10, QML, Theme/I18n) |
+| `.agents/rules/split-mcp.md` | `crates/split-mcp/**`, `schemas/mcp-tools.snapshot.json` |
+| `.agents/rules/split-net.md` | `crates/split-net/**`, `system/**` |
+| `.agents/rules/split-ns.md` | `crates/split-core/src/ns/**`, `sandbox.rs`, `wrap.rs` |
+| `.agents/rules/split-security.md` | `crates/split-trust/**`, `crates/split-sandbox/**`, `crates/split-handler-spec/**`, `crates/split-orchestrator/**`, `crates/split-wasm-host/**` |
+
+## Auto Skills
+- `verify`: run before declaring any coding task finished (inner-loop clippy+test while iterating, `scripts/check.sh` before handoff); never omit skipped checks or claim a check passed if it was not executed.
+- `rust-review`: invoke when writing or reviewing Rust code touching `unsafe`, FFI, concurrency, crypto, parsing, auth, subprocesses, or filesystem paths.
+- `differential-review`: invoke when reviewing a git diff, PR, or multi-file change before commit/push.
+- `security-audit` and `release`: invoke **only** when the user explicitly asks for a full/phase/release security audit or a release/version bump/tag.
