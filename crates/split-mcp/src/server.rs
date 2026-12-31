@@ -27,7 +27,7 @@ impl SplitMcpServer {
     pub fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),
-            backends: Backends::default(),
+            backends: Backends::from_env(),
     }
     }
 

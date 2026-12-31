@@ -1,0 +1,65 @@
+# Headless QA gate for recipes/** (Handler Rework §6.10 / P3-03).
+# Schema + drift + capability ceiling (via `split-recipe validate` mixin
+# resolution) + DLL ban + `--matrix` + `qa/smoke.toml` sentinel contract.
+# No real gamescope/game launch here: GitHub runners have neither gamescope
+# nor game binaries. The real smoke backend is opt-in locally
+# (SPLIT_MCP_ENABLE_HEADLESS_SMOKE=1) and is tested against stubs only.
+name: Headless QA
+
+on:
+  push:
+    branches: ["main"]
+    paths: ["recipes/**", "qa/**"]
+  pull_request:
+    paths: ["recipes/**", "qa/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  recipes-qa:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Schema drift (recipe-v2 / plan-lock / receipt schemas)
+        run: cargo test --locked -p split-handler-spec --test schema_drift
+      - name: Build split-cli (multicall splitgames)
+        run: cargo build --locked -p split-cli
+      - name: Validate recipes (schema + capability ceiling)
+        run: |
+          shopt -s nullglob
+          recipes=(recipes/*/recipe.toml)
+          [ "${#recipes[@]}" -gt 0 ] || { echo "no recipes/*/recipe.toml found" >&2; exit 1; }
+          for f in "${recipes[@]}"; do
+            ./target/debug/splitgames split-recipe validate "$f" --json || exit 1
+          done
+      - name: Matrix check (2p/3p/4p x displays x compositors)
+        run: |
+          shopt -s nullglob
+          recipes=(recipes/*/recipe.toml)
+          [ "${#recipes[@]}" -gt 0 ] || { echo "no recipes/*/recipe.toml found" >&2; exit 1; }
+          for f in "${recipes[@]}"; do
+            ./target/debug/splitgames split-recipe check "$f" --matrix --json || exit 1
+          done
+      - name: DLL / script ban and symlink check under recipes/**
+        run: cargo test --locked -p split-trust --test recipes_forbidden
+      - name: qa/smoke.toml contract (exit_code_sentinel #2540 guard)
+        run: cargo test --locked -p split-handler-spec --test smoke
+      - name: Smoke backend (stub gamescope only; fail-closed default)
+        run: |
+          cargo test --locked -p split-mcp --test smoke_backend
+          cargo test --locked -p split-mcp --test tools launch_headless_smoke_is_fail_closed_by_default

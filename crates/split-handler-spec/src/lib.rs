@@ -11,6 +11,7 @@ pub mod plan;
 pub mod receipt;
 pub mod recipe;
 pub mod schema;
+pub mod smoke;
 pub mod types;
 pub mod validate;
 
@@ -48,6 +49,10 @@ pub use recipe::{
 pub use schema::{
     compat_report_v1_schema_json, generate_schema_json, plan_lock_v1_schema_json,
     receipt_v1_schema_json, recipe_lock_v1_schema_json, recipe_v2_schema_json,
+};
+pub use smoke::{
+    SMOKE_BACKEND_HEADLESS, SMOKE_SCHEMA, SmokeAssertions, SmokeConfig, parse_smoke_toml,
+    validate_smoke_config,
 };
 pub use types::{
     CapabilityTier, FsReadAlias, FsWriteAlias, GameMode, NetworkMode, NtsyncMode, PortRule,

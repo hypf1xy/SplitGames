@@ -4,11 +4,19 @@
 //! Injectable backends for the stateful / launch-adjacent tools.
 //!
 //! Default backends are fail-closed: `launch_headless_smoke` and
-//! `capture_tile_screenshot` never spawn a game or gamescope in this build.
-//! `probe_game` is static-only (no live trace collection, no waiting).
+//! `capture_tile_screenshot` never spawn a game or gamescope unless the
+//! smoke backend is explicitly enabled (P3-03 opt-in). `probe_game` is
+//! static-only (no live trace collection, no waiting).
 
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use split_orchestrator::{
+    GamescopeBackend, GamescopeLaunchConfig, build_gamescope_command, resolve_gamescope_exit_code,
+};
 
 use split_core::handler_plan::{PlanOptions, compile_plan, load_plan_lock};
 use split_core::recipe_matrix::{
@@ -186,16 +194,169 @@ pub trait SmokeBackend: Send + Sync {
     fn launch(&self, path: &Path, seats: u8, timeout_sec: u32) -> Result<SmokeOutput, McpError>;
 }
 
-/// Fail-closed: no gamescope / game launch in P3-02. Real smoke runs are
-/// P3-03 (`qa/smoke.toml`, `exit_code_sentinel`).
+/// Fail-closed: no gamescope / game launch unless explicitly enabled.
 pub struct UnavailableSmoke;
 
 impl SmokeBackend for UnavailableSmoke {
     fn launch(&self, _path: &Path, _seats: u8, _timeout_sec: u32) -> Result<SmokeOutput, McpError> {
         Err(McpError::BackendUnavailable(
-            "headless smoke backend unavailable in this build; real gamescope launch is deferred to P3-03".to_owned(),
+            "headless smoke backend unavailable; set SPLIT_MCP_ENABLE_HEADLESS_SMOKE=1 with gamescope on PATH to enable".to_owned(),
         ))
     }
+}
+
+/// Opt-in real smoke backend (P3-03): one `gamescope --backend headless`
+/// instance running the recipe's first seat, with `exit_code_sentinel`
+/// (#2540) and a hard timeout. Only enabled via `Backends::from_env`.
+pub struct GamescopeSmokeBackend {
+    pub program: String,
+}
+
+impl Default for GamescopeSmokeBackend {
+    fn default() -> Self {
+        Self {
+            program: "gamescope".to_owned(),
+        }
+    }
+}
+
+impl GamescopeSmokeBackend {
+    fn run_id(slug: &str, seats: u8) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("smoke-{slug}-{seats}-{nanos}")
+    }
+}
+
+impl SmokeBackend for GamescopeSmokeBackend {
+    fn launch(&self, path: &Path, seats: u8, timeout_sec: u32) -> Result<SmokeOutput, McpError> {
+        let start = Instant::now();
+        let text = std::fs::read_to_string(path).map_err(|source| McpError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let recipe = split_handler_spec::parse_recipe_toml(&text)
+            .map_err(|e| McpError::Spec(e.to_string()))?;
+        let doctor = collect_system_report();
+        let opts = PlanOptions {
+            players: seats,
+            skip_build_check: true,
+            ..PlanOptions::default()
+        };
+        let plan = compile_plan(path, &opts, &doctor).map_err(|e| McpError::Spec(e.to_string()))?;
+        let Some(seat0) = plan.seats.first() else {
+            return Err(McpError::Spec("compiled plan has no seats".to_owned()));
+        };
+        let run_id = Self::run_id(&recipe.meta.slug, seats);
+        let sentinel_path = std::env::temp_dir().join(format!("split-mcp-smoke-{run_id}.sentinel"));
+        // Relative `launch.exe` is resolved against the recipe directory so
+        // the sentinel recorder finds it (bare relative names are PATH lookups).
+        let child_program = if Path::new(&recipe.launch.exe).is_relative() {
+            path.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(&recipe.launch.exe)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            recipe.launch.exe.clone()
+        };
+        let cfg = GamescopeLaunchConfig {
+            width: seat0.tile_width,
+            height: seat0.tile_height,
+            nested_width: None,
+            nested_height: None,
+            refresh_hz: None,
+            backend: GamescopeBackend::Headless,
+            expose_wayland: false,
+            ready_fd: None,
+            exit_code_sentinel: true,
+            sentinel_path: Some(sentinel_path.clone()),
+            umu_nested: false,
+            hang_timeout_ms: None,
+            extra_args: Vec::new(),
+            child_program,
+            child_args: seat0.launch_args.clone(),
+        };
+        let mut spec = build_gamescope_command(&cfg, None);
+        spec.program = self.program.clone();
+        let Some(sentinel_path) = spec.sentinel_path.clone() else {
+            return Err(McpError::Spec(
+                "gamescope command did not enable exit_code_sentinel".to_owned(),
+            ));
+        };
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args).envs(&spec.env);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|source| McpError::Io {
+            path: PathBuf::from(&spec.program),
+            source,
+        })?;
+        let deadline = start + Duration::from_secs(u64::from(timeout_sec));
+        let (timed_out, raw_code) = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break (false, status.code()),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break (true, None);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(source) => {
+                    return Err(McpError::Io {
+                        path: PathBuf::from(&spec.program),
+                        source,
+                    });
+                }
+            }
+        };
+        let decision = resolve_gamescope_exit_code(
+            raw_code,
+            Some(&sentinel_path),
+            GamescopeBackend::Headless,
+            None,
+        );
+        let _ = std::fs::remove_file(&sentinel_path);
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let (status, failed_stage) = if timed_out {
+            ("failed".to_owned(), Some("timeout".to_owned()))
+        } else if decision.effective_exit_code == Some(0) {
+            ("passed".to_owned(), None)
+        } else {
+            let stage = if decision.sentinel_missing_warning {
+                "sentinel_missing"
+            } else {
+                "child_exit"
+            };
+            ("failed".to_owned(), Some(stage.to_owned()))
+        };
+        Ok(SmokeOutput {
+            run_id,
+            status,
+            child_exit_code: decision.effective_exit_code,
+            reached_state: "headless".to_owned(),
+            elapsed_ms,
+            failed_stage,
+            screenshots: Vec::new(),
+        })
+    }
+}
+
+fn gamescope_in_path() -> bool {
+    std::env::var("PATH")
+        .ok()
+        .map(|p| {
+            p.split(':').any(|dir| {
+                let candidate = Path::new(dir).join("gamescope");
+                std::fs::metadata(&candidate)
+                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
 }
 
 pub trait ScreenshotBackend: Send + Sync {
@@ -231,5 +392,20 @@ impl Default for Backends {
             smoke: Arc::new(UnavailableSmoke),
             screenshot: Arc::new(UnavailableScreenshot),
         }
+    }
+}
+
+impl Backends {
+    /// Default stays fail-closed. The real headless smoke backend is used
+    /// only when `SPLIT_MCP_ENABLE_HEADLESS_SMOKE=1` and `gamescope` is
+    /// executable on `PATH` (P3-03 opt-in; CI never enables this).
+    pub fn from_env() -> Self {
+        let mut backends = Self::default();
+        if std::env::var("SPLIT_MCP_ENABLE_HEADLESS_SMOKE").as_deref() == Ok("1")
+            && gamescope_in_path()
+        {
+            backends.smoke = Arc::new(GamescopeSmokeBackend::default());
+        }
+        backends
     }
 }

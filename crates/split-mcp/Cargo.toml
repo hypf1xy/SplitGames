@@ -22,6 +22,7 @@ tokio.workspace = true
 sha2.workspace = true
 split-core.workspace = true
 split-handler-spec = { path = "../split-handler-spec" }
+split-orchestrator = { path = "../split-orchestrator" }
 split-probe = { path = "../split-probe" }
 
 [dev-dependencies]

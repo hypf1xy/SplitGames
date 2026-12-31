@@ -4292,6 +4292,7 @@ dependencies = [
  "sha2 0.11.3",
  "split-core",
  "split-handler-spec",
+ "split-orchestrator",
  "split-probe",
  "tempfile",
  "thiserror 2.0.21",

@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Headless QA contract (Handler Rework §6.10 / P3-03).
+# Validated by split-handler-spec::parse_smoke_toml; exit_code_sentinel is
+# mandatory for gamescope 3.17.0 (#2540: --backend headless always exits 0,
+# and clean exits may mask a 139 segfault).
+schema = "1.0"
+seats = 2
+backend = "gamescope-headless"
+timeout_sec = 90
+exit_code_sentinel = true
+
+[assertions]
+all_windows_mapped = true
+no_crash_exit = true
+original_game_dir_untouched = true
+expected_ports_udp = [47584]
+min_nonzero_frame_variance = 0.01
