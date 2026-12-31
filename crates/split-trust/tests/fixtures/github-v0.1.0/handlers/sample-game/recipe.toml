@@ -1,0 +1,21 @@
+schema = "splitgames.recipe/v2"
+[meta]
+slug = "sample-game"
+name = "Sample Game"
+version = "1.0.0"
+min_players = 1
+max_players = 4
+[match]
+exe_names = ["sample-game"]
+[capabilities]
+fs_read = ["$GAMEDIR"]
+fs_write = ["$SAVES"]
+network = "lan"
+[launch]
+runner = "native-linux"
+exe = "bin/sample-game"
+args = []
+[launch.ready_when]
+window_mapped = { timeout_ms = 10000 }
+[vfs]
+strategy = "auto"

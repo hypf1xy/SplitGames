@@ -517,6 +517,9 @@ target_layer = "emulator"
 * **İmza Doğrulama (İki Aşamalı Güvenli Yol):**
   * **Faz 2 (Varsayılan, hemen hazır):** `ed25519-dalek = "3.0.0"` üzerinde **daima `verify_strict()`** (küçük-dereceli anahtar reddi) + **`curve25519-dalek >= "5.1.0"`** (`RUSTSEC-2026-0620` AVX-512 arithmetic bug düzeltmesi); isteğe bağlı `minisign` fallback. `trust_tier`: `"unsigned" | "author_signed" | "hub_verified"`.
   * **Faz 5 (Federatif Registry):** `application/vnd.dev.sigstore.bundle.v0.3+json` için yalnızca yapısal ayrıştırma yapan `sigstore-bundle` **yetersizdir**; kriptografik doğrulamada Ekim 2026 Trail of Bits denetimi ve `GHSA-2j42-fv92-333f` düzeltmeleri doğrulanmış **`sigstore-verify >= 0.17.0`** veya sıfır-ağ/offline `no_std` çalışan **`trustbase-sigstore` (`tinysig`)** *(çağıran tarafından verilen `not_after` üst sınırıyla)* kullanılır. **Asla `crates.io`'daki Mayıs 2026 `sigstore-verify 0.8.0` sürümü kullanılmaz!** Beklenen kimlik (`oidc_issuer` + `san_regex`) `trust-policy.json` ile kilitlenir.
+  * **`payload_sha256` bağlaması (P3-04):** `bundle.sigstore.json`, `.sgh` içindeki `manifest.sig`/`bundle.sigstore.json` hariç, domain-prefix (`splitgames.sgh.payload/v1\0`) + uzunluk önlü (path, `SHA-256(data)`) canonical digest'inin SHA-256'sı olan `compute_payload_sha256` (`sgh.rs`) üzerine imzalanır — tam arşiv baytları değil. Bu, bundle'ın arşiv içinde bulunmasından doğan döngüselliği kaldırır ve `archive_sha256` (arşiv baytları) / `payload_sha256` / `bundle_sha256` (bundle baytları) ayrımını korur. Doğrulama `sigstore-verify` digest API'si ile yapılır.
+  * **cosign public-good beklentisi (P3-04):** İmzacı `cosign sign-blob` ile GitHub Actions OIDC keyless imzalama yapar; beklenen profil tam doğrulamadır — Fulcio sertifika zinciri + SCT + Rekor transparency log (`require_transparency_log`/`require_sct` zorunlu; `skip_*_unsafe` asla kullanılmaz), issuer `https://token.actions.githubusercontent.com` exact kilitli ve `san_regex` doğrulanmış SAN üzerinde tam-string (`\A(?:…)\z`) eşleşme ile kontrol edilir. `tuf` kapalıdır; trusted root embedded public-good veya çağıran tarafından sağlanan (TUF ile out-of-band doğrulanmış) JSON'dır, doğrulama yolunda asla ağdan fetch edilmez.
+  * **Anti-rollback sınırı (P3-04):** Tek bir `index.json` anlık görüntüsünün parse'ı anti-rollback koruması **değildir**: `generated_at` monotonluğu ve sürüm pinleme çağıranın sorumluluğundadır (sabit/pinlenmiş `index.json` + `trust-policy.json` + `archive_sha256`/`payload_sha256` pinleri). `verify_registry_entry`, digest eşleşmesini ve kriptografik doğrulamayı kontrol eder; daha eski bir index'i reddetmek için çağıran `generated_at`'i geçmişte kaydettiği son değerle karşılaştırmalıdır.
 
 ---
 
@@ -650,6 +653,8 @@ suggested_action = "exit_code_sentinel = true açık tutulur; 3.17.2+ sürümün
 | `50` | `E_READY_TIMEOUT` | DAG `ready_when` zaman aşımı |
 | `51` | `E_PROBE_FAILED` | `[[verify]]` probu başarısız |
 | `60` | `E_DEPENDENCY_MISSING` | Eksik veya güvensiz sürümde sistem aracı (`fuse-overlayfs < 1.18` vb.) |
+
+`splitgames verify-registry` (P3-04) bu kodları uygular: `index.json`/`trust-policy.json` parse hataları → `10` (`E_SCHEMA_INVALID`), Sigstore/digest hataları → `30` (`E_SIGNATURE_INVALID`), yasaklı ikili → `31` (`E_FORBIDDEN_BINARY`); `--json` modunda stdout'a tek `splitgames.cli-error/v1` zarfı yazılır. Eksik argüman/`--trust-policy` eksikliği kullanım hatası olarak `1` döner.
 
 ---
 

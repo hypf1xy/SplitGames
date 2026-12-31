@@ -52,14 +52,35 @@ fn trust_policy_validates_and_matches_san() {
         "https://github.com/evil/Handlers/.github/workflows/release.yml@refs/tags/v1.0.0"
     ));
     assert!(!policy.san_matches("https://github.com/hypf1xy/SplitGames-Handlers/.github/workflows/release.yml@refs/heads/main"));
+    // Full-string match only: a prefix/suffix around a valid SAN must not pass.
+    assert!(!policy.san_matches("xhttps://github.com/hypf1xy/SplitGames-Handlers/.github/workflows/release.yml@refs/tags/v1.0.0"));
+    assert!(!policy.san_matches("https://github.com/hypf1xy/SplitGames-Handlers/.github/workflows/release.yml@refs/tags/v1.0.0extra"));
     let round_trip = serde_json::to_string(&policy).expect("serialize policy");
     let decoded = parse_trust_policy(round_trip.as_bytes()).expect("round-trip policy");
     assert_eq!(decoded, policy);
 }
 
 #[test]
-fn trust_policy_rejects_unanchored_wrong_issuer_and_relaxed_flags() {
-    assert!(parse_trust_policy(POLICY.replace('^', "").as_bytes()).is_err());
+fn trust_policy_rejects_wrong_issuer_and_relaxed_flags() {
+    // An unanchored pattern is accepted but still matched as a full string:
+    // it must not match a SAN with extra leading/trailing characters.
+    let unanchored = parse_trust_policy(POLICY.replace(['^', '$'], "").as_bytes())
+        .expect("unanchored pattern is wrapped as \\A(?:…)\\z");
+    assert!(unanchored.san_matches(
+        "https://github.com/hypf1xy/SplitGames-Handlers/.github/workflows/release.yml@refs/tags/v1.0.0"
+    ));
+    assert!(!unanchored.san_matches(
+        "https://github.com/hypf1xy/SplitGames-Handlers/.github/workflows/release.yml@refs/tags/v1.0.0x"
+    ));
+    assert!(parse_trust_policy(
+        POLICY.replace("https://github.com/hypf1xy", "https://github.com/([invalid").as_bytes()
+    )
+    .is_err());
+    assert!(parse_trust_policy(
+        POLICY.replace("\"san_regex\": \"^https://github.com/hypf1xy/SplitGames-Handlers/.github/workflows/.*@refs/tags/v[0-9]+\\\\.[0-9]+\\\\.[0-9]+$\"",
+            "\"san_regex\": \"^.*$\"").as_bytes()
+    )
+    .is_err());
     assert!(parse_trust_policy(
         POLICY.replace(GITHUB_OIDC_ISSUER, "https://accounts.google.com").as_bytes()
     )
@@ -78,6 +99,58 @@ fn trust_policy_rejects_unanchored_wrong_issuer_and_relaxed_flags() {
     )
     .is_err());
     assert!(parse_trust_policy(POLICY.replace("\"san_regex\"", "\"san_regexx\"").as_bytes()).is_err());
+    // Alternation is only allowed as full alternatives: `^foo|bar$` must not
+    // match `foobar`, `xfoo`, or `barx`.
+    let alternation = parse_trust_policy(
+        POLICY.replace(
+            "\"san_regex\": \"^https://github.com/hypf1xy/SplitGames-Handlers/.github/workflows/.*@refs/tags/v[0-9]+\\\\.[0-9]+\\\\.[0-9]+$\"",
+            "\"san_regex\": \"^foo|bar$\"",
+        )
+        .as_bytes(),
+    )
+    .expect("alternation policy parses");
+    assert!(alternation.san_matches("foo"));
+    assert!(alternation.san_matches("bar"));
+    assert!(!alternation.san_matches("foobar"));
+    assert!(!alternation.san_matches("xfoo"));
+    assert!(!alternation.san_matches("barx"));
+}
+
+fn policy_with_san_regex(regex: &str) -> SigstoreTrustPolicy {
+    let json = format!(
+        r#"{{"schema": "splitgames.trust-policy/v1", "oidc_issuer": "{GITHUB_OIDC_ISSUER}", "san_regex": "{regex}", "instance": "public-good", "require_transparency_log": true, "require_sct": true}}"#
+    );
+    parse_trust_policy(json.as_bytes()).expect("policy with custom san_regex")
+}
+
+#[test]
+fn san_matches_rejects_alternation_and_multiline_bypasses() {
+    // `^foo|bar$` without grouping: `^` binds only to `foo`, `$` only to
+    // `bar`, so an unanchored `is_match` would accept `xbar`/`foobar`.
+    // Full-string `\A(?:…)\z` + exact `(0, len)` range must reject those.
+    let alt = policy_with_san_regex("^foo|bar$");
+    assert!(alt.san_matches("foo"));
+    assert!(alt.san_matches("bar"));
+    assert!(!alt.san_matches("xbar"));
+    assert!(!alt.san_matches("foobar"));
+    assert!(!alt.san_matches("foo\nbar"));
+    assert!(!alt.san_matches("bar\nfoo"));
+
+    // `(?m)` makes `^`/`$` match at line boundaries in `regex`; the outer
+    // `\A…\z` anchors must still require the whole SAN, not one line.
+    let multi = policy_with_san_regex("(?m)^foo$");
+    assert!(multi.san_matches("foo"));
+    assert!(!multi.san_matches("foo\nbar"));
+    assert!(!multi.san_matches("bar\nfoo"));
+    assert!(!multi.san_matches("\nfoo"));
+    assert!(!multi.san_matches("foo\n"));
+
+    // Unanchored pattern still requires the entire SAN.
+    let plain = policy_with_san_regex("foo");
+    assert!(plain.san_matches("foo"));
+    assert!(!plain.san_matches("xfoo"));
+    assert!(!plain.san_matches("foox"));
+    assert!(!plain.san_matches("foo bar"));
 }
 
 #[test]

@@ -1,0 +1,4 @@
+schema = "splitgames.schema-lock/v1"
+recipe_schema = "splitgames.recipe/v2"
+generated_at = "2026-12-28T08:00:00Z"
+[mixin_sha256]

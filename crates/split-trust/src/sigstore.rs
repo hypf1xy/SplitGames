@@ -17,6 +17,11 @@
 //! Binding: the bundle signs the `.sgh` `payload_sha256`
 //! (`compute_payload_sha256`, excluding `manifest.sig`/`bundle.sigstore.json`),
 //! so verification uses the digest API rather than archive bytes.
+//! Signing expectation: `cosign sign-blob` under GitHub Actions OIDC
+//! (public-good) — SHA-256 message digest, Rekor transparency log and SCT
+//! required, never skipped. A caller-supplied `trusted_root_json` (e.g.
+//! the embedded staging root) is honoured; the production root is the
+//! default and is never fetched over the network in this path.
 
 use sha2::{Digest, Sha256};
 use sigstore_verify::trust_root::{SIGSTORE_PRODUCTION_TRUSTED_ROOT, TrustedRoot};

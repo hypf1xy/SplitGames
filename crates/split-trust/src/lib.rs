@@ -33,7 +33,7 @@ pub use sgh::{
     MANIFEST_SIG_FILE, SGH_MAX_ENTRIES, SGH_MAX_EXTRACTED_BYTES, SGH_MAX_SINGLE_FILE_BYTES,
     SGH_ZSTD_WINDOW_LOG_MAX, SghContents, SghPackOptions, SghVerificationReport,
     compute_payload_sha256, inspect_sgh_bytes, inspect_sgh_file, pack_sgh_bytes, pack_sgh_dir,
-    pack_sgh_from_map, unpack_sgh_file,
+    pack_sgh_from_map, payload_canonical_bytes, unpack_sgh_file,
 };
 pub use registry::{
     GITHUB_OIDC_ISSUER, REGISTRY_INDEX_SCHEMA, SIGSTORE_INSTANCE_PUBLIC_GOOD, TRUST_POLICY_SCHEMA,

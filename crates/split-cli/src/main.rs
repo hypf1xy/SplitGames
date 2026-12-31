@@ -17,6 +17,21 @@ fn print_usage() {
     );
 }
 
+/// Reports a `split_trust::TrustError` using §6.11 exit codes (10/30/31)
+/// and, in `--json` mode, a single `splitgames.cli-error/v1` envelope on stdout.
+fn verify_registry_fail(e: split_trust::TrustError, json_mode: bool, stage: &str) -> i32 {
+    let code = e.exit_code() as i32;
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string(&e.to_cli_envelope(stage)).unwrap_or_default()
+        );
+    } else {
+        eprintln!("ERROR: {e}");
+    }
+    code
+}
+
 /// P3-04: verify a local `.sgh` against a static registry `index.json` entry
 /// and a `trust-policy.json` (offline Sigstore Bundle v0.3, fail-closed).
 /// Downloads and installs nothing; `--trust-policy` is mandatory.
@@ -73,10 +88,7 @@ fn verify_registry_cli(args: &[String]) -> i32 {
     };
     let index = match split_trust::parse_registry_index(&index_bytes) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("ERROR: {e}");
-            return 1;
-        }
+        Err(e) => return verify_registry_fail(e, json_mode, "parse_index"),
     };
     let Some(entry) = index.lookup(&args[1], &args[2]) else {
         eprintln!("ERROR: no registry entry for {}@{}", args[1], args[2]);
@@ -84,10 +96,7 @@ fn verify_registry_cli(args: &[String]) -> i32 {
     };
     let policy = match split_trust::parse_trust_policy(&policy_bytes) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("ERROR: {e}");
-            return 1;
-        }
+        Err(e) => return verify_registry_fail(e, json_mode, "parse_trust_policy"),
     };
     match split_trust::verify_registry_entry(
         &archive_bytes,
@@ -114,10 +123,7 @@ fn verify_registry_cli(args: &[String]) -> i32 {
             }
             0
         }
-        Err(e) => {
-            eprintln!("ERROR: {e}");
-            1
-        }
+        Err(e) => verify_registry_fail(e, json_mode, "verify_registry_entry"),
     }
 }
 
@@ -284,6 +290,103 @@ mod tests {
                 "--bogus".to_string(),
             ]),
             1
+        );
+    }
+
+    #[test]
+    fn verify_registry_maps_schema_errors_to_exit_10() {
+        let dir = std::env::temp_dir().join(format!("splitgames-verify-registry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let index = dir.join("index.json");
+        let policy = dir.join("trust-policy.json");
+        let archive = dir.join("sample.sgh");
+        std::fs::write(&index, b"{not json").expect("write bad index");
+        std::fs::write(&policy, b"{}").expect("write policy");
+        std::fs::write(&archive, b"").expect("write archive");
+        assert_eq!(
+            verify_registry_cli(&[
+                index.to_string_lossy().into_owned(),
+                "sample-game".to_string(),
+                "1.0.0".to_string(),
+                archive.to_string_lossy().into_owned(),
+                "--trust-policy".to_string(),
+                policy.to_string_lossy().into_owned(),
+            ]),
+            10
+        );
+        std::fs::write(&index, b"{\"schema\": \"splitgames.registry/v1\", \"generated_at\": \"2026-12-31T12:00:00Z\", \"entries\": []}").expect("write empty index");
+        assert_eq!(
+            verify_registry_cli(&[
+                index.to_string_lossy().into_owned(),
+                "sample-game".to_string(),
+                "1.0.0".to_string(),
+                archive.to_string_lossy().into_owned(),
+                "--trust-policy".to_string(),
+                policy.to_string_lossy().into_owned(),
+            ]),
+            10
+        );
+    }
+
+    #[test]
+    fn verify_registry_fail_maps_signature_and_forbidden_to_30_and_31() {
+        assert_eq!(
+            verify_registry_fail(
+                split_trust::TrustError::SignatureInvalid("digest mismatch".to_string()),
+                false,
+                "verify_registry_entry"
+            ),
+            30
+        );
+        assert_eq!(
+            verify_registry_fail(
+                split_trust::TrustError::ForbiddenBinary {
+                    path: "bin/game.exe".to_string(),
+                    reason: "forbidden extension .exe".to_string(),
+                },
+                false,
+                "verify_registry_entry"
+            ),
+            31
+        );
+        assert_eq!(
+            verify_registry_fail(
+                split_trust::TrustError::Schema("bad schema".to_string()),
+                false,
+                "parse_index"
+            ),
+            10
+        );
+    }
+
+    #[test]
+    fn verify_registry_maps_archive_digest_mismatch_to_exit_30() {
+        let dir = std::env::temp_dir().join(format!("splitgames-verify-registry-30-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let index = dir.join("index.json");
+        let policy = dir.join("trust-policy.json");
+        let archive = dir.join("sample.sgh");
+        std::fs::write(
+            &index,
+            br#"{"schema": "splitgames.registry/v1", "generated_at": "2026-12-31T12:00:00Z", "entries": [{"slug": "sample-game", "version": "1.0.0", "url": "https://example.com/sample-game-1.0.0.sgh", "archive_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "payload_sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "bundle_sha256": "1111111111111111111111111111111111111111111111111111111111111111"}]}"#,
+        )
+        .expect("write valid index");
+        std::fs::write(
+            &policy,
+            br#"{"schema": "splitgames.trust-policy/v1", "oidc_issuer": "https://token.actions.githubusercontent.com", "san_regex": "^https://github.com/hypf1xy/SplitGames-Handlers/.github/workflows/.*@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$", "instance": "public-good", "require_transparency_log": true, "require_sct": true}"#,
+        )
+        .expect("write valid policy");
+        std::fs::write(&archive, b"not the pinned archive").expect("write archive");
+        assert_eq!(
+            verify_registry_cli(&[
+                index.to_string_lossy().into_owned(),
+                "sample-game".to_string(),
+                "1.0.0".to_string(),
+                archive.to_string_lossy().into_owned(),
+                "--trust-policy".to_string(),
+                policy.to_string_lossy().into_owned(),
+            ]),
+            30
         );
     }
 

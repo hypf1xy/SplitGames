@@ -119,23 +119,32 @@ impl<R: Read> Read for CappedReader<R> {
     }
 }
 
-/// Computes the canonical, length-prefixed SHA-256 digest of `.sgh` payload files,
-/// excluding detached signature envelopes (`manifest.sig`, `bundle.sigstore.json`).
-pub fn compute_payload_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(PAYLOAD_DOMAIN_PREFIX);
+/// Canonical payload byte serialization used by [`compute_payload_sha256`]:
+/// domain prefix, then for each non-envelope file (sorted by `BTreeMap`)
+/// the big-endian `u64` path length, the path bytes, the big-endian `u64`
+/// data length, and `SHA-256(data)`. Signing these bytes with
+/// `cosign sign-blob` yields a Bundle v0.3 whose message digest is exactly
+/// `payload_sha256` (the SHA-256 of this serialization), which is what
+/// `verify_sigstore_bundle` checks against.
+pub fn payload_canonical_bytes(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::from(PAYLOAD_DOMAIN_PREFIX);
     for (path, data) in files {
         if path == MANIFEST_SIG_FILE || path == SIGSTORE_BUNDLE_FILE {
             continue;
         }
         let path_bytes = path.as_bytes();
-        hasher.update((path_bytes.len() as u64).to_be_bytes());
-        hasher.update(path_bytes);
-        hasher.update((data.len() as u64).to_be_bytes());
-        let file_digest = Sha256::digest(data);
-        hasher.update(file_digest);
+        out.extend_from_slice(&(path_bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(path_bytes);
+        out.extend_from_slice(&(data.len() as u64).to_be_bytes());
+        out.extend_from_slice(Sha256::digest(data).as_slice());
     }
-    hex::encode(hasher.finalize())
+    out
+}
+
+/// Computes the canonical, length-prefixed SHA-256 digest of `.sgh` payload files,
+/// excluding detached signature envelopes (`manifest.sig`, `bundle.sigstore.json`).
+pub fn compute_payload_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
+    hex::encode(Sha256::digest(payload_canonical_bytes(files)))
 }
 
 struct ValidatedPackage {

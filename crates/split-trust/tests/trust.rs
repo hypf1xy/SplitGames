@@ -114,6 +114,21 @@ fn build_raw_tar_zst(entries: &[(&str, EntryType, &[u8])]) -> Vec<u8> {
     out
 }
 
+#[test]
+fn payload_canonical_bytes_hash_matches_compute_payload_sha256() {
+    let mut files = base_files();
+    files.insert("bundle.sigstore.json".to_string(), b"{} ".to_vec());
+    let canonical = split_trust::payload_canonical_bytes(&files);
+    assert_eq!(
+        hex::encode(Sha256::digest(&canonical)),
+        compute_payload_sha256(&files),
+        "SHA-256 of the canonical payload bytes must equal payload_sha256 (cosign sign-blob binding)"
+    );
+    // Envelopes are excluded from the canonical serialization.
+    files.remove("bundle.sigstore.json");
+    assert_eq!(canonical, split_trust::payload_canonical_bytes(&files));
+}
+
 fn sign_files(
     files: &mut BTreeMap<String, Vec<u8>>,
     seed: [u8; 32],

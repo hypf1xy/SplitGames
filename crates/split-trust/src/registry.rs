@@ -13,6 +13,12 @@
 //! `additionalProperties: false` in generated schemas, and full validation
 //! on parse. Cryptographic verification itself lives in `sigstore.rs`
 //! behind the `sigstore` feature.
+//!
+//! Anti-rollback boundary: parsing a single `index.json` snapshot does not
+//! enforce monotonic `generated_at` or version pinning — that is the
+//! caller's responsibility (pinned index + `trust-policy.json` + digest
+//! pins). `verify_registry_entry` checks digest equality and full
+//! cryptographic verification, not index freshness.
 
 use std::collections::BTreeSet;
 
@@ -75,12 +81,7 @@ impl SigstoreTrustPolicy {
                 "trust-policy must require both transparency-log and SCT verification".to_string(),
             ));
         }
-        if !self.san_regex.starts_with('^') || !self.san_regex.ends_with('$') {
-            return Err(TrustError::Schema(
-                "trust-policy san_regex must be anchored with ^ ... $".to_string(),
-            ));
-        }
-        let compiled = Regex::new(&self.san_regex).map_err(|e| {
+        let compiled = anchored_san_regex(&self.san_regex).map_err(|e| {
             TrustError::Schema(format!("invalid trust-policy san_regex {:?}: {e}", self.san_regex))
         })?;
         if compiled.is_match("") {
@@ -96,9 +97,15 @@ impl SigstoreTrustPolicy {
     /// This is a post-check on the SAN returned by cryptographic verification;
     /// `sigstore-verify` itself only supports exact identity matching, so the
     /// issuer is pinned exactly there and the SAN pattern is applied here.
+    ///
+    /// Matching is a **full-string** match: the pattern is wrapped as
+    /// `\A(?:…)\z` (a leading `^` / trailing `$` is stripped first) and the
+    /// match range must be exactly `(0, san.len())`, so a pattern that only
+    /// matches a substring never passes.
     pub fn san_matches(&self, san: &str) -> bool {
-        Regex::new(&self.san_regex)
-            .is_ok_and(|re| re.is_match(san))
+        anchored_san_regex(&self.san_regex).is_ok_and(|re| {
+            re.find(san).is_some_and(|m| m.start() == 0 && m.end() == san.len())
+        })
     }
 }
 
@@ -211,6 +218,17 @@ impl RegistryIndex {
             .iter()
             .find(|e| e.slug == slug && e.version == version)
     }
+}
+
+/// Compiles `pattern` as a full-string match: strips one leading `^` and one
+/// trailing `$` (if present) and wraps the remainder in `\A(?:…)\z`.
+/// The outer `\A`/`\z` plus the exact `(0, len)` range check in `san_matches`
+/// still require the whole SAN even when an inner `(?m)` makes `^`/`$`
+/// line-relative.
+fn anchored_san_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    let inner = pattern.strip_prefix('^').unwrap_or(pattern);
+    let inner = inner.strip_suffix('$').unwrap_or(inner);
+    Regex::new(&format!(r"\A(?:{inner})\z"))
 }
 
 fn valid_registry_slug(slug: &str) -> bool {
