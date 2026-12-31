@@ -1,0 +1,735 @@
+[
+  {
+    "name": "splitgames_capture_tile_screenshot",
+    "description": "Capture a tile screenshot for a running session. Fail-closed in this build (no Wayland capture); real capture needs hardware testing.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "seat": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "seat"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "artifact_path": {
+          "type": "string"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mime_type": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "width",
+        "height",
+        "sha256",
+        "mime_type",
+        "artifact_path"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "splitgames_diff_game_update",
+    "description": "Compare a recipe against a game directory: exe SHA-256/build change, AOB patch mismatches, missing paths. Never applies patches.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "game_dir": {
+          "type": "string"
+        },
+        "recipe_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "recipe_path",
+        "game_dir"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "AobMismatch": {
+          "additionalProperties": false,
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file",
+            "detail"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "aob_mismatches": {
+          "items": {
+            "$ref": "#/$defs/AobMismatch"
+          },
+          "type": "array"
+        },
+        "build_changed": {
+          "type": "boolean"
+        },
+        "missing_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "suggested_patch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "build_changed",
+        "aob_mismatches",
+        "missing_paths",
+        "suggested_patch"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "splitgames_diff_logs",
+    "description": "Diff two NDJSON run logs: added errors and missing events (sorted, deterministic).",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "run_a": {
+          "type": "string"
+        },
+        "run_b": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_a",
+        "run_b"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "added_errors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "missing_events": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "added_errors",
+        "missing_events",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "splitgames_dry_run_matrix",
+    "description": "Offline dry-run matrix over supported players/resolutions/compositors (no game launch). Unsupported axes are rejected.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "compositors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "players": {
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "resolutions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "players",
+        "resolutions",
+        "compositors"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "MatrixCase": {
+          "additionalProperties": false,
+          "properties": {
+            "compositor": {
+              "type": "string"
+            },
+            "computed_tier": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "display": {
+              "type": "string"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "network_provider": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "players": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "status": {
+              "type": "string"
+            },
+            "warnings": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "players",
+            "display",
+            "compositor",
+            "status",
+            "computed_tier",
+            "network_provider",
+            "warnings",
+            "error",
+            "error_code"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "cases": {
+          "items": {
+            "$ref": "#/$defs/MatrixCase"
+          },
+          "type": "array"
+        },
+        "failed_cases": {
+          "items": {
+            "$ref": "#/$defs/MatrixCase"
+          },
+          "type": "array"
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "passed",
+        "cases",
+        "failed_cases"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "splitgames_inspect_binary",
+    "description": "Statically inspect a PE/ELF binary (64 MiB cap, symlink rejected): format, imports, engine guess, anti-cheat markers, recommended mixins. Detection only.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "exe_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "exe_path"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "anticheat_flags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "engine_guess": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "imports": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "recommended_mixins": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "format",
+        "imports",
+        "engine_guess",
+        "anticheat_flags",
+        "recommended_mixins"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "splitgames_launch_headless_smoke",
+    "description": "Headless smoke backend. Fail-closed in this build (no gamescope/game launch); returns status=unavailable. Real runs are P3-03.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "seats": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeout_sec": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "seats",
+        "timeout_sec"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "child_exit_code": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed_stage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reached_state": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "screenshots": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "status",
+        "child_exit_code",
+        "reached_state",
+        "elapsed_ms",
+        "failed_stage",
+        "screenshots"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "splitgames_plan_and_diff",
+    "description": "Compile a deterministic plan.lock (no side effects) and optionally diff it against a saved plan.lock.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "compare_plan": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "players": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "players"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "IniDiff": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "after": true,
+            "before": true,
+            "file": {
+              "type": "string"
+            },
+            "format": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "type": "string"
+            },
+            "root": {
+              "type": "string"
+            },
+            "seat": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "seat",
+            "root",
+            "file",
+            "format",
+            "key",
+            "action",
+            "before",
+            "after"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "ini_diffs": {
+          "items": {
+            "$ref": "#/$defs/IniDiff"
+          },
+          "type": "array"
+        },
+        "plan_delta": true,
+        "plan_lock": true,
+        "sample_bwrap_args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "plan_lock",
+        "ini_diffs",
+        "sample_bwrap_args",
+        "plan_delta"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "splitgames_probe_game",
+    "description": "Static-only probe: layout scan + binary inspection, confidence-scored draft recipe.toml. No live trace collection and no waiting; duration_sec is validated only.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "duration_sec": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "game_dir": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "game_dir",
+        "duration_sec"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "confidence": {
+          "format": "float",
+          "type": "number"
+        },
+        "draft_recipe_toml": {
+          "type": "string"
+        },
+        "engine_guess": {
+          "type": "string"
+        },
+        "mutexes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ports": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "save_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sdks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "engine_guess",
+        "confidence",
+        "sdks",
+        "save_paths",
+        "mutexes",
+        "ports",
+        "draft_recipe_toml"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "splitgames_validate_recipe",
+    "description": "Validate a recipe.toml v2 (parse + builtin-mixin resolution). Invalid recipes return valid=false in structuredContent, not a transport error.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "computed_tier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effective_capabilities": true,
+        "errors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "valid": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "valid",
+        "schema_version",
+        "computed_tier",
+        "errors",
+        "warnings",
+        "effective_capabilities"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

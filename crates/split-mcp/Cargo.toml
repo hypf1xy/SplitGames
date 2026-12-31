@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 SplitGames Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "split-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "split-mcp"
+path = "src/main.rs"
+
+[dependencies]
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+split-core.workspace = true
+split-handler-spec = { path = "../split-handler-spec" }
+split-probe = { path = "../split-probe" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

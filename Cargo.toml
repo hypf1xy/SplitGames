@@ -18,6 +18,7 @@ members = [
     "crates/split-probe",
     "crates/split-import",
     "crates/split-wasm-host",
+    "crates/split-mcp",
 ]
 
 [workspace.package]
@@ -81,6 +82,8 @@ oxc_ast = "0.164.0"
 oxc_span = "0.164.0"
 oxc_syntax = "0.164.0"
 split-core = { path = "crates/split-core" }
+# MCP 2026-07-28 / rmcp 3.17.0 (default-features=false; chrono kapalı — RUSTSEC-2026-0543)
+rmcp = { version = "3.17.0", default-features = false, features = ["server", "macros", "schemars", "transport-io"] }
 
 [profile.release-lto]
 inherits = "release"

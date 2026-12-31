@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: 2026 SplitGames Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Fail-closed error type for the MCP layer. Backend failures are never
+//! silently converted into success results.
+
+use std::path::PathBuf;
+
+/// Maximum JSON-RPC message size on the stdio transport (1 MiB, §6.9).
+pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Maximum size of a single recipe / log file read by MCP handlers.
+pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum McpError {
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("io error for {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("backend unavailable: {0}")]
+    BackendUnavailable(String),
+    #[error("oversized input: {0}")]
+    Oversize(String),
+    #[error("recipe/spec error: {0}")]
+    Spec(String),
+    #[error("probe error: {0}")]
+    Probe(String),
+}
+
+impl From<McpError> for rmcp::ErrorData {
+    fn from(error: McpError) -> Self {
+        match error {
+            McpError::InvalidInput(message) => Self::invalid_params(message, None),
+            McpError::BackendUnavailable(message) => Self::internal_error(message, None),
+            McpError::Oversize(message) => Self::invalid_params(message, None),
+            McpError::Io { path, source } => {
+                Self::internal_error(format!("io error for {}: {source}", path.display()), None)
+            }
+            McpError::Spec(message) | McpError::Probe(message) => Self::internal_error(message, None),
+        }
+    }
+}
+
+/// Reads a regular, non-symlink file with a size cap, mirroring the
+/// capped/symlink-safe reads used by `split-probe` and `handler_plan`.
+pub fn read_capped_file(path: &PathBuf, max_bytes: u64) -> Result<Vec<u8>, McpError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|source| McpError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(McpError::InvalidInput(format!(
+            "{} is a symlink; refusing to follow it",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(McpError::Oversize(format!(
+            "{} exceeds {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    std::fs::read(path).map_err(|source| McpError::Io {
+        path: path.clone(),
+        source,
+    })
+}
