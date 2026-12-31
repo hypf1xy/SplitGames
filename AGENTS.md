@@ -23,6 +23,7 @@ Target: Linux Wayland (KWin 6, Hyprland, niri; tested on CachyOS + KDE Plasma).
 - `crates/split-net`: Hardened root helpers `split-netexec`, `split-lan-relay` (`/usr/local/sbin/`, `root:root 0755`) + `pasta_sync`.
 - `split-scan`, `split-padfwd`: Supporting libs (wired into `split-cli`/`split-gui`/`split-core`).
 - `split-net-shim`, `split-rtc`: Standalone CI-tested libs (not wired into binaries yet; verify callers first).
+- `crates/split-mcp`: Separate binary `split-mcp` (stdio MCP 2026-07-28, `rmcp 3.17.0` `default-features = false` + `chrono` kapalı, 1 MiB cap; 9 §6.9 tools, fail-closed smoke/screenshot backends, static-only probe). Drift test: `schemas/mcp-tools.snapshot.json`.
 - `system/`: `split-net-setup`, `split-net-diag`, systemd units, `hardening.conf`, sudoers example.
 - Area rules (read before editing those areas): `.agents/rules/split-net.md`, `.agents/rules/split-ns.md`, `.agents/rules/split-gui.md`.
 
@@ -60,3 +61,11 @@ Target: Linux Wayland (KWin 6, Hyprland, niri; tested on CachyOS + KDE Plasma).
 ## Source of Truth (highest first)
 Source & `Cargo.toml` > `.github/workflows/` > `install.sh`, `scripts/`, `system/` > `docs/BLUEPRINT_STATUS.md` > `docs/ROADMAP.md` > `README.md`.
 Never invent filenames, APIs, test results, or token counts; separate static review from executed checks.
+
+## Auto-Workflow (Default When Not Specified)
+- Broad file/symbol/caller searches: delegate to the `split-scanner` subagent (`flash_lite`) before reading many files yourself.
+- Single-crate, QML, or CI/system read-only audits: delegate to `split-auditor` (`flash`) for verified `file:line` findings.
+- Bugs, Wayland/gamepad/mount/net regressions: follow `diagnosing-bugs` (build a red-capable repro loop before editing).
+- Rust behavior changes: apply `tdd` + `rust-patterns` + `rust-testing`.
+- After every edit: follow `.agents/skills/verify/SKILL.md` (inner-loop clippy+test while iterating, `scripts/check.sh` before handoff) and run a `code-review` pass on `git diff`.
+- Keep all existing **Ask first** and **Never** boundaries above strictly enforced.
