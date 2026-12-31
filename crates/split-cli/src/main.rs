@@ -10,10 +10,115 @@ fn print_usage() {
     println!(
         "SplitGames CLI (multicall binary) v{}\n\
          Usage:\n\
-           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|doctor|stream|remote|backup|pad|scan|probe|import> [args...]\n\
+           splitgames <run|wrap|tile|stop|audio|chord|add|register|remove|upgrade|handler|steam-shortcut|emu-cfg|modpack|recipe|deps|doctor|stream|remote|backup|pad|scan|probe|import|verify-registry> [args...]\n\
+         verify-registry <index.json> <slug> <version> <file.sgh> --trust-policy <trust-policy.json> [--trusted-root <trusted-root.json>] [--json]\n\
          Or invoke via symlink named split-<tool>.",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// P3-04: verify a local `.sgh` against a static registry `index.json` entry
+/// and a `trust-policy.json` (offline Sigstore Bundle v0.3, fail-closed).
+/// Downloads and installs nothing; `--trust-policy` is mandatory.
+fn verify_registry_cli(args: &[String]) -> i32 {
+    if args.len() < 4 {
+        eprintln!(
+            "Usage: splitgames verify-registry <index.json> <slug> <version> <file.sgh> --trust-policy <trust-policy.json> [--trusted-root <trusted-root.json>] [--json]"
+        );
+        return 1;
+    }
+    let mut trust_policy_path: Option<String> = None;
+    let mut trusted_root_path: Option<String> = None;
+    let mut json_mode = false;
+    let mut i = 4;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trust-policy" if i + 1 < args.len() => {
+                trust_policy_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--trusted-root" if i + 1 < args.len() => {
+                trusted_root_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            _ => {
+                eprintln!("ERROR: Unknown argument: {}", args[i]);
+                return 1;
+            }
+        }
+    }
+    let Some(trust_policy_path) = trust_policy_path else {
+        eprintln!("ERROR: --trust-policy <trust-policy.json> is required (fail-closed).");
+        return 1;
+    };
+    let read_file = |path: &str| -> Option<Vec<u8>> {
+        std::fs::read(path).map_err(|e| {
+            eprintln!("ERROR: read {path}: {e}");
+        })
+        .ok()
+    };
+    let Some(index_bytes) = read_file(&args[0]) else { return 1 };
+    let Some(policy_bytes) = read_file(&trust_policy_path) else { return 1 };
+    let Some(archive_bytes) = read_file(&args[3]) else { return 1 };
+    let trusted_root_bytes = match trusted_root_path.as_ref() {
+        Some(path) => match read_file(path) {
+            Some(bytes) => Some(bytes),
+            None => return 1,
+        },
+        None => None,
+    };
+    let index = match split_trust::parse_registry_index(&index_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return 1;
+        }
+    };
+    let Some(entry) = index.lookup(&args[1], &args[2]) else {
+        eprintln!("ERROR: no registry entry for {}@{}", args[1], args[2]);
+        return 1;
+    };
+    let policy = match split_trust::parse_trust_policy(&policy_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return 1;
+        }
+    };
+    match split_trust::verify_registry_entry(
+        &archive_bytes,
+        entry,
+        &policy,
+        trusted_root_bytes.as_deref(),
+    ) {
+        Ok(report) => {
+            let out = serde_json::json!({
+                "schema": "splitgames.registry-verification/v1",
+                "slug": entry.slug,
+                "version": entry.version,
+                "identity": report.identity,
+                "issuer": report.issuer,
+                "payload_sha256": report.payload_sha256,
+                "certificate_verified": report.certificate_verified,
+                "sct_verified": report.sct_verified,
+                "tlog_verified": report.tlog_verified,
+            });
+            if json_mode {
+                println!("{}", serde_json::to_string(&out).unwrap_or_default());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            1
+        }
+    }
 }
 
 fn scan_cli_main(args: &[String]) -> i32 {
@@ -133,6 +238,7 @@ fn main() -> ExitCode {
             Some("scan" | "split-scan") => scan_cli_main(&rest[1..]),
             Some("probe" | "split-probe") => split_probe::cli_main(&rest[1..]),
             Some("import" | "split-import") => split_import::cli_main(&rest[1..]),
+            Some("verify-registry") => verify_registry_cli(&rest[1..]),
             Some("__ns-helper") => ns::inner::cli_main(&rest[1..]),
             Some("-h" | "--help" | "help") => {
                 print_usage();
@@ -156,6 +262,30 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_registry_requires_args_and_trust_policy() {
+        assert_eq!(verify_registry_cli(&[]), 1);
+        assert_eq!(
+            verify_registry_cli(&[
+                "index.json".to_string(),
+                "sample-game".to_string(),
+                "1.0.0".to_string(),
+                "sample-game-1.0.0.sgh".to_string(),
+            ]),
+            1
+        );
+        assert_eq!(
+            verify_registry_cli(&[
+                "index.json".to_string(),
+                "sample-game".to_string(),
+                "1.0.0".to_string(),
+                "sample-game-1.0.0.sgh".to_string(),
+                "--bogus".to_string(),
+            ]),
+            1
+        );
+    }
 
     #[test]
     fn legacy_handler_py_deprecation_warning_is_explicit_and_dispatches() {

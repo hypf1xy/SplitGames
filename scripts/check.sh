@@ -26,6 +26,9 @@ cargo test -q --locked -p split-core --lib
 cargo test -q --locked -p split-net -p split-scan -p split-net-shim -p split-padfwd \
   -p split-rtc -p split-backdrop -p split-tui -p split-handler-spec -p split-trust -p split-sandbox -p split-orchestrator -p split-probe -p split-import -p split-mcp
 cargo test -q --locked -p split-wasm-host --features wasm-hooks
+# P3-04: Sigstore Bundle v0.3 verification (split-trust `sigstore` feature).
+cargo clippy --locked -p split-trust --features sigstore --all-targets --message-format=short -- -D warnings
+cargo test -q --locked -p split-trust --features sigstore
 
 if command -v shellcheck >/dev/null; then
   shellcheck -S warning system/sbin/split-net-setup system/sbin/split-net-diag \

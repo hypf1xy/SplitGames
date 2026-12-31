@@ -1,0 +1,264 @@
+// SPDX-FileCopyrightText: 2026 SplitGames Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Federated signed registry contracts (Handler Rework §6.7 / §7 P3-04).
+//!
+//! - `trust-policy.json` (`splitgames.trust-policy/v1`): locks the expected
+//!   GitHub OIDC issuer and an anchored `san_regex` for Sigstore Bundle v0.3.
+//! - Static `index.json` (`splitgames.registry/v1`): HTTPS-only `.sgh`
+//!   entries pinning `archive_sha256`, `payload_sha256` (see `sgh.rs`) and
+//!   `bundle_sha256` (SHA-256 of the extracted `bundle.sigstore.json`).
+//!
+//! Both formats are fail-closed: `#[serde(deny_unknown_fields)]`,
+//! `additionalProperties: false` in generated schemas, and full validation
+//! on parse. Cryptographic verification itself lives in `sigstore.rs`
+//! behind the `sigstore` feature.
+
+use std::collections::BTreeSet;
+
+use regex::Regex;
+use schemars::JsonSchema;
+use schemars::generate::SchemaSettings;
+use serde::{Deserialize, Serialize};
+use split_handler_spec::Timestamp;
+
+use crate::error::TrustError;
+use crate::policy::validate_sha256_hex;
+
+pub const TRUST_POLICY_SCHEMA: &str = "splitgames.trust-policy/v1";
+pub const REGISTRY_INDEX_SCHEMA: &str = "splitgames.registry/v1";
+/// The only OIDC issuer accepted by the public-good profile in P3-04.
+pub const GITHUB_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
+pub const SIGSTORE_INSTANCE_PUBLIC_GOOD: &str = "public-good";
+
+/// `trust-policy.json` locking Sigstore identity expectations (§6.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SigstoreTrustPolicy {
+    pub schema: String,
+    pub oidc_issuer: String,
+    pub san_regex: String,
+    pub instance: String,
+    pub require_transparency_log: bool,
+    pub require_sct: bool,
+}
+
+impl SigstoreTrustPolicy {
+    pub fn parse_json(bytes: &[u8]) -> Result<Self, TrustError> {
+        let policy: Self = serde_json::from_slice(bytes)
+            .map_err(|e| TrustError::Schema(format!("invalid trust-policy.json: {e}")))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<(), TrustError> {
+        if self.schema != TRUST_POLICY_SCHEMA {
+            return Err(TrustError::Schema(format!(
+                "unsupported trust-policy schema {:?}, expected {TRUST_POLICY_SCHEMA:?}",
+                self.schema
+            )));
+        }
+        if self.oidc_issuer != GITHUB_OIDC_ISSUER {
+            return Err(TrustError::Schema(format!(
+                "trust-policy oidc_issuer must be exactly {GITHUB_OIDC_ISSUER:?} (public-good GitHub OIDC), got {:?}",
+                self.oidc_issuer
+            )));
+        }
+        if self.instance != SIGSTORE_INSTANCE_PUBLIC_GOOD {
+            return Err(TrustError::Schema(format!(
+                "trust-policy instance must be {SIGSTORE_INSTANCE_PUBLIC_GOOD:?}, got {:?}",
+                self.instance
+            )));
+        }
+        if !self.require_transparency_log || !self.require_sct {
+            return Err(TrustError::Schema(
+                "trust-policy must require both transparency-log and SCT verification".to_string(),
+            ));
+        }
+        if !self.san_regex.starts_with('^') || !self.san_regex.ends_with('$') {
+            return Err(TrustError::Schema(
+                "trust-policy san_regex must be anchored with ^ ... $".to_string(),
+            ));
+        }
+        let compiled = Regex::new(&self.san_regex).map_err(|e| {
+            TrustError::Schema(format!("invalid trust-policy san_regex {:?}: {e}", self.san_regex))
+        })?;
+        if compiled.is_match("") {
+            return Err(TrustError::Schema(
+                "trust-policy san_regex must not match the empty string".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a verified certificate SAN matches this policy's `san_regex`.
+    ///
+    /// This is a post-check on the SAN returned by cryptographic verification;
+    /// `sigstore-verify` itself only supports exact identity matching, so the
+    /// issuer is pinned exactly there and the SAN pattern is applied here.
+    pub fn san_matches(&self, san: &str) -> bool {
+        Regex::new(&self.san_regex)
+            .is_ok_and(|re| re.is_match(san))
+    }
+}
+
+/// One entry in a static registry `index.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryEntry {
+    pub slug: String,
+    pub version: String,
+    pub url: String,
+    pub archive_sha256: String,
+    pub payload_sha256: String,
+    pub bundle_sha256: String,
+}
+
+impl RegistryEntry {
+    fn validate(&self) -> Result<(), TrustError> {
+        if !valid_registry_slug(&self.slug) {
+            return Err(TrustError::Schema(format!(
+                "registry entry has invalid slug {:?}",
+                self.slug
+            )));
+        }
+        if self.version.is_empty()
+            || self.version.len() > 64
+            || self.version.chars().any(|c| c.is_whitespace())
+        {
+            return Err(TrustError::Schema(format!(
+                "registry entry {:?} has invalid version {:?}",
+                self.slug, self.version
+            )));
+        }
+        if !self.url.starts_with("https://")
+            || self.url.contains('@')
+            || !self.url.to_ascii_lowercase().ends_with(".sgh")
+        {
+            return Err(TrustError::Schema(format!(
+                "registry entry {:?} url must be an https:// URL without userinfo ending in .sgh: {:?}",
+                self.slug, self.url
+            )));
+        }
+        for (field, digest) in [
+            ("archive_sha256", &self.archive_sha256),
+            ("payload_sha256", &self.payload_sha256),
+            ("bundle_sha256", &self.bundle_sha256),
+        ] {
+            validate_sha256_hex(&format!("registry.{field}"), digest)?;
+        }
+        Ok(())
+    }
+}
+
+/// Static registry `index.json` (`splitgames.registry/v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryIndex {
+    pub schema: String,
+    pub generated_at: Timestamp,
+    pub entries: Vec<RegistryEntry>,
+}
+
+impl RegistryIndex {
+    pub fn parse_json(bytes: &[u8]) -> Result<Self, TrustError> {
+        let index: Self = serde_json::from_slice(bytes)
+            .map_err(|e| TrustError::Schema(format!("invalid index.json: {e}")))?;
+        index.validate()?;
+        Ok(index)
+    }
+
+    pub fn validate(&self) -> Result<(), TrustError> {
+        if self.schema != REGISTRY_INDEX_SCHEMA {
+            return Err(TrustError::Schema(format!(
+                "unsupported index schema {:?}, expected {REGISTRY_INDEX_SCHEMA:?}",
+                self.schema
+            )));
+        }
+        if self.entries.is_empty() {
+            return Err(TrustError::Schema("registry index must contain at least one entry".to_string()));
+        }
+        let mut seen_keys = BTreeSet::new();
+        let mut seen_archive = BTreeSet::new();
+        let mut seen_payload = BTreeSet::new();
+        for entry in &self.entries {
+            entry.validate()?;
+            let key = (entry.slug.clone(), entry.version.clone());
+            if !seen_keys.insert(key) {
+                return Err(TrustError::Schema(format!(
+                    "duplicate registry entry for {}@{}",
+                    entry.slug, entry.version
+                )));
+            }
+            if !seen_archive.insert(entry.archive_sha256.clone()) {
+                return Err(TrustError::Schema(format!(
+                    "duplicate archive_sha256 in registry index: {}",
+                    entry.archive_sha256
+                )));
+            }
+            if !seen_payload.insert(entry.payload_sha256.clone()) {
+                return Err(TrustError::Schema(format!(
+                    "duplicate payload_sha256 in registry index: {}",
+                    entry.payload_sha256
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lookup(&self, slug: &str, version: &str) -> Option<&RegistryEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.slug == slug && e.version == version)
+    }
+}
+
+fn valid_registry_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 128
+        && !slug.starts_with('.')
+        && !slug.starts_with('-')
+        && !slug.contains("..")
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Generates a deterministic JSON Schema Draft 2020-12 document for `T`.
+fn generate_schema_json<T: JsonSchema>() -> Result<String, TrustError> {
+    let settings = SchemaSettings::draft2020_12();
+    let generator = settings.into_generator();
+    let schema = generator.into_root_schema_for::<T>();
+    let mut rendered = serde_json::to_string_pretty(&schema)
+        .map_err(|e| TrustError::Schema(format!("serialize schema: {e}")))?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+pub fn trust_policy_v1_schema_json() -> Result<String, TrustError> {
+    generate_schema_json::<SigstoreTrustPolicy>()
+}
+
+pub fn registry_index_v1_schema_json() -> Result<String, TrustError> {
+    generate_schema_json::<RegistryIndex>()
+}
+
+/// Parse and validate a `trust-policy.json` document.
+pub fn parse_trust_policy(bytes: &[u8]) -> Result<SigstoreTrustPolicy, TrustError> {
+    SigstoreTrustPolicy::parse_json(bytes)
+}
+
+/// Parse and validate a static registry `index.json` document.
+pub fn parse_registry_index(bytes: &[u8]) -> Result<RegistryIndex, TrustError> {
+    RegistryIndex::parse_json(bytes)
+}
+
+/// Generate the `trust-policy.json` JSON Schema (Draft 2020-12).
+pub fn generate_trust_policy_schema() -> Result<String, TrustError> {
+    trust_policy_v1_schema_json()
+}
+
+/// Generate the `index.json` JSON Schema (Draft 2020-12).
+pub fn generate_registry_index_schema() -> Result<String, TrustError> {
+    registry_index_v1_schema_json()
+}

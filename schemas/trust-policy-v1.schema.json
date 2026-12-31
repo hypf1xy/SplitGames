@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SigstoreTrustPolicy",
+  "description": "`trust-policy.json` locking Sigstore identity expectations (§6.7).",
+  "type": "object",
+  "properties": {
+    "instance": {
+      "type": "string"
+    },
+    "oidc_issuer": {
+      "type": "string"
+    },
+    "require_sct": {
+      "type": "boolean"
+    },
+    "require_transparency_log": {
+      "type": "boolean"
+    },
+    "san_regex": {
+      "type": "string"
+    },
+    "schema": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "oidc_issuer",
+    "san_regex",
+    "instance",
+    "require_transparency_log",
+    "require_sct"
+  ]
+}

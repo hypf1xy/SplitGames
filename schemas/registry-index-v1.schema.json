@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RegistryIndex",
+  "description": "Static registry `index.json` (`splitgames.registry/v1`).",
+  "type": "object",
+  "properties": {
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RegistryEntry"
+      }
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Rfc3339Timestamp"
+    },
+    "schema": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "generated_at",
+    "entries"
+  ],
+  "$defs": {
+    "RegistryEntry": {
+      "description": "One entry in a static registry `index.json`.",
+      "type": "object",
+      "properties": {
+        "archive_sha256": {
+          "type": "string"
+        },
+        "bundle_sha256": {
+          "type": "string"
+        },
+        "payload_sha256": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "slug",
+        "version",
+        "url",
+        "archive_sha256",
+        "payload_sha256",
+        "bundle_sha256"
+      ]
+    },
+    "Rfc3339Timestamp": {
+      "description": "RFC 3339 timestamp",
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

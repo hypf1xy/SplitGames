@@ -8,10 +8,15 @@
 //! - Forbidden executable/script extension rejection (`E_FORBIDDEN_BINARY = 31`).
 //! - Content-addressed `recipe.lock` cache and constant-time SHA-256 verification.
 //! - Domain-separated Ed25519 signing and strict verification (`verify_strict()`).
+//! - Federated registry contracts (`trust-policy.json` / `index.json`, §6.7 / P3-04),
+//!   plus Sigstore Bundle v0.3 verification behind the `sigstore` feature.
 
 pub mod error;
 pub mod lock_cache;
 pub mod policy;
+pub mod registry;
+#[cfg(feature = "sigstore")]
+pub mod sigstore;
 pub mod sgh;
 pub mod signing;
 
@@ -30,6 +35,13 @@ pub use sgh::{
     compute_payload_sha256, inspect_sgh_bytes, inspect_sgh_file, pack_sgh_bytes, pack_sgh_dir,
     pack_sgh_from_map, unpack_sgh_file,
 };
+pub use registry::{
+    GITHUB_OIDC_ISSUER, REGISTRY_INDEX_SCHEMA, SIGSTORE_INSTANCE_PUBLIC_GOOD, TRUST_POLICY_SCHEMA,
+    RegistryEntry, RegistryIndex, SigstoreTrustPolicy, generate_registry_index_schema,
+    generate_trust_policy_schema, parse_registry_index, parse_trust_policy,
+};
+#[cfg(feature = "sigstore")]
+pub use sigstore::{SigstoreVerificationReport, verify_registry_entry, verify_sigstore_bundle};
 pub use signing::{
     SIGNATURE_SCHEMA, SignatureEnvelope, SignerRole, TrustPolicy, TrustTier, key_id_from_pubkey,
     sign_package_payload, verify_envelope_with_policy,
