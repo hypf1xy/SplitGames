@@ -79,6 +79,9 @@ jobs:
           install -m 0755 install.sh "${STAGE}/install.sh"
           install -m 0644 README.md SECURITY.md "${STAGE}/"
           [ -f LICENSE ] && install -m 0644 LICENSE "${STAGE}/LICENSE" || true
+          [ -d LICENSES ] && cp -a LICENSES "${STAGE}/LICENSES" || true
+          [ -f THIRD_PARTY_NOTICES.md ] && install -m 0644 THIRD_PARTY_NOTICES.md "${STAGE}/THIRD_PARTY_NOTICES.md" || true
+          [ -f REUSE.toml ] && install -m 0644 REUSE.toml "${STAGE}/REUSE.toml" || true
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
 
           ./scripts/build-appimage.sh "${TAG}" dist

@@ -1,6 +1,6 @@
 # SplitGames Handler v2 — Birleşik Mimari RFC, Resmi Sözleşmeler ve TODO
 
-> **Proje:** `https://github.com/hypf1xy/SplitGames` (MIT)
+> **Proje:** `https://github.com/hypf1xy/SplitGames` (GPL-3.0-or-later)
 > **Önerilen Konum:** `docs/architecture/HANDLER-V2-RFC.md`
 > **Belge Türü:** Tek kaynak mimari spesifikasyon + kanonik sözleşmeler + uygulama yol haritası (`v2.0.0-draft`)
 > **Hedef Ekosistem Bazı (26 Aralık 2026):** `Rust 1.101.0` · `Wasmtime 52.0.1` · `WASI 0.3.0` *(çift profilli)* · `schemars 1.2.3` · `landlock 0.4.8` (Linux 7.2 / ABI v10) · `seccompiler 0.5.0` · `goblin 0.10.x` · `oxc_parser 0.164.0` · `rmcp 3.17.0` (`MCP 2026-07-28`) · `ed25519-dalek 3.0.0` + `curve25519-dalek >= 5.1.0` · `umu-launcher 1.4.4` · `gamescope 3.17.0` (`3.17.2` testing) · `fuse-overlayfs >= 1.18`
@@ -330,7 +330,7 @@ Planned → Preflight → OverlayMount → AtomicPatch → StaggeredBoot → Pro
 Handler'lar pencere yöneticisi, `evdev`/`hidraw` yolu veya PipeWire düğüm adı **bilmez**; yeni Wayland protokolleri (`xdg-session-management-v1`, `xx-zones-v1`, `ext-transient-seat-v1`) eklendiğinde handler dosyaları değişmez:
 
 ```rust
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 pub struct TileRect { pub x: i32, pub y: i32, pub width: u32, pub height: u32 }
 
@@ -662,9 +662,9 @@ suggested_action = "exit_code_sentinel = true açık tutulur; 3.17.2+ sürümün
 
 | Alan | Sözleşme |
 | :--- | :--- |
-| **Proje Lisansı** | Ana depo ve resmi bildirimsel tarifler **MIT**. Tüm yeni kaynak/şema dosyalarında `SPDX-FileCopyrightText` ve `SPDX-License-Identifier: MIT` başlıkları (REUSE uyumu). |
+| **Proje Lisansı** | Ana depo ve resmi bildirimsel tarifler **GPL-3.0-or-later**. Tüm yeni kaynak/şema dosyalarında `SPDX-FileCopyrightText` ve `SPDX-License-Identifier: GPL-3.0-or-later` başlıkları (REUSE uyumu). |
 | **DCO 1.1 & AI Beyanı** | Her PR commit'i `git commit -s` (`Signed-off-by:`). AI destekli PR'lar insan incelemesinden/testinden geçmeli ve PR açıklamasında açıkça beyan edilmelidir. |
-| **GPL-3.0 İzolasyonu (`split-import`)** | Nucleus Co-op handler'ları ana depoya/resmi registry'ye **kopyalanmaz**. `split-import` yalnızca kullanıcının yerel dosyalarını dönüştürür; resmi registry sadece temiz-oda MIT tariflerini kabul eder. |
+| **GPL-3.0 İzolasyonu (`split-import`)** | Nucleus Co-op handler'ları ana depoya/resmi registry'ye **kopyalanmaz**. `split-import` yalnızca kullanıcının yerel dosyalarını dönüştürür; resmi registry sadece temiz-oda GPL-3.0-or-later tariflerini kabul eder. |
 | **Üçüncü Taraf İkililer & Shader'lar** | Oyun dosyaları, tescilli DLL'ler ve `Lossless.dll` asla paketlenmez. Açık kaynak emülatörler (`gbe_fork` vb.) yalnızca `recipe.lock` üzerinden resmi URL + SHA-256 + `extract_only` ile kullanıcının cihazına indirilir. |
 | **Anti-Cheat Yasağı** | Çevrimiçi anti-cheat mekanizmalarını atlatan handler/yama resmi registry'de **kesinlikle yasaktır**. |
 | **Yayın SBOM** | Her yayın arşivine `CycloneDX`/`SPDX` SBOM + doğrulama imzası eklenir. |

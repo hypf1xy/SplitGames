@@ -249,6 +249,10 @@ install -m 0755 "$ROOT_DIR/target/release/split-lan-relay" "$APPDIR/usr/lib/spli
 install -m 0755 "$ROOT_DIR/system/sbin/split-net-setup" "$APPDIR/usr/lib/splitgames/split-net-setup"
 install -m 0755 "$ROOT_DIR/system/sbin/split-net-diag" "$APPDIR/usr/lib/splitgames/split-net-diag"
 cp -a "$ROOT_DIR/system" "$APPDIR/usr/lib/splitgames/system"
+install -m 0644 "$ROOT_DIR/LICENSE" "$APPDIR/usr/share/doc/splitgames/LICENSE"
+cp -a "$ROOT_DIR/LICENSES" "$APPDIR/usr/share/doc/splitgames/LICENSES"
+install -m 0644 "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$APPDIR/usr/share/doc/splitgames/THIRD_PARTY_NOTICES.md"
+install -m 0644 "$ROOT_DIR/REUSE.toml" "$APPDIR/usr/share/doc/splitgames/REUSE.toml"
 install -m 0644 "$ROOT_DIR/assets/icons/split-gui.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/splitgames.svg"
 for sz in 16 22 24 32 48 64 128 256; do
   install -Dm644 "$ROOT_DIR/assets/icons/split-gui-${sz}.png" "$APPDIR/usr/share/icons/hicolor/${sz}x${sz}/apps/splitgames.png"
