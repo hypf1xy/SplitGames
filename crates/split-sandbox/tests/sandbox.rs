@@ -9,7 +9,8 @@ use split_sandbox::{
     SensitiveHomeMode, VfsBackend, VfsLayerId, VfsLayerMode, VfsMountSession, VfsSpec6Layer,
     apply_landlock_profile, apply_seccomp_filter, build_bwrap_plan, build_kernel_overlayfs_opts,
     build_seccomp_filter, current_target_arch, is_xfs_reflink_safe, parse_kernel_version,
-    probe_bwrap, probe_fuse_overlayfs_version, query_host_landlock_abi, safe_overlay_arg,
+    MIN_SAFE_BWRAP_VERSION, MIN_SAFE_FUSE_OVERLAYFS, probe_bwrap,
+    probe_fuse_overlayfs_version, query_host_landlock_abi, safe_overlay_arg,
     select_vfs_backend, validate_bwrap_binary, validate_fuse_overlayfs_version,
 };
 use std::fs;
@@ -459,17 +460,64 @@ fn seccomp_allowlist_denies_ptrace_mount_and_bpf_with_eperm() {
     handle.join().expect("seccomp thread panicked");
 }
 
+fn parse_triplet(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
 #[test]
-fn host_bwrap_and_fuse_overlayfs_meet_cve_minimums_if_installed() {
+fn host_bwrap_and_fuse_overlayfs_gates_match_installed_versions() {
+    // Host binaries are environment-dependent: CI runners ship bwrap 0.11.1
+    // (< 0.12.0, CVE-2026-87766). The runtime gate must *reject* a vulnerable
+    // host, not require an upgrade for the unit test to pass. Assert the
+    // gate's decision matches the installed version instead.
     let bwrap = Path::new("/usr/bin/bwrap");
     if bwrap.exists() {
         let probe = probe_bwrap(bwrap).expect("probe bwrap");
-        validate_bwrap_binary(&probe).expect("host bwrap must satisfy CVE-2026-87766");
+        let installed = probe.version.as_deref().and_then(parse_triplet);
+        match validate_bwrap_binary(&probe) {
+            Ok(version) => assert!(
+                version >= MIN_SAFE_BWRAP_VERSION,
+                "gate accepted bwrap {version:?} below CVE-2026-87766 minimum"
+            ),
+            Err(err) => {
+                // Unknown version / setuid / below-minimum are all valid refusals.
+                assert!(
+                    installed.is_none()
+                        || installed.is_some_and(|v| v < MIN_SAFE_BWRAP_VERSION)
+                        || probe.is_setuid == Some(true),
+                    "gate rejected bwrap {installed:?} without a CVE/setuid reason: {err}"
+                );
+                if installed.is_some() && probe.is_setuid != Some(true) {
+                    assert!(
+                        err.to_string().contains("CVE-2026-87766"),
+                        "rejection must cite CVE-2026-87766: {err}"
+                    );
+                }
+            }
+        }
     }
     let fuse = Path::new("/usr/bin/fuse-overlayfs");
     if fuse.exists() {
         let ver = probe_fuse_overlayfs_version(fuse);
-        validate_fuse_overlayfs_version(ver.as_deref())
-            .expect("host fuse-overlayfs must satisfy CVE-2026-52791/77478");
+        let installed = ver.as_deref().and_then(parse_triplet);
+        match validate_fuse_overlayfs_version(ver.as_deref()) {
+            Ok(version) => assert!(
+                version >= MIN_SAFE_FUSE_OVERLAYFS,
+                "gate accepted fuse-overlayfs {version:?} below CVE minimum"
+            ),
+            Err(err) => {
+                assert!(
+                    installed.is_none() || installed.is_some_and(|v| v < MIN_SAFE_FUSE_OVERLAYFS),
+                    "gate rejected fuse-overlayfs {installed:?} above CVE minimum: {err}"
+                );
+            }
+        }
     }
 }
