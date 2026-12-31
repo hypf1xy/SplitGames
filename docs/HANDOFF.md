@@ -1,17 +1,15 @@
 # Devir Dokümanı (yeni sohbet için)
 
-Tarih: 2026-12-31. Durum: çalışma ağacı temiz; her iki repo push'landı.
+Tarih: 2026-12-31. Durum: ana repo çalışma ağacı temiz; `main` `origin/main` ile aynı (0 commit önde, push yapıldı).
 
 ## Repo durumu (doğrulandı)
 
 | Repo | HEAD | Durum |
 |---|---|---|
-| `hypf1xy/SplitGames` (`main`) | `dd6a025` | push'landı, temiz |
-| `hypf1xy/SplitGames-Handlers` (`main`) | `2b04200` | push'landı, temiz |
+| `hypf1xy/SplitGames` (`main`) | `898ae5a` | push'landı, temiz |
+| `hypf1xy/SplitGames-Handlers` (`main`) | `2b04200` (iddia) | yerel checkout olmadığı için doğrulanmadı; ayrı repo'da doğrula |
 
-Versiyon: `Cargo.toml` `[workspace.package]` = **3.4.15**. Son tag ana repo `v3.4.9`,
-handlers `v0.1.0`. Tag **oluşturulmadı** (release/sıgn workflow tetikleneceği için açık
-tag adı onayı bekleniyor).
+Versiyon: `Cargo.toml` `[workspace.package]` = **3.4.15**. Yerel `v3.4.15` tag'i eski commit `5a28547`'te bulunuyor — yeni release için önce sürüm yükseltmesi, sonra açık tag adı onayı gerekir (`release.yml`/`sign.yml` tetiklenir).
 
 ## Tamamlanan (bu oturumda)
 
@@ -21,6 +19,13 @@ tag adı onayı bekleniyor).
   (yalnızca `Pass`/`HumanConfirmed`), `split-core/src/performance.rs`
   (gamescope `fsr`/`nis`/`sgsr` capability kontrolü, `systemd-run --user --scope`
   ağırlık üreticisi), `handler_plan` entegrasyonu.
+- **P3-05 GUI Recipe Builder** (`898ae5a`): `PerformanceBuilder.qml`
+  (`Theme`/`I18n`/`Sg*`), `bridge.rs` `loadPerformanceJson`/`savePerformanceJson`
+  (`validate_performance` + `resolve_recipe_toml` ön-doğrulama, `O_NOFOLLOW`
+  okuma, atomik yazma, dahili tarifler salt okunur), `EditorPage` Display &
+  Perf sekmesine eklendi. `split-gui` inner-loop (clippy + 18 test),
+  `scripts/check.sh` exit 0, workspace `clippy --all-features` exit 0,
+  `git diff --check` geçti.
 - **P3-06**: `split-mcp` + `split-wasm-host` standalone (`install.sh`,
   `PKGBUILD`, `build-appimage.sh`); dinamik `scripts/check-packaging-parity.sh`
   (25 multicall link, `check.sh` + CI'ya bağlı).
@@ -35,18 +40,15 @@ tag adı onayı bekleniyor).
 
 ## Kalan (onay / insan onayı gerektiren)
 
-1. **P3-05 GUI Recipe Builder** (`split-gui-rs` görsel builder) — çekirdek
-   hazır, GUI ertelendi. Ayrı turda, `split-gui` kuralları (`Theme`/`I18n`/`Sg*`)
-   ile yapılmalı.
-2. **Tag/release**: ana repo `v3.4.15` tag'i `release.yml`'i tetikler;
-   handlers tag'i `sign.yml`'de OIDC imza + release yayını yapar. Açık tag adı
-   onayı gerekir.
-3. **Gerçek donanım testi** (`docs/HARDWARE_TEST_PLAN.md`): 2–4 oyuncu,
+1. **Tag/release**: `Cargo.toml` sürümü hâlâ `3.4.15` ve `v3.4.15` tag'i
+   `5a28547`'te var. Yeni release için önce sürüm yükseltmesi, sonra açık
+   tag adı onayı gerekir; `release.yml`/`sign.yml` tetiklenir.
+2. **Gerçek donanım testi** (`docs/HARDWARE_TEST_PLAN.md`): 2–4 oyuncu,
    controller/hidraw, ses izolasyonu, native + Proton, tile/chord/stop.
    Ajan başlatmamalı; kullanıcı gözlemi gerekir. Offscreen smoke bunu kanıtlamaz.
-4. **Doküman senkronu**: `docs/specs/PROGRESS.md` hâlâ "Sıradaki Adım: P3-05"
-   diyor — güncellenmeli. `BLUEPRINT_STATUS.md` / `ROADMAP.md` release öncesi
-   senkron listesi.
+3. **Doküman senkronu**: `docs/specs/PROGRESS.md` ve bu dosya `898ae5a` ile
+   güncellendi. Release öncesi `BLUEPRINT_STATUS.md` / `ROADMAP.md` senkronu
+   listede kalır.
 
 ## Sınırlar (AGENTS.md)
 
@@ -60,9 +62,11 @@ tag adı onayı bekleniyor).
 
 ## Yeni sohbet başlangıç istemi
 
-> `AGENTS.md` ve `docs/HANDOFF.md`'yi oku. Repo durumu temiz, HEAD `dd6a025`
-> (ana repo) ve `2b04200` (handlers). Önce `git status --short` ve
-> `git log -n 3 --oneline` ile doğrula. Sonra kalanlardan birini seç:
-> (a) P3-05 GUI Recipe Builder, (b) `PROGRESS.md` senkronu, (c) tag/release
-> (açık tag adı onayı ile). Gerçek donanım testi için yalnızca plan ver,
-> oyun başlatma. Commit/push/tag için açık onay al.
+> `AGENTS.md` ve `docs/HANDOFF.md`'yi oku. Önce `git status --short` ve
+> `git log -n 3 --oneline --decorate` ile doğrula: HEAD `898ae5a`
+> (`origin/main` ile aynı, temiz), `Cargo.toml` 3.4.15, `v3.4.15` tag'i
+> `5a28547`'te. Sonra kalanlardan birini seç: (a) tag/release (önce sürüm
+> yükseltmesi, açık tag adı onayı), (b) gerçek donanım testi için yalnızca
+> plan (`docs/HARDWARE_TEST_PLAN.md`), (c) release öncesi
+> `BLUEPRINT_STATUS.md`/`ROADMAP.md` senkronu. Gerçek donanım testi için
+> yalnızca plan ver, oyun başlatma. Commit/push/tag için açık onay al.
