@@ -1459,6 +1459,12 @@ fn run_hook_command(kind: &str, rendered: &[String]) -> Result<(), String> {
     if !exe_path.is_absolute() || exe.contains('\0') {
         return Err(format!("{kind} executable must be an absolute path: {exe:?}"));
     }
+    // Canonicalize first: on merged-usr systems /bin is a symlink to
+    // usr/bin, so the spelled path itself is a symlink and O_NOFOLLOW
+    // on it would fail with ELOOP. Check the canonical parent, then
+    // verify the canonical final component on the opened fd.
+    let exe_path = fs::canonicalize(exe_path)
+        .map_err(|e| format!("{kind} executable canonicalize failed: {e}"))?;
     // Restrict executables to canonical system directories, verified on the
     // opened fd (O_NOFOLLOW + fstat) instead of a TOCTOU metadata check.
     let parent_ok = matches!(
@@ -1477,7 +1483,7 @@ fn run_hook_command(kind: &str, rendered: &[String]) -> Result<(), String> {
         let f = fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
-            .open(exe_path)
+            .open(&exe_path)
             .map_err(|e| format!("{kind} executable open failed: {e}"))?;
         if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
             return Err(format!("{kind} executable is not a regular file: {exe:?}"));
@@ -1959,6 +1965,29 @@ mod tests {
         assert!(run_hook_command("pre_hook", &["/bin/echo".into(), "-x".into()]).is_err());
         assert!(run_hook_command("pre_hook", &["/tmp/true".into()]).is_err());
         assert!(run_hook_command("pre_hook", &["/bin/true".into()]).is_ok());
+    }
+
+    #[test]
+    fn hook_command_canonicalizes_symlink_to_system_binary() {
+        // Merged-usr systems spell /bin/true as a symlink to /usr/bin/true.
+        // Canonicalize must resolve it before the O_NOFOLLOW open.
+        let target = Path::new("/usr/bin/true");
+        if !target.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("td");
+        let link = dir.path().join("true-link");
+        std::os::unix::fs::symlink(target, &link).expect("symlink");
+        assert!(
+            run_hook_command("pre_hook", &[link.to_string_lossy().into_owned()]).is_ok(),
+            "symlink to a system binary must canonicalize and run"
+        );
+        // A symlink whose canonical target is outside system dirs must fail.
+        let bad = dir.path().join("bad-link");
+        let bad_target = dir.path().join("bad-target");
+        fs::write(&bad_target, "").expect("write bad target");
+        std::os::unix::fs::symlink(&bad_target, &bad).expect("symlink bad");
+        assert!(run_hook_command("pre_hook", &[bad.to_string_lossy().into_owned()]).is_err());
     }
 
     #[test]
