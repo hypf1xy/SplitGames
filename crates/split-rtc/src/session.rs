@@ -13,8 +13,6 @@ use serde::{Deserialize, Serialize};
 use split_core::pipewire_cfg::{RECOMMENDED_CAPTURE_FORMAT, slot_node_name};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::File;
-use std::io::Read;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -223,10 +221,28 @@ pub struct SessionToken {
     consumed: bool,
 }
 
+fn fill_random(buf: &mut [u8]) -> Result<(), RtcError> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        let n = unsafe { libc::getrandom(buf[offset..].as_mut_ptr().cast(), buf.len() - offset, 0) };
+        match n {
+            -1 => {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(RtcError::Rng(std::io::Error::last_os_error()));
+            }
+            0 => return Err(RtcError::Rng(std::io::Error::from_raw_os_error(libc::EAGAIN))),
+            got => offset += got as usize,
+        }
+    }
+    Ok(())
+}
+
 impl SessionToken {
     pub fn generate() -> Result<Self, RtcError> {
         let mut buf = Zeroizing::new([0u8; SESSION_TOKEN_BYTES]);
-        File::open("/dev/urandom")?.read_exact(&mut *buf)?;
+        fill_random(&mut *buf)?;
         const ALPHA: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut out = String::with_capacity(32);

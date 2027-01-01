@@ -284,6 +284,25 @@ fn validate_wait_seat(seat: u8) -> Result<(), HostError> {
     Ok(())
 }
 
+fn sleep_async(dur: Duration) -> impl std::future::Future<Output = ()> + Send {
+    let spawned = std::sync::Mutex::new(false);
+    futures::future::poll_fn(move |cx| {
+        if dur.is_zero() {
+            return futures::task::Poll::Ready(());
+        }
+        let mut guard = spawned.lock().unwrap_or_else(|e| e.into_inner());
+        if !*guard {
+            *guard = true;
+            let waker = cx.waker().clone();
+            thread::spawn(move || {
+                thread::sleep(dur);
+                waker.wake_by_ref();
+            });
+        }
+        futures::task::Poll::Pending
+    })
+}
+
 // --- host-events (async, host-driven poll) ---
 impl splitgames::handler::host_events::HostWithStore<HostState> for HostState {
     fn wait_window_mapped(accessor: &Accessor<HostState, HostState>, seat: u8, _timeout_ms: u32) -> impl std::future::Future<Output = wasmtime::Result<Result<(), HostError>>> + Send {
@@ -323,7 +342,7 @@ impl splitgames::handler::host_events::HostWithStore<HostState> for HostState {
                 if port_listening(port, &protocol) {
                     return Ok(Ok(()));
                 }
-                thread::sleep(Duration::from_millis(10));
+                sleep_async(Duration::from_millis(10)).await;
             }
             Ok(Err(HostError::Timeout))
         }

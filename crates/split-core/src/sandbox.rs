@@ -307,7 +307,13 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
     let mut bwrap_args = vec![
         "bwrap".to_owned(),
         "--die-with-parent".to_owned(),
-        "--dev-bind".to_owned(),
+        // SG-13: bind /dev read-only when no input/hidraw devices are assigned;
+        // writable /dev is only needed for assigned device nodes.
+        if cfg.assigned_input_nodes.is_empty() && cfg.assigned_hidraw_nodes.is_empty() {
+            "--ro-bind".to_owned()
+        } else {
+            "--dev-bind".to_owned()
+        },
         "/".to_owned(),
         "/".to_owned(),
     ];
@@ -478,6 +484,18 @@ mod tests {
             &plan.bwrap_args,
             &["--ro-bind", "/dev/null", "/dev/hidraw2"]
         ));
+    }
+
+    #[test]
+    fn dev_root_is_readonly_when_no_devices_assigned() {
+        let cfg = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
+        let plan = build_sandbox_plan(&cfg).expect("plan");
+        assert!(has_seq(&plan.bwrap_args, &["--ro-bind", "/", "/"]));
+        assert!(!has_seq(&plan.bwrap_args, &["--dev-bind", "/", "/"]));
+        let mut cfg2 = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
+        cfg2.assigned_input_nodes = vec![PathBuf::from("/dev/input/event7")];
+        let plan2 = build_sandbox_plan(&cfg2).expect("plan");
+        assert!(has_seq(&plan2.bwrap_args, &["--dev-bind", "/", "/"]));
     }
 
     #[test]

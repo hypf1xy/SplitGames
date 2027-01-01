@@ -17,7 +17,7 @@ Item {
         radius: 9
         color: (ma.containsMouse || root.pinned) ? Theme.accentSoft : "transparent"
         border.width: 1
-        border.color: (ma.containsMouse || root.pinned) ? Theme.accent : Theme.borderStrong
+        border.color: (ma.containsMouse || root.pinned || ma.activeFocus) ? Theme.accent : Theme.borderStrong
         Text {
             anchors.centerIn: parent
             text: "?"
@@ -32,8 +32,12 @@ Item {
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
+        focus: true
+        activeFocusOnTab: true
         onPressed: root.wasPinned = root.pinned
         onClicked: root.pinned = !root.wasPinned
+        Keys.onEnterPressed: { root.wasPinned = root.pinned; root.pinned = !root.wasPinned }
+        Keys.onSpacePressed: { root.wasPinned = root.pinned; root.pinned = !root.wasPinned }
     }
 
     SgToolTip {

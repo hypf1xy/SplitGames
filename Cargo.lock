@@ -4411,6 +4411,7 @@ dependencies = [
 name = "split-rtc"
 version = "3.5.1"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "split-core",
