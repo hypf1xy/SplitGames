@@ -186,23 +186,12 @@ impl WindowProbe for SystemWindowProbe {
                     Ok(None)
                 }
                 CompositorKind::Kwin => {
-                    // Query KWin scripting/DBus window presence cleanly without blocking forever.
-                    let out = run_probe_command(
-                        "qdbus6",
-                        &["org.kde.KWin", "/KWin", "org.kde.KWin.supportInformation"],
-                    )
-                    .await?;
-                    if !out.status.success() {
-                        return Err(OrchestratorError::ProbeFailed(
-                            "qdbus6 KWin supportInformation exited non-zero".to_string(),
-                        ));
-                    }
-                    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-                    if token_boundary_match(&text, &token) {
-                        Ok(Some(format!("kwin:{token}")))
-                    } else {
-                        Ok(None)
-                    }
+                    // No reliable non-interactive window-list D-Bus API
+                    // (queryWindowInfo requires a user pick; supportInformation
+                    // is a debug dump). Fail closed instead of matching a
+                    // substring of that dump.
+                    let _ = token;
+                    Ok(None)
                 }
                 CompositorKind::GamescopeHeadless => {
                     // Headless gamescope signals readiness primarily via `-R` (`gamescope_ready_fd`).
@@ -708,11 +697,21 @@ fn evaluate_ready_expr_inner<'a>(
                     None => leaf_deadline,
                 };
                 loop {
-                    if let Some(win_id) = ctx.window_probe.is_window_mapped(ctx.seat).await? {
-                        *ctx.matched_window_id
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(win_id);
-                        return Ok("window_mapped".to_string());
+                    match ctx.window_probe.is_window_mapped(ctx.seat).await {
+                        Ok(Some(win_id)) => {
+                            *ctx.matched_window_id
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(win_id);
+                            return Ok("window_mapped".to_string());
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            if Instant::now() >= deadline {
+                                return Err(e);
+                            }
+                            tokio::time::sleep(PROBE_POLL_INTERVAL).await;
+                            continue;
+                        }
                     }
                     let now = Instant::now();
                     if now >= deadline {
@@ -743,12 +742,22 @@ fn evaluate_ready_expr_inner<'a>(
                     None => leaf_deadline,
                 };
                 loop {
-                    if ctx.port_probe.is_port_listening(*proto, *port).await? {
-                        let proto_s = match proto {
-                            Protocol::Tcp => "tcp",
-                            Protocol::Udp => "udp",
-                        };
-                        return Ok(format!("port_listening:{proto_s}:{port}"));
+                    match ctx.port_probe.is_port_listening(*proto, *port).await {
+                        Ok(true) => {
+                            let proto_s = match proto {
+                                Protocol::Tcp => "tcp",
+                                Protocol::Udp => "udp",
+                            };
+                            return Ok(format!("port_listening:{proto_s}:{port}"));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            if Instant::now() >= deadline {
+                                return Err(e);
+                            }
+                            tokio::time::sleep(PROBE_POLL_INTERVAL).await;
+                            continue;
+                        }
                     }
                     let now = Instant::now();
                     if now >= deadline {

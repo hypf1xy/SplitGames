@@ -67,7 +67,7 @@ Item {
                 cfgEosMode = String(d.eos_mode || "none")
                 cfgNetBackend = String(d.net_backend || "none").toLowerCase()
             }
-        } catch (e) {}
+        } catch (e) { console.warn("refreshSelectedMeta parse error for " + sg + ": " + String(e)) }
     }
 
     onMonitorsChanged: if (selMon > monitors.length) selMon = 0

@@ -1452,18 +1452,40 @@ pub fn apply_handler_layered(
 /// executable only, no NUL bytes, no `--`-style long-flag injection in
 /// rendered args, a scrubbed environment, and a 10 s timeout.
 fn run_hook_command(kind: &str, rendered: &[String]) -> Result<(), String> {
-    let exe = &rendered[0];
+    let Some(exe) = rendered.first() else {
+        return Err(format!("{kind} hook argv is empty"));
+    };
     let exe_path = Path::new(exe);
     if !exe_path.is_absolute() || exe.contains('\0') {
         return Err(format!("{kind} executable must be an absolute path: {exe:?}"));
     }
-    match fs::metadata(exe_path) {
-        Ok(m) if m.is_file() => {}
-        _ => return Err(format!("{kind} executable is not a regular file: {exe:?}")),
+    // Restrict executables to canonical system directories, verified on the
+    // opened fd (O_NOFOLLOW + fstat) instead of a TOCTOU metadata check.
+    let parent_ok = matches!(
+        exe_path.parent(),
+        Some(p) if p == Path::new("/usr/bin")
+            || p == Path::new("/usr/local/bin")
+            || p == Path::new("/bin")
+            || p == Path::new("/sbin")
+            || p == Path::new("/usr/sbin")
+    );
+    if !parent_ok {
+        return Err(format!("{kind} executable must be in a system dir: {exe:?}"));
+    }
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+            .open(exe_path)
+            .map_err(|e| format!("{kind} executable open failed: {e}"))?;
+        if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return Err(format!("{kind} executable is not a regular file: {exe:?}"));
+        }
     }
     for arg in &rendered[1..] {
-        if arg.contains('\0') || arg.starts_with("--") {
-            return Err(format!("{kind} argument rejected (NUL/long flag): {arg:?}"));
+        if arg.contains('\0') || arg.starts_with('-') {
+            return Err(format!("{kind} argument rejected (NUL/flag injection): {arg:?}"));
         }
     }
     let mut cmd = Command::new(exe_path);
@@ -1934,6 +1956,8 @@ mod tests {
     fn hook_command_rejects_relative_exe_and_long_flags() {
         assert!(run_hook_command("pre_hook", &["sh".into(), "-c".into(), "true".into()]).is_err());
         assert!(run_hook_command("pre_hook", &["/bin/echo".into(), "--evil".into()]).is_err());
+        assert!(run_hook_command("pre_hook", &["/bin/echo".into(), "-x".into()]).is_err());
+        assert!(run_hook_command("pre_hook", &["/tmp/true".into()]).is_err());
         assert!(run_hook_command("pre_hook", &["/bin/true".into()]).is_ok());
     }
 

@@ -506,11 +506,14 @@ impl UserspaceRelayBroker {
                 workers.retain(|h| !h.is_finished());
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if workers.len() >= 32 {
+                        // Verify peer credentials before the worker cap so
+                        // unverified connections cannot starve registered peers.
+                        if !verify_peer_ucred(&stream, my_uid) {
                             drop(stream);
                             continue;
                         }
-                        if !verify_peer_ucred(&stream, my_uid) {
+                        if workers.len() >= 32 {
+                            eprintln!("[split-net-shim] worker cap (32) reached, dropping verified connection");
                             drop(stream);
                             continue;
                         }

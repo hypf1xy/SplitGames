@@ -632,6 +632,9 @@ Item {
                 variant: "primary"
                 text: I18n.tr("Run split-add now", "Şimdi split-add çalıştır")
                 onClicked: {
+                    // split-add / split-recipe do not support `--`; validate the
+                    // slug instead (no leading `-`, no `/`, no `..`, no NUL).
+                    if (!/^[A-Za-z0-9._-]+$/.test(fx.slug) || fx.slug.startsWith("-") || fx.slug.startsWith(".") || fx.slug.indexOf("..") >= 0 || fx.slug.indexOf("\0") >= 0) { fx.showMsg(I18n.t("common.error"), I18n.tr("Invalid slug.", "Geçersiz slug.")); return }
                     infoDlg.close()
                     fx.rootWin.openGuiLog()
                     fx.backend.runToolAction("split-add: " + fx.slug, ["split-add", fx.slug])

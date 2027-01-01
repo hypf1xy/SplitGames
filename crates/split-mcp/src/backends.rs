@@ -245,6 +245,17 @@ impl GamescopeSmokeBackend {
     }
 }
 
+/// Drop guard: kills and reaps the smoke child on any early return / unwind,
+/// so a failed launch cannot leak a gamescope process. The sentinel
+/// `TempDir` already cleans up its directory on drop.
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl SmokeBackend for GamescopeSmokeBackend {
     fn launch(&self, path: &Path, seats: u8, timeout_sec: u32) -> Result<SmokeOutput, McpError> {
         let start = Instant::now();
@@ -313,25 +324,25 @@ impl SmokeBackend for GamescopeSmokeBackend {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args).envs(&spec.env);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let mut child = cmd.spawn().map_err(|source| McpError::Io {
+        let mut child = ChildGuard(cmd.spawn().map_err(|source| McpError::Io {
             path: PathBuf::from(&spec.program),
             source,
-        })?;
+        })?);
         let deadline = start + Duration::from_secs(u64::from(timeout_sec));
         let (timed_out, raw_code) = loop {
-            match child.try_wait() {
+            match child.0.try_wait() {
                 Ok(Some(status)) => break (false, status.code()),
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        let _ = child.0.kill();
+                        let _ = child.0.wait();
                         break (true, None);
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(source) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = child.0.kill();
+                    let _ = child.0.wait();
                     return Err(McpError::Io {
                         path: PathBuf::from(&spec.program),
                         source,

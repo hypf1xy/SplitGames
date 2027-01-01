@@ -260,6 +260,18 @@ impl SessionEventLog {
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
                     .map_err(|e| OrchestratorError::io("chmod 0700 session-events parent", e))?;
             }
+            for ancestor in parent.ancestors() {
+                if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
+                    continue;
+                }
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                    _ => return Err(OrchestratorError::CapabilityDenied(format!(
+                        "session-events parent component is unsafe: {}",
+                        ancestor.display()
+                    ))),
+                }
+            }
         }
 
         let file = OpenOptions::new()
@@ -312,6 +324,13 @@ impl SessionEventLog {
         error: Option<String>,
         live: Option<LiveEvent>,
     ) -> Result<SessionEvent, OrchestratorError> {
+        if from == to && !matches!(from, SessionState::SeatBind | SessionState::DynamicReflow) {
+            return Err(OrchestratorError::InvalidTransition {
+                from: from.as_str().to_string(),
+                to: to.as_str().to_string(),
+                reason: "self-loop emits are only allowed for SeatBind/DynamicReflow".to_string(),
+            });
+        }
         if from != to && !from.can_transition_to(to) {
             return Err(OrchestratorError::InvalidTransition {
                 from: from.as_str().to_string(),

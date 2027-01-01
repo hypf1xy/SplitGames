@@ -180,9 +180,14 @@ pub fn cli_main(args: &[String]) -> i32 {
                 rows.push(r);
             }
         }
-        let tx_ok = con.execute("BEGIN", params![]).is_ok();
-        for (gid, cfgname) in rows {
-            if let Some(cn) = cfgname.filter(|s| {
+        let begin_ok = con.execute("BEGIN", params![]).is_ok();
+        if !begin_ok {
+            // BEGIN failure: abort the whole Lutris section (no deletes).
+        } else {
+        let mut pending_yml: Vec<PathBuf> = Vec::new();
+        let mut all_ok = true;
+        for (gid, cfgname) in &rows {
+            if let Some(cn) = cfgname.as_ref().filter(|s| {
                 !s.is_empty()
                     && !s.contains('/')
                     && !s.contains('\\')
@@ -195,20 +200,28 @@ pub fn cli_main(args: &[String]) -> i32 {
                     lutris_games.join(format!("{cn}.yml.bak")),
                 ] {
                     if yml.exists() || fs::symlink_metadata(&yml).is_ok() {
-                        rm_path(&yml, &mut removed, &mut freed);
+                        pending_yml.push(yml);
                     }
                 }
             }
-            let ok1 = con.execute("DELETE FROM games_categories WHERE game_id = ?1", params![gid]).is_ok();
-            let ok2 = con.execute("DELETE FROM games WHERE id = ?1", params![gid]).is_ok();
+            let ok1 = con.execute("DELETE FROM games_categories WHERE game_id = ?1", params![*gid]).is_ok();
+            let ok2 = con.execute("DELETE FROM games WHERE id = ?1", params![*gid]).is_ok();
             if ok1 && ok2 {
                 removed.push(format!("lutris-db:id={gid} ({lslug})"));
+            } else {
+                all_ok = false;
             }
         }
-        if tx_ok {
-            let _ = con.execute("COMMIT", params![]);
+        if all_ok && con.execute("COMMIT", params![]).is_ok() {
+            // YAML files are deleted only after a successful COMMIT.
+            for yml in pending_yml {
+                rm_path(&yml, &mut removed, &mut freed);
+            }
         } else {
             let _ = con.execute("ROLLBACK", params![]);
+            // Do not claim DB rows removed if the transaction rolled back.
+            removed.retain(|r| !r.starts_with("lutris-db:"));
+        }
         }
     }
 

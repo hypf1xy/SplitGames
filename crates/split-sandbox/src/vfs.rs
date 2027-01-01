@@ -344,7 +344,17 @@ pub fn validate_fuse_overlayfs_version(version: Option<&str>) -> Result<(u32, u3
 /// Probes an external `fuse-overlayfs` binary via `--version` (never embeds it).
 #[must_use]
 pub fn probe_fuse_overlayfs_version(bin: &Path) -> Option<String> {
-    let out = Command::new(bin)
+    if !bin.is_absolute() {
+        return None;
+    }
+    let canon = fs::canonicalize(bin).ok()?;
+    if !matches!(
+        canon.parent().and_then(|p| p.to_str()),
+        Some("/usr/bin") | Some("/usr/local/bin") | Some("/bin") | Some("/sbin")
+    ) {
+        return None;
+    }
+    let out = Command::new(&canon)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -537,7 +547,9 @@ impl VfsMountSession {
         spec: &VfsSpec6Layer,
         stage_root: &Path,
     ) -> Result<Self, SandboxError> {
-        let ver = probe_fuse_overlayfs_version(fuse_bin);
+        let fuse_canon = fs::canonicalize(fuse_bin)
+            .map_err(|e| SandboxError::Vfs(format!("canonicalize fuse-overlayfs: {e}")))?;
+        let ver = probe_fuse_overlayfs_version(&fuse_canon);
         validate_fuse_overlayfs_version(ver.as_deref())?;
         let lowers = spec.ordered_lower_dirs()?;
 
@@ -565,7 +577,7 @@ impl VfsMountSession {
         let wk_arg = safe_overlay_arg(&spec.work_dir, &links_dir, "W")?;
 
         let before_dev = fs::metadata(&merged_dir).ok().map(|m| m.dev());
-        let child = Command::new(fuse_bin)
+        let child = Command::new(&fuse_canon)
             .args([
                 "-f",
                 "-o",

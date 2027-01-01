@@ -534,15 +534,14 @@ pub fn build_bwrap_plan(cfg: &BwrapConfig) -> Result<BwrapPlan, SandboxError> {
 
 /// Converts a validated `BwrapPlan` into an external `std::process::Command`.
 pub fn build_bwrap_command(bwrap_bin: &Path, plan: &BwrapPlan) -> Result<Command, SandboxError> {
-    if let Some(probe) = probe_bwrap(bwrap_bin) {
-        validate_bwrap_binary(&probe)?;
-    } else {
-        return Err(SandboxError::DependencyMissing(format!(
+    let probe = probe_bwrap(bwrap_bin).ok_or_else(|| {
+        SandboxError::DependencyMissing(format!(
             "bwrap binary not found or inaccessible at {}",
             bwrap_bin.display()
-        )));
-    }
-    let mut cmd = Command::new(bwrap_bin);
+        ))
+    })?;
+    validate_bwrap_binary(&probe)?;
+    let mut cmd = Command::new(&probe.path);
     cmd.args(&plan.args);
     Ok(cmd)
 }

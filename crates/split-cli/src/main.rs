@@ -57,11 +57,11 @@ fn verify_registry_cli(args: &[String]) -> i32 {
         }
         seen_flags.push(args[i].as_str());
         match args[i].as_str() {
-            "--trust-policy" if i + 1 < args.len() => {
+            "--trust-policy" if i + 1 < args.len() && !args[i + 1].starts_with("--") => {
                 trust_policy_path = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--trusted-root" if i + 1 < args.len() => {
+            "--trusted-root" if i + 1 < args.len() && !args[i + 1].starts_with("--") => {
                 trusted_root_path = Some(args[i + 1].clone());
                 i += 2;
             }
@@ -80,15 +80,46 @@ fn verify_registry_cli(args: &[String]) -> i32 {
         return 1;
     };
     let read_file = |path: &str| -> Option<Vec<u8>> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Single O_NOFOLLOW open + fd type check + bounded read (no TOCTOU).
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            // O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK (no libc dep in split-cli).
+            .custom_flags(0o400_000 | 0o2_000_000 | 0o4_000)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("ERROR: read {path}: {e}");
+                return None;
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("ERROR: read {path}: {e}");
+                return None;
+            }
+        };
         if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
             eprintln!("ERROR: {path} is not a regular file under 64 MiB");
             return None;
         }
-        std::fs::read(path).map_err(|e| {
-            eprintln!("ERROR: read {path}: {e}");
-        })
-        .ok()
+        let mut bytes = Vec::new();
+        if file
+            .take(64 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            eprintln!("ERROR: read {path}");
+            return None;
+        }
+        if bytes.len() > 64 * 1024 * 1024 {
+            eprintln!("ERROR: {path} exceeds 64 MiB");
+            return None;
+        }
+        Some(bytes)
     };
     let Some(index_bytes) = read_file(&args[0]) else { return 1 };
     let Some(policy_bytes) = read_file(&trust_policy_path) else { return 1 };

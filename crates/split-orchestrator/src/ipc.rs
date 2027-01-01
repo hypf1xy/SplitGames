@@ -290,10 +290,14 @@ pub fn bind_mod_ipc_socket(
         ));
     }
     // Restrict socket creation permissions before bind (no post-bind window).
-    let old_umask = unsafe { libc::umask(0o077) };
-    let listener = UnixListener::bind(&path)
-        .map_err(|e| OrchestratorError::io("mod-ipc: bind socket", e))?;
-    unsafe { libc::umask(old_umask) };
+    // Restore umask on both success and bind error (process-wide state).
+    let bind_result = {
+        let old_umask = unsafe { libc::umask(0o077) };
+        let result = UnixListener::bind(&path);
+        unsafe { libc::umask(old_umask) };
+        result
+    };
+    let listener = bind_result.map_err(|e| OrchestratorError::io("mod-ipc: bind socket", e))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| OrchestratorError::io("mod-ipc: chmod 0600 socket", e))?;
     Ok((listener, path))
@@ -308,6 +312,7 @@ pub struct StdUnixTransport {
 impl StdUnixTransport {
     pub fn from_stream(stream: UnixStream) -> Self {
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
         Self {
             stream: Mutex::new(stream),
         }

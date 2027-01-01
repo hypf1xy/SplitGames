@@ -39,6 +39,11 @@ Item {
         return parts.join(" · ")
     }
 
+    function safePattern(p) {
+        if (!p || typeof p !== "string" || p.length === 0) return ".*"
+        try { new RegExp(p); return p } catch (e) { secRoot.errMsg = String(e); return ".*" }
+    }
+
     function applyOption(optId, newValue) {
         if (!secRoot.slug) return false
         const err = String(secRoot.backend.setRecipeOption(secRoot.slug, optId, String(newValue)) || "")
@@ -245,7 +250,7 @@ Item {
                         Layout.fillWidth: true
                         text: fullRow.optValue
                         placeholderText: fullRow.optDefault
-                        validator: RegularExpressionValidator { regularExpression: fullRow.optPattern.length > 0 ? new RegExp(fullRow.optPattern) : new RegExp(".*") }
+                        validator: RegularExpressionValidator { regularExpression: secRoot.safePattern(fullRow.optPattern) }
                         onAccepted: {
                             secRoot.applyOption(fullRow.optId, text)
                         }
@@ -400,7 +405,7 @@ Item {
                                 implicitHeight: 30
                                 text: cmpRow.optValue
                                 placeholderText: cmpRow.optDefault
-                                validator: RegularExpressionValidator { regularExpression: cmpRow.optPattern.length > 0 ? new RegExp(cmpRow.optPattern) : new RegExp(".*") }
+                                validator: RegularExpressionValidator { regularExpression: secRoot.safePattern(cmpRow.optPattern) }
                                 onAccepted: {
                                     secRoot.applyOption(cmpRow.optId, text)
                                 }

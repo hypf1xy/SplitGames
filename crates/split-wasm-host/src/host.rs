@@ -93,18 +93,26 @@ impl HostState {
     }
     fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>, HostError> {
         reject_symlink(path).map_err(|e| alias_to_host_error(e, CapabilityKind::FsRead))?;
-        let mut file = fs::File::open(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                HostError::NotFound("file not found".into())
-            } else {
-                HostError::IoError("file open failed".into())
-            }
-        })?;
-        // Fail before allocating: metadata check first, then a bounded read
-        // (`take(MAX + 1)`) so a growing file cannot exceed the quota in RAM.
-        if let Ok(meta) = file.metadata()
-            && meta.len() > MAX_READ_BYTES as u64
-        {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            // O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK (no libc dep in split-wasm-host).
+            .custom_flags(0o400_000 | 0o2_000_000 | 0o4_000)
+            .open(path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    HostError::NotFound("file not found".into())
+                } else {
+                    HostError::IoError("file open failed".into())
+                }
+            })?;
+        // Type-check on the opened fd (no TOCTOU): reject FIFOs/devices,
+        // then fail before allocating if the file already exceeds the quota.
+        let meta = file.metadata().map_err(|_| HostError::IoError("file metadata failed".into()))?;
+        if !meta.is_file() {
+            return Err(HostError::IoError("not a regular file".into()));
+        }
+        if meta.len() > MAX_READ_BYTES as u64 {
             return Err(HostError::QuotaExceeded);
         }
         let mut bytes = Vec::new();
@@ -818,5 +826,8 @@ mod tests {
         let small = dir.path().join("small.bin");
         std::fs::write(&small, b"ok").expect("write small");
         assert_eq!(state.read_file(&small).expect("small ok"), b"ok".to_vec());
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&small, &link).expect("symlink");
+        assert!(state.read_file(&link).is_err());
     }
 }

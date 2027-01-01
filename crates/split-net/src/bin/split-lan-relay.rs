@@ -392,10 +392,15 @@ fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
     {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("soket ust dizini olusturulamadi: {}: {e}", parent.display()))?;
-        if let Ok(meta) = std::fs::symlink_metadata(parent)
-            && (meta.file_type().is_symlink() || !meta.is_dir())
-        {
-            return Err(format!("guvensiz soket ust dizini: {}", parent.display()));
+        // Validate every ancestor component (not only the immediate parent).
+        for ancestor in parent.ancestors() {
+            if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
+                continue;
+            }
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                _ => return Err(format!("guvensiz soket ust dizini: {}", ancestor.display())),
+            }
         }
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {

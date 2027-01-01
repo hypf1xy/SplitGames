@@ -211,7 +211,9 @@ fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
     // SAFETY: setsid() is async-signal-safe per POSIX.1-2008.
     unsafe {
         cmd.pre_exec(|| {
-            let _ = setsid();
+            if setsid().is_err() {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -550,7 +552,8 @@ pub fn cli_main(args: &[String]) -> i32 {
             thread::sleep(Duration::from_millis(160));
         }
         if !exited {
-            eprintln!("  [WARN] Previous reaper (pid {rpid}) did not exit after 4s.");
+            let _ = kill(Pid::from_raw(rpid), Signal::SIGKILL);
+            eprintln!("  [WARN] Previous reaper (pid {rpid}) did not exit after 4s; sent SIGKILL.");
         }
     }
 
@@ -1903,7 +1906,9 @@ pub fn cli_main(args: &[String]) -> i32 {
             bcmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let _ = spawn_detached(&mut bcmd);
+            if let Err(e) = spawn_detached(&mut bcmd) {
+                eprintln!("  [WARN] Failed to spawn backdrop: {e}");
+            }
         }
     }
 
@@ -1925,7 +1930,9 @@ pub fn cli_main(args: &[String]) -> i32 {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let _ = spawn_detached(&mut gcmd);
+        if let Err(e) = spawn_detached(&mut gcmd) {
+            eprintln!("  [WARN] Failed to spawn gptokeyb: {e}");
+        }
     }
 
     if cfg_bool(&cfg, "exit_chord", true) && !assigned_pad_evs.is_empty() {

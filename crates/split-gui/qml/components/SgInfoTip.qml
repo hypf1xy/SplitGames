@@ -43,7 +43,7 @@ Item {
     SgToolTip {
         anchorTarget: root
         text: root.tipText
-        visible: root.tipText.length > 0 && (root.pinned || ma.containsMouse)
+        visible: root.tipText.length > 0 && (root.pinned || ma.containsMouse || ma.activeFocus)
         delay: root.pinned ? 0 : Theme.tooltipDelay
         timeout: root.pinned ? -1 : Theme.tooltipTimeout
         closePolicy: Basic.Popup.CloseOnEscape | Basic.Popup.CloseOnPressOutside

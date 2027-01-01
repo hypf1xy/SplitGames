@@ -81,7 +81,7 @@ T.Button {
     }
     SgToolTip {
         anchorTarget: control
-        visible: control.tipText.length > 0 && control.hovered
+        visible: control.tipText.length > 0 && (control.hovered || control.visualFocus)
         text: control.tipText
     }
 }

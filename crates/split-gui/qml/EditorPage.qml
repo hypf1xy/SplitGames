@@ -56,10 +56,12 @@ Item {
         else if (kind === "root") edRoot.text = fp
         else if (kind === "gptokeyb") edGptokeyb.text = fp
         else if (kind === "exe") {
-            const res = JSON.parse(backend.exeRelativeToRoot(backend.pathToUrl(fp), edRoot.text) || "{}")
+            let res = {}; try { res = JSON.parse(backend.exeRelativeToRoot(backend.pathToUrl(fp), edRoot.text) || "{}") } catch (e) { ed.showMsg(I18n.t("common.error"), String(e)); return }
+            if (!res || typeof res !== "object") { ed.showMsg(I18n.t("common.error"), I18n.tr("Invalid response.", "Geçersiz yanıt.")); return }
             if (res.err) ed.showMsg(I18n.tr("Outside Game Root", "Klasör Dışında"), res.err)
             else { edRoot.text = res.root; edExe.text = res.exe }
         } else if (kind === "scan") {
+            if (!fp || !fp.startsWith("/") || fp.indexOf("\0") >= 0) { ed.showMsg(I18n.t("common.error"), I18n.tr("Invalid scan path.", "Geçersiz tarama yolu.")); return }
             edRoot.text = fp
             ed.applyScanResult(backend.scanGameDir(fp))
         } else if (kind === "export_recipe") {

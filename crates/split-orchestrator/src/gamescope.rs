@@ -187,12 +187,19 @@ pub fn build_gamescope_command(
     }
 
     // Reject disallowed overrides in extra_args (flag injection): `--`,
-    // `-R` (ready fd), and `--backend` would override the computed plan.
-    for arg in &cfg.extra_args {
-        if arg == "--" || arg == "-R" || arg == "--backend" || arg.starts_with("--backend=") {
+    // `-R` (ready fd), `-W`/`-H`/`-w`/`-h`/`-r` (geometry), `--backend`,
+    // `--expose-wayland`, and `--ready-fd*` would override the computed plan.
+    let mut extra_idx = 0;
+    while extra_idx < cfg.extra_args.len() {
+        let arg = &cfg.extra_args[extra_idx];
+        let takes_value = matches!(arg.as_str(), "-R" | "-W" | "-H" | "-w" | "-h" | "-r" | "--backend");
+        if arg == "--" || takes_value || arg.starts_with("--backend=") || arg == "--expose-wayland" || arg.starts_with("--ready-fd") {
             warnings.push(format!("extra_args disallowed flag dropped: {arg}"));
+            // Skip the following value token for flags that take one.
+            extra_idx += if takes_value && extra_idx + 1 < cfg.extra_args.len() { 2 } else { 1 };
         } else {
             args.push(arg.clone());
+            extra_idx += 1;
         }
     }
     args.push("--".to_string());
@@ -323,5 +330,38 @@ pub fn decide_hang_fallback(
         GamescopeWatchdogAction::RestartWithXwayland
     } else {
         GamescopeWatchdogAction::Abort
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_args_geometry_and_backend_overrides_are_dropped() {
+        let cfg = GamescopeLaunchConfig {
+            width: 1920,
+            height: 1080,
+            nested_width: None,
+            nested_height: None,
+            refresh_hz: None,
+            backend: GamescopeBackend::Headless,
+            expose_wayland: false,
+            ready_fd: None,
+            exit_code_sentinel: false,
+            sentinel_path: None,
+            umu_nested: false,
+            hang_timeout_ms: None,
+            extra_args: vec!["-W".into(), "9999".into(), "--expose-wayland".into(), "--backend=wayland".into(), "--safe".into()],
+            child_program: "child".into(),
+            child_args: Vec::new(),
+        };
+        let spec = build_gamescope_command(&cfg, None);
+        assert_eq!(spec.args.iter().filter(|a| *a == "-W").count(), 1);
+        assert!(!spec.args.contains(&"9999".to_string()));
+        assert!(!spec.args.contains(&"--expose-wayland".to_string()));
+        assert!(!spec.args.contains(&"--backend=wayland".to_string()));
+        assert!(spec.args.contains(&"--safe".to_string()));
+        assert!(spec.warnings.iter().any(|w| w.contains("disallowed")));
     }
 }

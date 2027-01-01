@@ -631,14 +631,20 @@ fn main() -> ExitCode {
             })
             .is_err()
         {
+            app.msg = "Draw error: terminal write failed.".to_string();
             break;
         }
 
-        if event::poll(Duration::from_millis(250)).unwrap_or(false)
-            && let Ok(Event::Key(key)) = event::read()
-            && key.kind == KeyEventKind::Press
-        {
-            app.handle_key(key.code);
+        match event::poll(Duration::from_millis(250)) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                    app.handle_key(key.code);
+                }
+                Ok(_) => {}
+                Err(e) => app.msg = format!("Event read error: {e}"),
+            },
+            Ok(false) => {}
+            Err(e) => app.msg = format!("Event poll error: {e}"),
         }
     }
 

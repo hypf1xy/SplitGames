@@ -687,6 +687,36 @@ impl Orchestrator {
         }
     }
 
+    /// Drains a boot JoinSet (instead of `abort_all`, which would drop
+    /// handles without stopping spawned seats) and stops every booted seat.
+    async fn drain_and_stop_boot_set(
+        &self,
+        mut set: JoinSet<Result<(RunningSeat, String), OrchestratorError>>,
+        booted: &[(RunningSeat, String)],
+    ) {
+        for (rs, _) in booted {
+            let _ = rs.handle.stop().await;
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Ok(pair)) = joined {
+                let _ = pair.0.handle.stop().await;
+            }
+        }
+    }
+
+    /// Drains remaining boot tasks and stops each completed seat (used after
+    /// the current pair and already-booted seats were already stopped).
+    async fn drain_boot_set_only(
+        &self,
+        mut set: JoinSet<Result<(RunningSeat, String), OrchestratorError>>,
+    ) {
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Ok(pair)) = joined {
+                let _ = pair.0.handle.stop().await;
+            }
+        }
+    }
+
     async fn run_start_dag(
         &self,
         seats: Vec<(SeatSpec, ReadyContext)>,
@@ -744,7 +774,13 @@ impl Orchestrator {
             BootPolicy::SequentialUntilReady => {
                 for (spec, ctx) in seats {
                     let seat_num = spec.seat;
-                    let pair = self.boot_single_seat(spec, ctx).await?;
+                    let pair = match self.boot_single_seat(spec, ctx).await {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            self.stop_booted(&booted).await;
+                            return Err(err);
+                        }
+                    };
                     if let Err(err) = self.events.emit(
                         Some(seat_num),
                         SessionState::StaggeredBoot,
@@ -807,7 +843,7 @@ impl Orchestrator {
                             if let Err(err) = self.notify_seat_state(seat_num, SeatStateKind::Active) {
                                 let _ = pair.0.handle.stop().await;
                                 self.stop_booted(&booted).await;
-                                set.abort_all();
+                                self.drain_boot_set_only(set).await;
                                 return Err(err);
                             }
                             if let Err(err) = self.events.emit(
@@ -823,23 +859,17 @@ impl Orchestrator {
                             ) {
                                 let _ = pair.0.handle.stop().await;
                                 self.stop_booted(&booted).await;
-                                set.abort_all();
+                                self.drain_boot_set_only(set).await;
                                 return Err(err);
                             }
                             booted.push(pair);
                         }
                         Ok(Err(err)) => {
-                            for (rs, _) in &booted {
-                                let _ = rs.handle.stop().await;
-                            }
-                            set.abort_all();
+                            self.drain_and_stop_boot_set(set, &booted).await;
                             return Err(err);
                         }
                         Err(e) => {
-                            for (rs, _) in &booted {
-                                let _ = rs.handle.stop().await;
-                            }
-                            set.abort_all();
+                            self.drain_and_stop_boot_set(set, &booted).await;
                             return Err(OrchestratorError::ProbeFailed(format!(
                                 "boot task panicked: {e}"
                             )));
@@ -895,7 +925,7 @@ impl Orchestrator {
                             if let Err(err) = self.notify_seat_state(seat_num, SeatStateKind::Active) {
                                 let _ = pair.0.handle.stop().await;
                                 self.stop_booted(&booted).await;
-                                set.abort_all();
+                                self.drain_boot_set_only(set).await;
                                 return Err(err);
                             }
                             if let Err(err) = self.events.emit(
@@ -911,23 +941,17 @@ impl Orchestrator {
                             ) {
                                 let _ = pair.0.handle.stop().await;
                                 self.stop_booted(&booted).await;
-                                set.abort_all();
+                                self.drain_boot_set_only(set).await;
                                 return Err(err);
                             }
                             booted.push(pair);
                         }
                         Ok(Err(err)) => {
-                            for (rs, _) in &booted {
-                                let _ = rs.handle.stop().await;
-                            }
-                            set.abort_all();
+                            self.drain_and_stop_boot_set(set, &booted).await;
                             return Err(err);
                         }
                         Err(e) => {
-                            for (rs, _) in &booted {
-                                let _ = rs.handle.stop().await;
-                            }
-                            set.abort_all();
+                            self.drain_and_stop_boot_set(set, &booted).await;
                             return Err(OrchestratorError::ProbeFailed(format!(
                                 "boot task panicked: {e}"
                             )));
