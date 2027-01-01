@@ -75,14 +75,15 @@ Item {
                     visible: coverImg.status !== Image.Ready
                     sourceSize: Qt.size(120, 120)
                     source: {
-                        const c = "rgb(" + Math.round(Theme.text.r * 255) + "," + Math.round(Theme.text.g * 255) + "," + Math.round(Theme.text.b * 255) + ")"
-                        const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='none' stroke='" + c + "' stroke-width='2.2' stroke-linecap='round'>"
+                        const hex = function(v) { let h = Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16); return h.length < 2 ? "0" + h : h }
+                        const c = "#" + hex(Theme.text.r) + hex(Theme.text.g) + hex(Theme.text.b)
+                        const svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100' fill='none' stroke='" + c + "' stroke-width='2.2' stroke-linecap='round'>"
                             + "<rect x='2' y='2' width='96' height='96' rx='24'/>"
                             + "<line x1='2' y1='50' x2='98' y2='50'/>"
                             + "<line x1='50' y1='2' x2='50' y2='50'/>"
                             + "<line x1='12' y1='88' x2='88' y2='12'/>"
                             + "</svg>"
-                        return Qt.url("data:image/svg+xml;utf8," + encodeURIComponent(svg))
+                        return Qt.url("data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg))
                     }
                 }
 

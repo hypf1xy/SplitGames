@@ -15,9 +15,13 @@ Item {
     height: size
 
     function cssRgb(col) {
-        if (!col) return "rgba(0,0,0,1)"
-        const a = (typeof col.a === "number") ? col.a : 1
-        return "rgba(" + Math.round(col.r * 255) + "," + Math.round(col.g * 255) + "," + Math.round(col.b * 255) + "," + a + ")"
+        // Hex, not rgba(): QtSvg rejects rgba() in stroke/fill attributes.
+        if (!col) return "#000000"
+        const hex = function(v) {
+            let h = Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16)
+            return h.length < 2 ? "0" + h : h
+        }
+        return "#" + hex(col.r) + hex(col.g) + hex(col.b)
     }
 
     function iconBody(n, c, sw) {
@@ -78,15 +82,16 @@ Item {
         anchors.fill: parent
         smooth: true
         fillMode: Image.PreserveAspectFit
-        sourceSize: Qt.size(
-            Math.max(16, Math.ceil(icon.size * Screen.devicePixelRatio)),
-            Math.max(16, Math.ceil(icon.size * Screen.devicePixelRatio))
-        )
+        // Supersample: rasterize at 96px so downscaling to small sizes keeps AA crisp.
+        sourceSize: Qt.size(96, 96)
         source: {
             const c = icon.cssRgb(icon.strokeColor)
-            const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke-linecap='round' stroke-linejoin='round'>"
-                + icon.iconBody(icon.name, c, icon.strokeWidth) + "</svg>"
-            return Qt.url("data:image/svg+xml;utf8," + encodeURIComponent(svg))
+            // Small sizes get an effective stroke <1px (1.65 * size / 24), which
+            // anti-aliases into invisibility. Floor the effective stroke at ~1.6px.
+            const sw = Math.max(icon.strokeWidth, 1.6 * 24 / Math.max(8, icon.size))
+            const svg = "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke-linecap='round' stroke-linejoin='round'>"
+                + icon.iconBody(icon.name, c, sw) + "</svg>"
+            return Qt.url("data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg))
         }
     }
 }
