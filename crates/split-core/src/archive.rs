@@ -338,8 +338,9 @@ pub fn safe_extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), S
     }
 
     const ARCHIVE_MAX_ENTRIES: usize = 50_000;
-    const ARCHIVE_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-    const ARCHIVE_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    // Align fallback caps with the known 1 GiB / 4 GiB limits.
+    const ARCHIVE_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+    const ARCHIVE_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
     let is_tar_ext = low.ends_with(".tar.bz2")
         || low.ends_with(".tbz2")

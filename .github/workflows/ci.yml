@@ -36,13 +36,18 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
-        run: cargo clippy --locked -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-handler-spec -p split-trust -p split-sandbox -p split-orchestrator --all-targets -- -D warnings
+        run: cargo clippy --locked -p split-core -p split-cli -p split-backdrop -p split-tui -p split-net -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-handler-spec -p split-trust -p split-sandbox -p split-orchestrator -p split-probe -p split-import -p split-mcp --all-targets -- -D warnings
       - name: Test split-core
         run: cargo test --locked -p split-core --lib
       - name: Test split-net
         run: cargo test --locked -p split-net
-      - name: Test split-scan, split-net-shim, split-padfwd, split-rtc, split-backdrop, split-tui, split-handler-spec, split-trust, split-sandbox, split-orchestrator
-        run: cargo test --locked -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-backdrop -p split-tui -p split-handler-spec -p split-trust -p split-sandbox -p split-orchestrator
+      - name: Test split-scan, split-net-shim, split-padfwd, split-rtc, split-backdrop, split-tui, split-handler-spec, split-trust, split-sandbox, split-orchestrator, split-probe, split-import, split-mcp, split-cli
+        run: cargo test --locked -p split-scan -p split-net-shim -p split-padfwd -p split-rtc -p split-backdrop -p split-tui -p split-handler-spec -p split-trust -p split-sandbox -p split-orchestrator -p split-probe -p split-import -p split-mcp -p split-cli
+      # Parity with scripts/check.sh: wasm-hooks feature must be tested.
+      - name: Clippy split-wasm-host (wasm-hooks feature)
+        run: cargo clippy --locked -p split-wasm-host --features wasm-hooks --all-targets --message-format=short -- -D warnings
+      - name: Test split-wasm-host (wasm-hooks feature)
+        run: cargo test --locked -p split-wasm-host --features wasm-hooks
       # P3-04: Sigstore Bundle v0.3 verification (split-trust `sigstore` feature, offline).
       - name: Clippy split-trust (sigstore feature)
         run: cargo clippy --locked -p split-trust --features sigstore --all-targets --message-format=short -- -D warnings

@@ -15,7 +15,9 @@ Item {
     height: size
 
     function cssRgb(col) {
-        return "rgb(" + Math.round(col.r * 255) + "," + Math.round(col.g * 255) + "," + Math.round(col.b * 255) + ")"
+        if (!col) return "rgba(0,0,0,1)"
+        const a = (typeof col.a === "number") ? col.a : 1
+        return "rgba(" + Math.round(col.r * 255) + "," + Math.round(col.g * 255) + "," + Math.round(col.b * 255) + "," + a + ")"
     }
 
     function iconBody(n, c, sw) {

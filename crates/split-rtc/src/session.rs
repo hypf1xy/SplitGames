@@ -21,6 +21,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const MAX_PAIRING_ATTEMPTS: u8 = 3;
 pub const MAX_PIN_LEN: usize = 32;
+/// Session invite token: 24 random bytes -> 32 base64url chars (decoupled
+/// from the PIN length bound).
+pub const SESSION_TOKEN_BYTES: usize = 24;
+pub const SESSION_TOKEN_LEN: usize = 32;
 pub const MAX_REMOTE_INPUT_JSON_BYTES: usize = 4096;
 pub const MAX_KEY_CODE_LEN: usize = 32;
 const ALLOWED_FORMATS: &[&str] = &["BGRx", "BGRA", "RGBx", "RGBA", "NV12", "I420"];
@@ -83,7 +87,14 @@ impl RtcSessionConfig {
                 }
             })
             .collect();
-        let audio_monitor_source = format!("split_{cleaned}_p{slot_id}.monitor");
+        // Disambiguate sanitization collisions (e.g. `a-b` vs `a_b`) with a
+        // deterministic slug hash suffix.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(slug, &mut hasher);
+        let audio_monitor_source = format!(
+            "split_{cleaned}_h{:08x}_p{slot_id}.monitor",
+            std::hash::Hasher::finish(&hasher)
+        );
         validate_media_target(&video_node)?;
         validate_media_target(&audio_monitor_source)?;
         Ok(Self {
@@ -214,7 +225,7 @@ pub struct SessionToken {
 
 impl SessionToken {
     pub fn generate() -> Result<Self, RtcError> {
-        let mut buf = Zeroizing::new([0u8; 24]);
+        let mut buf = Zeroizing::new([0u8; SESSION_TOKEN_BYTES]);
         File::open("/dev/urandom")?.read_exact(&mut *buf)?;
         const ALPHA: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -370,7 +381,7 @@ impl PairingState {
 
 /// JSON message schema exchanged over the browser WebRTC DataChannel.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RemoteInputMsg {
     GamepadButton { index: u8, pressed: bool },
     GamepadAxis { index: u8, value: f32 },
@@ -465,7 +476,7 @@ impl RemoteInputMsg {
             let msg = err.to_string();
             if let Some(key) = msg.strip_prefix("DUP_KEY:") {
                 return Err(RtcError::DuplicateJsonKey(
-                    key.split(" at line ").next().unwrap_or(key).to_owned(),
+                    key.to_owned(),
                 ));
             }
             return Err(RtcError::Json(msg));
@@ -499,7 +510,10 @@ mod tests {
             )
         );
         assert!(pipe.contains(&"vah264enc".to_owned()));
-        assert!(pipe.contains(&"device=split_dead_island_2_p2.monitor".to_owned()));
+        assert!(
+            pipe.iter().any(|a| a.starts_with("device=split_dead_island_2_h") && a.ends_with("_p2.monitor")),
+            "audio monitor source missing: {pipe:?}"
+        );
 
         let sw_cfg = RtcSessionConfig {
             use_vaapi: false,

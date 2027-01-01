@@ -1252,7 +1252,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3178,7 +3178,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3611,7 +3611,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.101.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3678,7 +3678,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4227,7 +4227,7 @@ dependencies = [
 
 [[package]]
 name = "split-backdrop"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "nix 0.32.0",
  "smithay-client-toolkit",
@@ -4236,7 +4236,7 @@ dependencies = [
 
 [[package]]
 name = "split-cli"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "serde_json",
  "split-core",
@@ -4248,7 +4248,7 @@ dependencies = [
 
 [[package]]
 name = "split-core"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "crc32fast",
  "evdev",
@@ -4279,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "split-gui"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -4298,7 +4298,7 @@ dependencies = [
 
 [[package]]
 name = "split-handler-spec"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "regex",
  "schemars",
@@ -4312,7 +4312,7 @@ dependencies = [
 
 [[package]]
 name = "split-import"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "libc",
  "oxc_allocator",
@@ -4331,8 +4331,9 @@ dependencies = [
 
 [[package]]
 name = "split-mcp"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
+ "libc",
  "rmcp",
  "schemars",
  "serde",
@@ -4349,7 +4350,7 @@ dependencies = [
 
 [[package]]
 name = "split-net"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "libc",
  "nix 0.32.0",
@@ -4359,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "split-net-shim"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "libc",
  "rustix",
@@ -4370,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "split-orchestrator"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "libc",
  "regex",
@@ -4385,14 +4386,14 @@ dependencies = [
 
 [[package]]
 name = "split-padfwd"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "split-probe"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "goblin",
  "libc",
@@ -4408,7 +4409,7 @@ dependencies = [
 
 [[package]]
 name = "split-rtc"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4420,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "split-sandbox"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "landlock",
  "libc",
@@ -4435,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "split-scan"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "goblin",
  "serde",
@@ -4446,7 +4447,7 @@ dependencies = [
 
 [[package]]
 name = "split-trust"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -4464,13 +4465,14 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "toml",
+ "url",
  "zeroize",
  "zstd",
 ]
 
 [[package]]
 name = "split-tui"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -4480,7 +4482,7 @@ dependencies = [
 
 [[package]]
 name = "split-wasm-host"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "futures",
  "serde",
@@ -4666,10 +4668,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5913,7 +5915,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6201,9 +6203,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.11.1"
+version = "6.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f5d46d7b6e3404f3c333cd18f628991141ba5eb5af92f66fd4f358f2135ffca"
+checksum = "fd203c4e2f4b1ab4d0f23aa334d6efccbddb6d2b749602c57cf8a851a8fdc28f"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -6228,9 +6230,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.11.1"
+version = "6.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "681247bdd0bae41f81cf1de7e53b4560b9d561fc9e40864ddab890b4f2cf1ba4"
+checksum = "bb4adef236520c0d218d9fa3bb383b48298a1b7e4985adca4c1645abf30065c5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6240,9 +6242,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.2.2"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5b2310dfa134c532b09cb7449ff9ffa9eae99b4bbfb405dc65d8a9e1dce0e9b"
+checksum = "3cdf7a966acbc1cdf6692f6c11bab4d3a014a0048f5c7bdd35cfe31a2be7c7b4"
 dependencies = [
  "proc-macro2",
  "quote",

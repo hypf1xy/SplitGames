@@ -43,6 +43,10 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], mode: u32) -> Result<(), Ato
         .set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
+    // fsync the parent directory so the rename itself is durable.
+    if let Ok(dir_file) = fs::File::open(parent) {
+        let _ = dir_file.sync_all();
+    }
     Ok(())
 }
 
@@ -86,7 +90,7 @@ pub fn save_game_json<T: Serialize>(
         other => other,
     };
 
-    atomic_write_json(&target, &cleaned, 0o644)?;
+    atomic_write_json(&target, &cleaned, 0o600)?;
     Ok(backup_created)
 }
 

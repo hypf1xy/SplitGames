@@ -5,7 +5,7 @@ import io.splitgames.ui
 T.CheckBox {
     id: control
     property string tipText: ""
-    implicitWidth: contentItem.implicitWidth + indicator.width + spacing + leftPadding + rightPadding
+    implicitWidth: contentItem.implicitWidth + leftPadding + rightPadding
     implicitHeight: Math.max(26, contentItem.implicitHeight)
     spacing: 8
     hoverEnabled: true
@@ -38,5 +38,5 @@ T.CheckBox {
         leftPadding: control.indicator.width + control.spacing
         elide: Text.ElideRight
     }
-    SgToolTip { visible: control.tipText.length > 0 && control.hovered; text: control.tipText }
+    SgToolTip { visible: control.tipText.length > 0 && (control.hovered || control.visualFocus); text: control.tipText }
 }

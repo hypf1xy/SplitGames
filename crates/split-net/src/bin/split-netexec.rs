@@ -324,8 +324,11 @@ fn read_env_json(
 ) -> Result<(BTreeMap<OsString, OsString>, Option<i32>), String> {
     let fd = open_nofollow_readonly(path, libc::O_NONBLOCK)?;
     let st = fstat_fd(&fd)?;
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != expected_uid {
-        return Err("env file must be a regular file owned by caller".to_owned());
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_uid != expected_uid
+        || (st.st_mode & 0o022) != 0
+    {
+        return Err("env file must be a regular file owned by caller and not group/world-writable".to_owned());
     }
     if st.st_size < 0 || (st.st_size as u64) > MAX_ENV_BYTES {
         let _ = std::fs::remove_file(path);

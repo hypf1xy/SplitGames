@@ -1708,12 +1708,19 @@ impl qobject::SplitApp {
 
     pub fn open_path(self: Pin<&mut Self>, path: &QString) {
         let p = path.to_string();
-        if Path::new(&p).exists() {
-            let _ = qobject::sg_open_local_path(path);
-        } else {
-            let m = format!("Not found: {p}");
-            self.set_status_message(QString::from(m.as_str()));
+        let Some(paths) = self.rust().paths.clone() else {
+            self.set_status_message(QString::from("Paths unavailable."));
+            return;
+        };
+        let Ok(canon) = fs::canonicalize(&p) else {
+            self.set_status_message(QString::from(format!("Not found: {p}").as_str()));
+            return;
+        };
+        if !is_openable_path(&paths, &self.rust().games, &canon) {
+            self.set_status_message(QString::from("Refusing to open path outside allowed roots."));
+            return;
         }
+        let _ = qobject::sg_open_local_path(&QString::from(canon.to_string_lossy().as_ref()));
     }
 
     pub fn save_state(mut self: Pin<&mut Self>, width: i32, height: i32, log_open: bool) {
@@ -2365,13 +2372,34 @@ impl qobject::SplitApp {
         if !rp.starts_with(&br) || rp == br {
             return QString::from("Path outside handlers directory.");
         }
-        let res = if rp.is_dir() {
-            fs::remove_dir_all(&rp)
-        } else {
-            fs::remove_file(&rp)
+        if rp.is_dir() {
+            return QString::from("Refusing to delete directory.");
+        }
+        let Some(fname) = rp.file_name() else {
+            return QString::from("Invalid path.");
         };
-        if let Err(e) = res {
-            return QString::from(e.to_string().as_str());
+        if rp.parent() != Some(&br) {
+            return QString::from("Path outside handlers directory.");
+        }
+        // Anchor deletion to a dirfd opened with O_NOFOLLOW on handlers_dir.
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir_file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
+            .open(&br)
+        {
+            Ok(f) => f,
+            Err(e) => return QString::from(e.to_string().as_str()),
+        };
+        let dir_fd = std::os::fd::AsRawFd::as_raw_fd(&dir_file);
+        let cstr = match std::ffi::CString::new(fname.as_encoded_bytes()) {
+            Ok(c) => c,
+            Err(_) => return QString::from("Invalid file name."),
+        };
+        // SAFETY: dir_fd is a live dirfd; cstr is valid.
+        let rc = unsafe { nix::libc::unlinkat(dir_fd, cstr.as_ptr(), 0) };
+        if rc != 0 {
+            return QString::from(std::io::Error::last_os_error().to_string().as_str());
         }
         self.as_mut().refresh_manager_data();
         QString::default()
@@ -3248,6 +3276,15 @@ fn find_wallpaper_url(dir: &Path) -> String {
 }
 
 fn remove_old_wallpapers(dir: &Path, keep: Option<&Path>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(dir_file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
+        .open(dir)
+    else {
+        return;
+    };
+    let dir_fd = std::os::fd::AsRawFd::as_raw_fd(&dir_file);
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -3257,10 +3294,28 @@ fn remove_old_wallpapers(dir: &Path, keep: Option<&Path>) {
         if is_wallpaper_name(&name)
             && keep != Some(p.as_path())
             && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+            && let Ok(cstr) = std::ffi::CString::new(name.as_bytes())
         {
-            let _ = fs::remove_file(p);
+            // SAFETY: dir_fd is a live dirfd; cstr is valid.
+            let _ = unsafe { nix::libc::unlinkat(dir_fd, cstr.as_ptr(), 0) };
         }
     }
+}
+
+fn is_openable_path(paths: &SplitPaths, games: &[(String, GameConfig)], canon: &Path) -> bool {
+    if let Ok(root) = fs::canonicalize(paths.split_root()) && canon.starts_with(&root) {
+        return true;
+    }
+    for (_, cfg) in games {
+        if let Some(gr) = &cfg.gameroot
+            && let Ok(root) = fs::canonicalize(gr)
+            && canon.starts_with(&root)
+        {
+            return true;
+        }
+    }
+    let ext = canon.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    matches!(ext.as_deref(), Some("json" | "ini" | "txt" | "log" | "png" | "jpg" | "jpeg" | "webp" | "svg"))
 }
 
 pub fn set_app_icon() {

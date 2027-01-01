@@ -36,9 +36,14 @@ impl LobbyState {
             (self, next),
             (Self::Idle, Self::HostReady)
                 | (Self::HostReady, Self::Joining)
+                | (Self::HostReady, Self::Verified)
                 | (Self::HostReady, Self::Failed)
+                | (Self::Joining, Self::Joining)
                 | (Self::Joining, Self::Verified)
                 | (Self::Joining, Self::Failed)
+                | (Self::Verified, Self::Failed)
+                | (Self::Failed, Self::Idle)
+                | (Self::Failed, Self::HostReady)
                 | (Self::Idle, Self::Failed)
         )
     }
@@ -56,12 +61,13 @@ pub trait LobbyJoiner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), OrchestratorError>> + Send + 'a>>;
 }
 
-/// Counts peers currently discovered by the host seat (e.g. UDP discovery).
+/// Returns verified peer seat IDs discovered by the host seat (e.g. UDP
+/// discovery). Must not include `host_seat` and must be duplicate-free.
 pub trait PeerDiscovery: Send + Sync {
     fn discovered_peers<'a>(
         &'a self,
         host_seat: u8,
-    ) -> Pin<Box<dyn Future<Output = Result<u8, OrchestratorError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, OrchestratorError>> + Send + 'a>>;
 }
 
 #[cfg(test)]
@@ -73,6 +79,11 @@ mod tests {
         assert!(LobbyState::Idle.can_transition_to(LobbyState::HostReady));
         assert!(LobbyState::HostReady.can_transition_to(LobbyState::Joining));
         assert!(LobbyState::Joining.can_transition_to(LobbyState::Verified));
+        assert!(LobbyState::Verified.can_transition_to(LobbyState::Failed));
+        assert!(LobbyState::Failed.can_transition_to(LobbyState::Idle));
+        assert!(LobbyState::Failed.can_transition_to(LobbyState::HostReady));
+        assert!(LobbyState::HostReady.can_transition_to(LobbyState::Verified));
+        assert!(LobbyState::Joining.can_transition_to(LobbyState::Joining));
         assert!(LobbyState::Joining.can_transition_to(LobbyState::Failed));
         assert!(!LobbyState::Idle.can_transition_to(LobbyState::Verified));
         assert!(!LobbyState::Verified.can_transition_to(LobbyState::Joining));

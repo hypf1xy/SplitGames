@@ -25,7 +25,14 @@ void sg_copy_to_clipboard(const QString& text) {
 }
 
 bool sg_open_local_path(const QString& path) {
-    return QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    if (path.isEmpty() || path.contains(QChar(0))) {
+        return false;
+    }
+    QUrl url = QUrl::fromLocalFile(path);
+    if (!url.isLocalFile()) {
+        return false;
+    }
+    return QDesktopServices::openUrl(url);
 }
 
 void sg_set_app_icon() {

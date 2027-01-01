@@ -115,8 +115,8 @@ Item {
         cbExpWl.checked = !!d.default_expose_wayland
         cbIsoDev.checked = !!d.default_isolate_dev
 
-        spWinW.value = Math.min(7680, Math.max(1020, parseInt(d.width ?? 1280) || 1280))
-        spWinH.value = Math.min(4320, Math.max(660, parseInt(d.height ?? 820) || 820))
+        spWinW.value = Math.min(7680, Math.max(760, parseInt(d.width ?? 1280) || 1280))
+        spWinH.value = Math.min(4320, Math.max(520, parseInt(d.height ?? 820) || 820))
         chosenTheme = mapLegacyTheme(d.ui_theme)
         Theme.themeId = chosenTheme
         edRecipeUrl.text = String(d.recipe_index_url || "")
@@ -178,6 +178,9 @@ Item {
 
     function hasUnsavedChanges() { return loadedSnap.length > 0 && JSON.stringify(collectObj()) !== loadedSnap }
     function saveCurrent() {
+        if (gEnvModel.count > 64) { showMsg(I18n.t("common.error"), I18n.tr("Too many default environment variables (max 64).", "Çok fazla varsayılan ortam değişkeni (en fazla 64).")); return }
+        for (let r = 0; r < gEnvModel.count; r++) { const k = String(gEnvModel.get(r).envKey || "").trim(); if (k && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) { showMsg(I18n.t("common.error"), I18n.tr("Invalid environment key: ", "Geçersiz ortam anahtarı: ") + k); return } }
+        if (edRecipeUrl.text.trim() && !edRecipeUrl.text.trim().toLowerCase().startsWith("https://")) { showMsg(I18n.t("common.error"), I18n.tr("Recipe index URL must start with https://.", "Tarif indeks URL'si https:// ile başlamalıdır.")); return }
         const err = st.backend.saveGlobalSettings(JSON.stringify(collectObj()))
         if (err && err.length > 0) { showMsg(I18n.t("common.error"), err); return }
         loadedSnap = JSON.stringify(collectObj())
@@ -620,9 +623,9 @@ Item {
                                 SgSettingRow {
                                     label: I18n.tr("Legacy Window Size", "Varsayılan Pencere Boyutu")
                                     helpText: I18n.tr("Normal window size saved in legacy ui.json.", "Pencere modunda ui.json içine yazılan boyut.")
-                                    SgSpinBox { id: spWinW; from: 1020; to: 7680; editable: true }
+                                    SgSpinBox { id: spWinW; from: 760; to: 7680; editable: true }
                                     Text { text: "×"; color: Theme.textMuted }
-                                    SgSpinBox { id: spWinH; from: 660; to: 4320; editable: true }
+                                    SgSpinBox { id: spWinH; from: 520; to: 4320; editable: true }
                                 }
                                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
                                 SgSettingRow { label: I18n.tr("Backups to Keep", "Tutulacak Yedek"); helpKey: "prune_backups_keep"; SgSpinBox { id: spPrune; from: 0; to: 50 } }

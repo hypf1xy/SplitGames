@@ -7,13 +7,14 @@ import io.splitgames.ui
 Item {
     id: sysPage
     required property var backend
-    required property var pal
     required property var rootWin
 
     readonly property int gridCols: width >= 920 ? 3 : (width >= 580 ? 2 : 1)
     readonly property var sys: {
-        try { return JSON.parse(sysPage.backend.sysJson || "{}") }
-        catch (e) { return {} }
+        try {
+            const v = JSON.parse(sysPage.backend.sysJson || "{}")
+            return (v && typeof v === "object") ? v : {}
+        } catch (e) { return {} }
     }
 
     function compCard(lbl, val, isOpt, tip) {
@@ -127,8 +128,8 @@ Item {
                         subtitle: I18n.tr("For safety, the GUI never runs sudo silently. Privileged commands are copy-only.", "Güvenlik nedeniyle arayüz sessizce sudo çalıştırmaz. Yetkili komutlar yalnızca kopyalanır.")
                         Flow {
                             Layout.fillWidth: true; spacing: 8
-                            SgButton { text: "split-update"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("split-update", ["split-update"]) } }
-                            SgButton { variant: "danger"; iconName: "stop"; text: I18n.tr("Stop All Sessions", "Tümünü Durdur"); onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.stopAll(false) } }
+                            SgButton { text: "split-doctor"; onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("split-doctor", ["split-doctor"]) } }
+                            SgButton { variant: "danger"; iconName: "stop"; text: I18n.tr("Stop All Sessions", "Tümünü Durdur"); onClicked: stopAllConfirm.open() }
                             SgButton { iconName: "folder"; text: I18n.tr("Data Folder", "Veri Klasörü"); onClicked: sysPage.backend.openFolder("base") }
                             SgButton { iconName: "folder"; text: I18n.tr("Log Folder", "Kayıt Klasörü"); onClicked: sysPage.backend.openFolder("run") }
                             SgButton { text: I18n.tr("Check Deps", "Bağımlılıklar"); onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("Check Deps", ["split-deps", "--check"]) } }
@@ -136,8 +137,8 @@ Item {
                             SgButton { text: I18n.tr("Restore Panels", "Panelleri Geri Getir"); onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("Restore Panels", ["split-tile", "--restore-panels"]) } }
                             SgButton { text: I18n.tr("Unload Script", "Betiği Kaldır"); onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("Unload Script", ["split-tile", "--unload"]) } }
                             SgButton { text: I18n.tr("Cleanup Audio", "Sesleri Temizle"); onClicked: { sysPage.rootWin.openGuiLog(); sysPage.backend.runToolAction("Cleanup Audio", ["split-audio", "--cleanup"]) } }
-                            SgButton { iconName: "copy"; text: "split-tui"; onClicked: sysPage.backend.copyText("split-tui", "Copied: split-tui") }
-                            SgButton { iconName: "copy"; text: "split-upgrade --net"; onClicked: sysPage.backend.copyText("split-upgrade --net", "Copied: split-upgrade --net") }
+                            SgButton { iconName: "copy"; text: "split-tui"; onClicked: sysPage.backend.copyText("split-tui", I18n.tr("Copied: split-tui", "Kopyalandı: split-tui")) }
+                            SgButton { iconName: "copy"; text: "split-upgrade --net"; onClicked: sysPage.backend.copyText("split-upgrade --net", I18n.tr("Copied: split-upgrade --net", "Kopyalandı: split-upgrade --net")) }
                         }
                     }
 
@@ -157,11 +158,27 @@ Item {
                         Flow {
                             Layout.fillWidth: true; spacing: 8
                             SgButton { iconName: "refresh"; text: I18n.tr("Refresh Stats", "Sayaçları Yenile"); onClicked: sysPage.backend.refreshRelayStats() }
-                            SgButton { iconName: "copy"; text: I18n.tr("Copy SIGUSR1 Command", "SIGUSR1 Komutu Kopyala"); onClicked: sysPage.backend.copyText("sudo systemctl kill -s SIGUSR1 split-lan-relay.service && sleep 0.3 && journalctl -u split-lan-relay.service -n 5 --no-pager", "Copied: SIGUSR1 command") }
+                            SgButton { iconName: "copy"; text: I18n.tr("Copy SIGUSR1 Command", "SIGUSR1 Komutu Kopyala"); onClicked: sysPage.backend.copyText("sudo systemctl kill -s SIGUSR1 split-lan-relay.service && sleep 0.3 && journalctl -u split-lan-relay.service -n 5 --no-pager", I18n.tr("Copied: SIGUSR1 command", "Kopyalandı: SIGUSR1 komutu")) }
                         }
                     }
                 }
             }
         }
+    }
+
+    Basic.Dialog {
+        id: stopAllConfirm
+        modal: true
+        anchors.centerIn: parent
+        implicitWidth: 420
+        width: Math.min(420, sysPage.width - 40)
+        standardButtons: Basic.Dialog.Ok | Basic.Dialog.Cancel
+        title: I18n.tr("Stop All Sessions?", "Tüm Oturumları Durdur?")
+        onAccepted: { sysPage.rootWin.openGuiLog(); sysPage.backend.stopAll(false) }
+        contentItem: ColumnLayout {
+            spacing: 8
+            Text { Layout.fillWidth: true; text: I18n.tr("Stop all running sessions?", "Tüm çalışan oturumlar durdurulsun mu?"); color: Theme.text; font.pixelSize: Theme.fontSm; wrapMode: Text.WordWrap }
+        }
+        background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
     }
 }

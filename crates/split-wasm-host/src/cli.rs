@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! `split-wasm-host <plugin.wasm> --hook <name> [--recipe <recipe.toml>]
-//! [--recipe-lock <recipe.lock>] [--allow-unsigned] [--alias name=path]
+//! [--recipe-lock <recipe.lock>] [--alias name=path]
 //! [--allow-read alias] [--allow-write alias] [--allow-patch-ast]
 //! [--allow-patch-aob] [--allow-ui-prompt] [--seat N] [--fuel N] [--json]`
+//! `--allow-unsigned` is deliberately not accepted by the release CLI
+//! (test-only bypass via `HostOptions` in unit tests only).
 //! Runs one hook in a fuel/memory-limited component host. Never launches a game.
 
 use std::collections::BTreeMap;
@@ -19,7 +21,7 @@ use crate::policy::Policy;
 
 pub fn print_usage() {
     println!(
-        "Usage:\n  split-wasm-host <plugin.wasm> --hook <before-launch|on-ready|on-seat-resized|on-teardown> [--recipe <recipe.toml>] [--recipe-lock <recipe.lock>] [--allow-unsigned] [--alias name=path] [--allow-read alias] [--allow-write alias] [--allow-patch-ast] [--allow-patch-aob] [--allow-ui-prompt] [--seat N] [--fuel N] [--json]\n  Default: signed-only (recipe.lock SHA-256) and capabilities.allow_wasm_plugin must be true."
+        "Usage:\n  split-wasm-host <plugin.wasm> --hook <before-launch|on-ready|on-seat-resized|on-teardown> [--recipe <recipe.toml>] [--recipe-lock <recipe.lock>] [--alias name=path] [--allow-read alias] [--allow-write alias] [--allow-patch-ast] [--allow-patch-aob] [--allow-ui-prompt] [--seat N] [--fuel N] [--json]\n  Default: signed-only (recipe.lock SHA-256) and capabilities.allow_wasm_plugin must be true. --allow-unsigned is rejected (test-only bypass)."
     );
 }
 
@@ -50,7 +52,6 @@ pub fn cli_main(args: &[String]) -> i32 {
     let mut hook: Option<HookKind> = None;
     let mut recipe: Option<String> = None;
     let mut recipe_lock: Option<String> = None;
-    let mut allow_unsigned = false;
     let mut alias_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut extra_read: Vec<String> = Vec::new();
     let mut extra_write: Vec<String> = Vec::new();
@@ -77,7 +78,10 @@ pub fn cli_main(args: &[String]) -> i32 {
             }
             "--recipe" => { let Some(v) = args.get(i + 1) else { return 2 }; recipe = Some(v.clone()); i += 2; }
             "--recipe-lock" => { let Some(v) = args.get(i + 1) else { return 2 }; recipe_lock = Some(v.clone()); i += 2; }
-            "--allow-unsigned" => { allow_unsigned = true; i += 1; }
+            "--allow-unsigned" => {
+                eprintln!("ERROR: --allow-unsigned is not supported by the release CLI (signed-only)");
+                return 2;
+            }
             "--allow-patch-ast" => { allow_patch_ast = true; i += 1; }
             "--allow-patch-aob" => { allow_patch_aob = true; i += 1; }
             "--allow-ui-prompt" => { allow_ui_prompt = true; i += 1; }
@@ -169,8 +173,10 @@ pub fn cli_main(args: &[String]) -> i32 {
             .filter(|(k, _)| policy.allow_write(k))
             .map(|(_, v)| v.clone())
             .collect();
+        // Fail-closed: HardRequirement landlock + mandatory seccomp.
+        // Any preparation failure aborts before the hook runs.
         let profile = split_sandbox::LandlockProfile::for_slot(
-            split_sandbox::LandlockStrategy::BestEffort,
+            split_sandbox::LandlockStrategy::HardRequirement,
             ro,
             rw,
             [],
@@ -179,14 +185,25 @@ pub fn cli_main(args: &[String]) -> i32 {
             eprintln!("ERROR: landlock: {e}");
             return 1;
         }
-        if let Ok(arch) = split_sandbox::current_target_arch()
-            && let Ok(program) = split_sandbox::build_seccomp_filter(
-                split_sandbox::SeccompProfileKind::StrictWorker,
-                arch,
-                &[],
-            )
-            && let Err(e) = split_sandbox::apply_seccomp_filter_all_threads(&program)
-        {
+        let arch = match split_sandbox::current_target_arch() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("ERROR: seccomp arch: {e}");
+                return 1;
+            }
+        };
+        let program = match split_sandbox::build_seccomp_filter(
+            split_sandbox::SeccompProfileKind::StrictWorker,
+            arch,
+            &[],
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ERROR: seccomp build: {e}");
+                return 1;
+            }
+        };
+        if let Err(e) = split_sandbox::apply_seccomp_filter_all_threads(&program) {
             eprintln!("ERROR: seccomp: {e}");
             return 1;
         }
@@ -200,7 +217,7 @@ pub fn cli_main(args: &[String]) -> i32 {
         alias_roots,
         peer_ips: vec![],
         recipe_lock: recipe_lock.map(PathBuf::from),
-        allow_unsigned,
+        allow_unsigned: false,
         fuel_override: fuel,
     });
     match result {

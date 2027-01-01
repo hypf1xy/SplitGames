@@ -50,7 +50,7 @@ sha256sum -c SHA256SUMS
 chmod +x SplitGames-<tag>-x86_64.AppImage
 ```
 
-The AppImage is built on Ubuntu 26.04 (glibc 2.43) with Qt 6 (`QtQuick.Controls.Basic`, without Kirigami) and a static runtime, so it does not require `libfuse2`. It works on CachyOS, Arch, Fedora, Ubuntu 26.04+, Debian Testing, and current SteamOS. On older distributions with glibc below 2.43, build from source instead.
+The AppImage is built on Ubuntu 26.04 (glibc 2.43) with Qt 6 (`QtQuick.Controls.Basic`, without Kirigami) and a static runtime, so it does not require `libfuse2`. It requires glibc ≥ 2.43: Fedora 44+, SteamOS 3.9+, Ubuntu 26.04+, Debian Testing (forky), and current Arch/CachyOS. It does **not** run on Ubuntu 24.04 (glibc 2.39), Debian 13 stable (glibc 2.41), Fedora ≤ 43, or SteamOS 3.8 (glibc 2.41) — build from source on those instead.
 
 ```bash
 ./SplitGames-<tag>-x86_64.AppImage            # Normal window mode (default; F11 or header button toggles Big Picture)
@@ -60,7 +60,7 @@ The AppImage is built on Ubuntu 26.04 (glibc 2.43) with Qt 6 (`QtQuick.Controls.
 ./SplitGames-<tag>-x86_64.AppImage --extract-net ./splitgames-net
 ```
 
-Root helpers cannot run from a user-mounted AppImage. `--extract-net` copies `split-netexec`, `split-lan-relay`, and `system/` into a local directory so you can review and install them with `sudo`. See [Optional: virtual LAN (netns)](#optional-virtual-lan-netns).
+Root helpers cannot run from a user-mounted AppImage. `--extract-net` copies all four helpers (`split-netexec`, `split-lan-relay`, `split-net-setup`, `split-net-diag`) plus the `system/` tree into a local directory so you can review and install them with `sudo`. See [Optional: virtual LAN (netns)](#optional-virtual-lan-netns).
 
 ### 2. Prebuilt tarball and `install.sh`
 
@@ -89,10 +89,10 @@ Tested on CachyOS (Arch-based) with KDE Plasma 6.8.4 Wayland and Qt 6.12.1.
 
 ```bash
 sudo pacman -S gamescope bubblewrap fuse-overlayfs umu-launcher lutris iproute2 iptables \
-  rust qt6-base qt6-declarative qt6-svg pkgconf libxkbcommon wayland
+  rust qt6-base qt6-declarative qt6-svg qt6-tools pkgconf libxkbcommon wayland cmake gcc make ninja
 ```
 
-You can use `rust` or `rustup` (`rustup default stable`, plus `clippy` if you run `split-update`). The Qt 6 packages are only needed for `split-gui`. Install `kdialog` or `zenity` if you want native Plasma or GTK file dialogs. For optional PipeWire capture and VA-API encoding in `split-remote`, install `gst-plugins-good`, `gst-plugin-pipewire`, and `gst-plugin-va` (or `ffmpeg` for `x11grab` fallback).
+You can use `rust` or `rustup` (`rustup default stable`, plus `clippy` for `scripts/split-update`, a development-only check script — not an installed multicall command; game refreshes use `split-upgrade`). The Qt 6 packages and the C++ toolchain (`cmake`, `gcc`, `make`/`ninja`) are only needed for `split-gui` (CXX-Qt). Install `kdialog` or `zenity` if you want native Plasma or GTK file dialogs. For optional PipeWire capture and VA-API encoding in `split-remote`, install `gst-plugins-good`, `gst-plugin-pipewire`, and `gst-plugin-va` (or `ffmpeg` for `x11grab` fallback).
 
 ```bash
 git clone https://github.com/hypf1xy/SplitGames.git
@@ -116,7 +116,14 @@ for name in split-add split-audio split-backup split-chord split-deps split-doct
 done
 
 install -m 644 desktop/split-gui.desktop desktop/split-stop.desktop ~/.local/share/applications/
+mkdir -p ~/.local/share/icons/hicolor/scalable/apps
+install -m 644 assets/icons/split-gui.svg ~/.local/share/icons/hicolor/scalable/apps/splitgames.svg 2>/dev/null || true
 update-desktop-database ~/.local/share/applications
+
+# Optional root helpers (split-netexec, split-lan-relay, split-net-setup,
+# split-net-diag) are not installed by the snippet above; use the
+# repo's install.sh instead:
+#   ./install.sh --with-net   # installs the 4 helpers via sudo
 ```
 
 Make sure `~/.local/bin` is in `PATH`. If you install manually instead of running `install.sh`, add the desktop icons too:

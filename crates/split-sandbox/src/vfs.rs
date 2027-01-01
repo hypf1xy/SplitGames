@@ -257,7 +257,11 @@ impl VfsSpec6Layer {
 pub fn parse_semver_triplet(raw: &str) -> Option<(u32, u32, u32)> {
     let token = raw
         .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .find(|s| s.contains('.') && s.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+        .find(|s| {
+            let parts: Vec<&str> = s.split('.').collect();
+            (parts.len() == 2 || parts.len() == 3)
+                && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })?;
     let mut parts = token.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next()?.parse::<u32>().ok()?;
@@ -350,12 +354,8 @@ pub fn probe_fuse_overlayfs_version(bin: &Path) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let (maj, min, pat) = parse_semver_triplet(&combined)?;
+    // Parse stdout only: stderr may contain dates/noise that would shadow the version.
+    let (maj, min, pat) = parse_semver_triplet(&String::from_utf8_lossy(&out.stdout))?;
     Some(format!("{maj}.{min}.{pat}"))
 }
 
@@ -480,6 +480,19 @@ pub struct VfsMountSession {
     keep_slot_dir: bool,
 }
 
+/// Reads child stderr on a helper thread with a 4 KiB cap and 200 ms wait,
+/// so a grandchild holding the pipe open cannot block teardown indefinitely.
+fn read_stderr_bounded(se: std::process::ChildStderr) -> String {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = se.take(4096).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    String::from_utf8_lossy(&rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default()).into_owned()
+}
+
 impl VfsMountSession {
     /// Creates an isolated 0700 staging workspace guarded by `std::mem::DropGuard`.
     ///
@@ -579,10 +592,10 @@ impl VfsMountSession {
         let mut mounted = false;
         for _ in 0..40 {
             if let Ok(Some(status)) = child_guard.try_wait() {
-                let mut stderr_txt = String::new();
-                if let Some(mut se) = child_guard.stderr.take() {
-                    let _ = se.read_to_string(&mut stderr_txt);
-                }
+                let stderr_txt = match child_guard.stderr.take() {
+                    Some(se) => read_stderr_bounded(se),
+                    None => String::new(),
+                };
                 return Err(SandboxError::Vfs(format!(
                     "fuse-overlayfs exited early ({status}): {}",
                     stderr_txt.trim()
@@ -599,10 +612,10 @@ impl VfsMountSession {
             thread::sleep(Duration::from_millis(25));
         }
         if !mounted {
-            let mut stderr_txt = String::new();
-            if let Some(mut se) = child_guard.stderr.take() {
-                let _ = se.read_to_string(&mut stderr_txt);
-            }
+            let stderr_txt = match child_guard.stderr.take() {
+                Some(se) => read_stderr_bounded(se),
+                None => String::new(),
+            };
             return Err(SandboxError::Vfs(format!(
                 "fuse-overlayfs did not mount onto {} in time: {}",
                 merged_dir.display(),
@@ -638,15 +651,22 @@ impl VfsMountSession {
     }
 
     fn cleanup_inner(&mut self) {
+        let mut all_unmounted = true;
         while let Some(mp) = self.mounted_paths.pop() {
-            let _ = unmount(&mp, UnmountFlags::DETACH | UnmountFlags::FORCE);
+            if unmount(&mp, UnmountFlags::DETACH | UnmountFlags::FORCE).is_err() {
+                all_unmounted = false;
+            }
         }
         if let Some(mut child) = self.fuse_child.take() {
-            let _ = unmount(&self.merged_dir, UnmountFlags::DETACH | UnmountFlags::FORCE);
+            if unmount(&self.merged_dir, UnmountFlags::DETACH | UnmountFlags::FORCE).is_err() {
+                all_unmounted = false;
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
-        if !self.keep_slot_dir {
+        // Only remove the staging dir once mounts are confirmed detached;
+        // deleting a live mount would destroy live files.
+        if !self.keep_slot_dir && all_unmounted {
             let _ = fs::remove_dir_all(&self.slot_dir);
         }
     }
@@ -714,9 +734,15 @@ pub fn safe_overlay_arg(path: &Path, link_dir: &Path, tag: &str) -> Result<Strin
     let link_s = link_path
         .to_str()
         .ok_or_else(|| SandboxError::InvalidConfig("non-UTF-8 overlay symlink path".to_owned()))?;
-    if link_s.contains(':') {
+    if link_s.contains(':')
+        || link_s.contains(',')
+        || link_s.contains('\\')
+        || link_s.contains('\0')
+        || link_s.contains('\n')
+        || link_s.contains('\r')
+    {
         return Err(SandboxError::Vfs(format!(
-            "overlay link_dir must not contain ':': {link_s}"
+            "overlay link_dir must not contain mount-option separators: {link_s}"
         )));
     }
     Ok(link_s.to_owned())
@@ -726,9 +752,17 @@ fn validate_abs_clean_path(path: &Path, field: &str) -> Result<String, SandboxEr
     let s = path.to_str().ok_or_else(|| {
         SandboxError::InvalidConfig(format!("{field} contains non-UTF-8 bytes"))
     })?;
-    if s.is_empty() || s.contains('\0') || !path.is_absolute() {
+    // `,` / `\` / newlines would inject mount options into `-o` strings.
+    if s.is_empty()
+        || s.contains('\0')
+        || s.contains(',')
+        || s.contains('\\')
+        || s.contains('\n')
+        || s.contains('\r')
+        || !path.is_absolute()
+    {
         return Err(SandboxError::InvalidConfig(format!(
-            "{field} must be a non-empty absolute path without NUL bytes: `{s}`"
+            "{field} must be a non-empty absolute path without NUL, comma, backslash or newline: `{s}`"
         )));
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -739,8 +773,23 @@ fn validate_abs_clean_path(path: &Path, field: &str) -> Result<String, SandboxEr
     Ok(s.to_owned())
 }
 
-fn normalize_for_overlap_check(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| {
+/// Resolve `path` via its longest existing ancestor: canonicalize the
+/// ancestor (resolving symlinks in the existing prefix) and append the
+/// still-missing tail. A pure lexical fallback would miss a symlinked
+/// ancestor pointing into `$GAMEDIR` (SG-04).
+pub(crate) fn normalize_for_overlap_check(path: &Path) -> PathBuf {
+    let mut ancestor: Option<&Path> = None;
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if fs::canonicalize(p).is_ok() {
+            ancestor = Some(p);
+            break;
+        }
+        cur = p.parent();
+    }
+    let Some(existing) = ancestor else {
+        // Absolute paths always have a root ancestor; lexical fallback only
+        // for non-absolute inputs (already rejected by callers).
         let mut out = PathBuf::new();
         for c in path.components() {
             match c {
@@ -748,8 +797,24 @@ fn normalize_for_overlap_check(path: &Path) -> PathBuf {
                 other => out.push(other.as_os_str()),
             }
         }
-        out
-    })
+        return out;
+    };
+    let mut out = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    // Append only the components beyond the existing ancestor.
+    let skip = existing
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    let mut seen = 0usize;
+    for c in path.components() {
+        if let Component::Normal(part) = c {
+            seen += 1;
+            if seen > skip {
+                out.push(part);
+            }
+        }
+    }
+    out
 }
 
 fn ensure_not_overlapping_gamedir(

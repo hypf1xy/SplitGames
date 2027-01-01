@@ -230,9 +230,12 @@ pub fn gamescope_headless_available() -> bool {
         .arg("--help")
         .output()
         .map(|o| {
+            if !o.status.success() {
+                return false;
+            }
             let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&o.stderr));
-            text.contains("--backend")
+            text.contains("--backend") && text.contains("headless")
         })
         .unwrap_or(false)
 }
@@ -257,6 +260,12 @@ pub trait CaptureBackend: Send + Sync {
         kind: RemoteCaptureKind,
         bitrate_mbps: u32,
     ) -> Result<(), OrchestratorError>;
+
+    /// Stops capture started by [`start_capture`] for `seat` (SG-08).
+    /// Default is a no-op for backends with no stop handle.
+    fn stop_capture(&self, _seat: u8) -> Result<(), OrchestratorError> {
+        Ok(())
+    }
 }
 
 /// Injects virtual input (`libei`) for one remote seat.

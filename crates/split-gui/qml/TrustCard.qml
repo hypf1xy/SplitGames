@@ -22,14 +22,14 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 8
     // Model QString qproperties are normalized to JS values here so string ops work.
-    readonly property string tTier: String(trustModel.tier || "")
-    readonly property string tTrust: String(trustModel.trust || "")
-    readonly property string tVersion: String(trustModel.version || "")
-    readonly property string tQrUri: String(trustModel.qrUri || "")
-    readonly property string tMatrixJson: String(trustModel.qrMatrixJson || "")
-    readonly property string tSha256: String(trustModel.sha256 || "")
-    readonly property int tCount: trustModel.count
-    readonly property bool tNeedsApproval: trustModel.needsApproval
+    readonly property string tTier: trustModel ? String(trustModel.tier || "") : ""
+    readonly property string tTrust: trustModel ? String(trustModel.trust || "") : ""
+    readonly property string tVersion: trustModel ? String(trustModel.version || "") : ""
+    readonly property string tQrUri: trustModel ? String(trustModel.qrUri || "") : ""
+    readonly property string tMatrixJson: trustModel ? String(trustModel.qrMatrixJson || "") : ""
+    readonly property string tSha256: trustModel ? String(trustModel.sha256 || "") : ""
+    readonly property int tCount: trustModel ? trustModel.count : 0
+    readonly property bool tNeedsApproval: trustModel ? trustModel.needsApproval : false
 
     visible: card.slug.length > 0 && card.tVersion.length > 0
 
@@ -135,7 +135,11 @@ ColumnLayout {
         border.color: Theme.danger
 
         RowLayout {
-            anchors.centerIn: parent
+            anchors.fill: parent
+            anchors.leftMargin: 8
+            anchors.rightMargin: 8
+            anchors.topMargin: 4
+            anchors.bottomMargin: 4
             spacing: 6
             Text {
                 text: I18n.t("trust.pending_warning")
@@ -165,7 +169,7 @@ ColumnLayout {
             iconName: "search"
             implicitHeight: 28
             text: I18n.t("trust.qr_verify")
-            onClicked: card.rootWin.openTrustQr(card.slug)
+            onClicked: if (card.rootWin) card.rootWin.openTrustQr(card.slug)
         }
     }
 
@@ -193,7 +197,10 @@ ColumnLayout {
 
             ListView {
                 anchors.fill: parent
-                anchors.margins: 4
+                anchors.topMargin: 8
+                anchors.bottomMargin: 8
+                anchors.leftMargin: 4
+                anchors.rightMargin: 4
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 model: card.trustModel

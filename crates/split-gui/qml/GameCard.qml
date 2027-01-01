@@ -15,14 +15,15 @@ Item {
     property string artKind: "cover"
     property bool selected: false
     property bool padFocused: false
-    property var pal: ({})
     signal clicked(string slug)
 
     readonly property bool isHighlighted: selected || padFocused
     readonly property string mainTitle: {
         const m = String(gameName || "").match(/^(.*?)\s*\(([^)]+)\)\s*$/)
-        return m ? m[1].trim() : String(gameName || "")
+        if (m && m[1].trim().length > 0) return m[1].trim()
+        return String(gameName || "")
     }
+    readonly property bool artLocal: artUrl.startsWith("file://") || artUrl.startsWith("qrc://")
     readonly property string subTag: {
         const m = String(gameName || "").match(/\(([^)]+)\)\s*$/)
         return m ? m[1].trim().toUpperCase() : ""
@@ -139,7 +140,7 @@ Item {
                 id: coverImg
                 anchors.fill: parent
                 anchors.margins: card.artKind === "cover" ? (card.isHighlighted ? 4 : 1) : 8
-                source: card.artUrl
+                source: card.artLocal ? card.artUrl : ""
                 sourceSize: Qt.size(
                     Math.max(220, Math.ceil(width * Screen.devicePixelRatio)),
                     Math.max(300, Math.ceil(height * Screen.devicePixelRatio))

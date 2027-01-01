@@ -78,6 +78,38 @@ fn build_scope_properties<'a>(
     props
 }
 
+/// True only for delegation / unsupported-property D-Bus failures, where a
+/// retry without cgroup controller properties is meaningful. Transient
+/// errors (timeout, disconnect, IO) must not trigger a fallback.
+fn is_delegation_error(e: &zbus::Error) -> bool {
+    match e {
+        zbus::Error::FDO(inner) => matches!(
+            **inner,
+            zbus::fdo::Error::AccessDenied(_)
+                | zbus::fdo::Error::UnknownProperty(_)
+                | zbus::fdo::Error::InvalidArgs(_)
+        ),
+        zbus::Error::MethodError(name, _, _) => {
+            let n = name.as_str();
+            n.ends_with(".Error.InvalidProperty")
+                || n.ends_with(".Error.UnknownProperty")
+                || n.ends_with(".Error.AccessDenied")
+                || n == "org.freedesktop.DBus.Error.UnknownProperty"
+                || n == "org.freedesktop.DBus.Error.AccessDenied"
+        }
+        _ => false,
+    }
+}
+
+/// True only for the exact `NoSuchUnit` D-Bus error name (not a substring
+/// of the rendered error text).
+fn is_no_such_unit(e: &zbus::Error) -> bool {
+    matches!(
+        e,
+        zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.systemd1.Error.NoSuchUnit"
+    )
+}
+
 async fn call_start_transient(
     conn: &Connection,
     unit: &str,
@@ -120,7 +152,8 @@ pub fn start_transient_slot_scope(
             .map_err(|e| format!("session dbus connect: {e}"))?;
         match call_start_transient(&conn, &unit, pid, &desc, limits).await {
             Ok(_) => Ok(unit.clone()),
-            Err(first_err) if limits.cpu_weight.is_some() || limits.memory_high_mb.is_some() => {
+            Err(first_err) if (limits.cpu_weight.is_some() || limits.memory_high_mb.is_some())
+                && is_delegation_error(&first_err) => {
                 // Retry without cgroup controller properties in case user slice lacks delegation.
                 let basic = ScopeLimits::default();
                 call_start_transient(&conn, &unit, pid, &desc, &basic)
@@ -153,8 +186,7 @@ pub fn stop_transient_scope(unit: &str) -> Result<(), String> {
         match res {
             Ok(_) => Ok(()),
             Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("NoSuchUnit") {
+                if is_no_such_unit(&e) {
                     Ok(())
                 } else {
                     Err(format!("StopUnit({unit}): {e}"))
@@ -198,6 +230,16 @@ mod tests {
         assert_eq!(clamp_cpu_weight(0), 1);
         assert_eq!(memory_high_bytes(16), 64 * 1024 * 1024);
         assert_eq!(memory_high_bytes(4096), 4096 * 1024 * 1024);
+    }
+
+    #[test]
+    fn delegation_error_matching_is_structural() {
+        let denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied("x".into())));
+        assert!(is_delegation_error(&denied));
+        let timeout = zbus::Error::FDO(Box::new(zbus::fdo::Error::Timeout("x".into())));
+        assert!(!is_delegation_error(&timeout));
+        assert!(!is_delegation_error(&zbus::Error::Failure("NoSuchUnit somewhere".into())));
+        assert!(!is_no_such_unit(&zbus::Error::Failure("NoSuchUnit".into())));
     }
 
     #[test]

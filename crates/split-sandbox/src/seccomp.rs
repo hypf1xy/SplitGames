@@ -7,7 +7,10 @@
 //! unauthorized operations fail closed deterministically with `EPERM`.
 
 use crate::error::SandboxError;
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, TargetArch,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +34,7 @@ pub fn current_target_arch() -> Result<TargetArch, SandboxError> {
 
 /// Returns the default syscall allow-list for the given profile.
 #[must_use]
-pub fn default_allowlist(kind: SeccompProfileKind) -> Vec<i64> {
+pub fn default_allowlist(kind: SeccompProfileKind, arch: TargetArch) -> Vec<i64> {
     let mut syscalls = vec![
         // Basic memory, I/O, and lifecycle
         libc::SYS_read,
@@ -125,9 +128,11 @@ pub fn default_allowlist(kind: SeccompProfileKind) -> Vec<i64> {
     ];
 
     if matches!(kind, SeccompProfileKind::GameLauncher) {
+        // `clone` is restricted by argument rules in `build_seccomp_filter`
+        // (namespace-creation flags denied); `clone3` is omitted entirely so
+        // its uninspectable flags struct cannot create namespaces.
         syscalls.extend_from_slice(&[
             libc::SYS_clone,
-            libc::SYS_clone3,
             libc::SYS_execve,
             libc::SYS_execveat,
             libc::SYS_wait4,
@@ -177,8 +182,9 @@ pub fn default_allowlist(kind: SeccompProfileKind) -> Vec<i64> {
         ]);
     }
 
-    #[cfg(target_arch = "x86_64")]
-    {
+    // Runtime arch, not compile-time cfg: legacy syscall numbers below are
+    // x86_64-only and must not leak into aarch64/riscv64 filters.
+    if arch == TargetArch::x86_64 {
         syscalls.extend_from_slice(&[
             libc::SYS_open,
             libc::SYS_stat,
@@ -198,6 +204,18 @@ pub fn default_allowlist(kind: SeccompProfileKind) -> Vec<i64> {
     uniq.into_iter().collect()
 }
 
+fn single_rule(
+    arg_index: u8,
+    len: SeccompCmpArgLen,
+    op: SeccompCmpOp,
+    value: u64,
+) -> Result<SeccompRule, SandboxError> {
+    let cond = SeccompCondition::new(arg_index, len, op, value)
+        .map_err(|e| SandboxError::Seccomp(format!("seccomp condition: {e}")))?;
+    SeccompRule::new(vec![cond])
+        .map_err(|e| SandboxError::Seccomp(format!("seccomp rule: {e}")))
+}
+
 /// Compiles an allow-list BPF program whose default mismatch action returns `EPERM`.
 pub fn build_seccomp_filter(
     kind: SeccompProfileKind,
@@ -205,16 +223,60 @@ pub fn build_seccomp_filter(
     extra_allowed_syscalls: &[i64],
 ) -> Result<BpfProgram, SandboxError> {
     let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
-    for nr in default_allowlist(kind) {
+    for nr in default_allowlist(kind, arch) {
         rules.insert(nr, Vec::new());
     }
+    // Escape syscalls are never allowlistable via `extra_allowed_syscalls`.
+    const DANGEROUS_EXTRA: &[i64] = &[
+        libc::SYS_ptrace,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_bpf,
+        libc::SYS_setns,
+        libc::SYS_unshare,
+        libc::SYS_pivot_root,
+        libc::SYS_kexec_load,
+        libc::SYS_kexec_file_load,
+        libc::SYS_init_module,
+        libc::SYS_finit_module,
+        libc::SYS_perf_event_open,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_io_uring_setup,
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+    ];
     for &nr in extra_allowed_syscalls {
-        if nr < 0 {
+        if nr < 0 || DANGEROUS_EXTRA.contains(&nr) {
             return Err(SandboxError::InvalidConfig(format!(
-                "invalid negative syscall number: {nr}"
+                "dangerous or invalid extra syscall number: {nr}"
             )));
         }
         rules.entry(nr).or_default();
+    }
+    if matches!(kind, SeccompProfileKind::GameLauncher) {
+        // clone: deny namespace-creation flags (NEWNS/NEWUTS/NEWIPC/NEWUSER/
+        // NEWPID/NEWNET/NEWCGROUP). MaskedEq(mask, 0) == flags & mask == 0.
+        let new_mask: u64 = 0x1F02_0000;
+        rules.insert(
+            libc::SYS_clone,
+            vec![single_rule(0, SeccompCmpArgLen::Qword, SeccompCmpOp::MaskedEq(new_mask), 0)?],
+        );
+        // prctl: only thread-name / no-new-privs operations.
+        let mut prctl_rules = Vec::new();
+        for v in [15_i64, 16, 38, 39] {
+            prctl_rules.push(single_rule(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                u64::try_from(v).unwrap_or(0),
+            )?);
+        }
+        rules.insert(libc::SYS_prctl, prctl_rules);
+        // personality: deny ADDR_NO_RANDOMIZE (0x00400000).
+        rules.insert(
+            libc::SYS_personality,
+            vec![single_rule(0, SeccompCmpArgLen::Dword, SeccompCmpOp::MaskedEq(0x0040_0000), 0)?],
+        );
     }
 
     let filter = SeccompFilter::new(

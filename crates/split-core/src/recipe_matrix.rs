@@ -320,7 +320,7 @@ fn validate_layout_and_compositor(
                     h: s.h,
                 })
                 .collect();
-            let js = build_kwin_js_with_session(&geo, &[], &[], Some("matrix-sim-token"));
+            let js = build_kwin_js_with_session(&geo, &[], &[], Some("matrix-sim-token"), true);
             if !js.contains("tileAll") || !js.contains("frameGeometry") {
                 return Err((
                     ErrorCode::SchemaInvalid,

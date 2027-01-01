@@ -186,14 +186,28 @@ pub fn build_gamescope_command(
         args.push(fd.to_string());
     }
 
-    args.extend(cfg.extra_args.iter().cloned());
+    // Reject disallowed overrides in extra_args (flag injection): `--`,
+    // `-R` (ready fd), and `--backend` would override the computed plan.
+    for arg in &cfg.extra_args {
+        if arg == "--" || arg == "-R" || arg == "--backend" || arg.starts_with("--backend=") {
+            warnings.push(format!("extra_args disallowed flag dropped: {arg}"));
+        } else {
+            args.push(arg.clone());
+        }
+    }
     args.push("--".to_string());
 
     let needs_sentinel = cfg.exit_code_sentinel
         || (version.is_some_and(GamescopeVersion::is_3_17_0)
             && cfg.backend == GamescopeBackend::Headless);
     let sentinel_path = if needs_sentinel {
-        cfg.sentinel_path.clone()
+        match cfg.sentinel_path.clone() {
+            Some(p) => Some(p),
+            None => {
+                warnings.push("exit-code sentinel requested but sentinel_path is None; sentinel skipped".to_string());
+                None
+            }
+        }
     } else {
         None
     };

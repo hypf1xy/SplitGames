@@ -16,14 +16,7 @@ Basic.ToolTip {
     popupType: Basic.Popup.Item
     closePolicy: Basic.Popup.CloseOnEscape | Basic.Popup.CloseOnPressOutsideParent
 
-    Text {
-        id: measure
-        visible: false
-        text: tip.text
-        font.pixelSize: Theme.fontSm
-    }
-
-    readonly property real innerW: Math.max(20, Math.min(tip.maxWidth, Math.ceil(measure.implicitWidth)))
+    readonly property real innerW: Math.max(20, Math.min(tip.maxWidth, Math.ceil(tipLabel.implicitWidth)))
 
     implicitWidth: tip.innerW + tip.leftPadding + tip.rightPadding
     implicitHeight: Math.ceil(tipLabel.implicitHeight) + tip.topPadding + tip.bottomPadding
@@ -36,7 +29,8 @@ Basic.ToolTip {
         const w = tip.implicitWidth
         const h = tip.implicitHeight
         let tx = pt.x + (tgt.width - w) / 2
-        tx = Math.max(8, Math.min(ov.width - w - 8, tx))
+        if (ov.width - w - 8 < 8) tx = 8
+        else tx = Math.max(8, Math.min(ov.width - w - 8, tx))
         let ty = pt.y - h - 8
         if (ty < 8) ty = Math.min(ov.height - h - 8, pt.y + tgt.height + 8)
         const refParent = tip.parent ? tip.parent : ov

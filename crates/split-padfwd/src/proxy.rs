@@ -83,6 +83,8 @@ impl RumbleScheduler {
         if effect_id < 0 {
             return Err(ProxyError::InvalidEffectId(effect_id));
         }
+        // Purge expired effects first so capacity is not blocked by stale entries.
+        self.effects.retain(|_, eff| eff.stop_at.is_none_or(|stop| now < stop));
         if !self.effects.contains_key(&effect_id) && self.effects.len() >= MAX_RUMBLE_EFFECTS {
             return Err(ProxyError::RumbleCapacityExceeded(MAX_RUMBLE_EFFECTS));
         }

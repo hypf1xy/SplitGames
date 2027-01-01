@@ -64,6 +64,7 @@ Item {
             ed.applyScanResult(backend.scanGameDir(fp))
         } else if (kind === "export_recipe") {
             rootWin.openGuiLog()
+            if (!fp || !fp.startsWith("/") || fp.indexOf("\0") >= 0) { ed.showMsg(I18n.t("common.error"), I18n.tr("Invalid export path.", "Geçersiz dışa aktarım yolu.")); return }
             backend.runToolAction("Export recipe: " + ed.slug, ["split-recipe", "--export", ed.slug, fp])
         }
     }
@@ -223,27 +224,43 @@ Item {
         opt("wm_backend", cbWm.currentText, "auto"); opt("black_backdrop", cbBackdrop.checked, false); opt("wait_for_window_sec", spWaitWin.value, 0)
         opt("gptokeyb_profile", edGptokeyb.text.trim(), ""); opt("rw_gameroot", cbRwRoot.checked, false); opt("allow_handler_hooks", cbHooks.checked, false)
         opt("no_register", cbNoReg.checked, false); opt("pads", pads, [])
-        opt("host_ro_binds", edRo.text.split("\n").map(s => s.trim()).filter(Boolean), []); opt("host_binds", edRw.text.split("\n").map(s => s.trim()).filter(Boolean), [])
+        const roBinds = edRo.text.split("\n").map(s => s.trim()).filter(Boolean)
+        const rwBinds = edRw.text.split("\n").map(s => s.trim()).filter(Boolean)
+        if (validate) {
+            if (roBinds.length > 64 || rwBinds.length > 64) { showMsg(I18n.t("common.error"), I18n.tr("Too many bind mounts (max 64).", "Çok fazla bağlama (en fazla 64).")); return null }
+            for (const b of roBinds.concat(rwBinds)) {
+                if (b.length > 4096 || !b.startsWith("/") || b.indexOf("\0") >= 0) { showMsg(I18n.t("common.error"), I18n.tr("Bind mount paths must be absolute paths.", "Bağlama yolları mutlak yol olmalıdır.")); return null }
+            }
+        }
+        opt("host_ro_binds", roBinds, []); opt("host_binds", rwBinds, [])
         if (!cbExitChord.checked) d.exit_chord = false; else delete d.exit_chord
         if (cbHidraw.currentText === "true") d.hidraw = true; else if (cbHidraw.currentText === "false") d.hidraw = false; else delete d.hidraw
         const ap = edAppid.text.trim()
-        if (ap && !/^[0-9]+$/.test(ap)) { if (validate) { showMsg(I18n.t("common.error"), I18n.tr("Steam AppID must be numeric.", "Steam AppID yalnızca rakamlardan oluşmalıdır.")); return null } d.steam_appid = ap } else d.steam_appid = ap ? parseInt(ap, 10) : null
+        if (ap && !/^[0-9]+$/.test(ap)) { if (validate) { showMsg(I18n.t("common.error"), I18n.tr("Steam AppID must be numeric.", "Steam AppID yalnızca rakamlardan oluşmalıdır.")); return null } d.steam_appid = ap }
+        else if (ap && validate && (parseInt(ap, 10) < 1 || parseInt(ap, 10) > 4294967295)) { showMsg(I18n.t("common.error"), I18n.tr("Steam AppID out of range.", "Steam AppID aralığı dışında.")); return null }
+        else d.steam_appid = ap ? parseInt(ap, 10) : null
         const profs = edProfs.text.split(",").map(s => s.trim()).filter(Boolean); if (profs.length > 0) d.profiles = profs; else delete d.profiles
         const bMat = (rows) => { const mat = []; let last = -1; for (let i = 0; i < 4; i++) { const t = rows[i].split(",").map(s => s.trim()).filter(Boolean); mat.push(t); if (t.length > 0) last = i } return last >= 0 ? mat.slice(0, last + 1) : null }
         const pkm = bMat([edKbd0.text, edKbd1.text, edKbd2.text, edKbd3.text]); if (pkm) d.player_kbd_events = pkm; else delete d.player_kbd_events
         const pmm = bMat([edMouse0.text, edMouse1.text, edMouse2.text, edMouse3.text]); if (pmm) d.player_mouse_events = pmm; else delete d.player_mouse_events
         opt("kbd_events", edKbdLegacy.text.split(",").map(s => s.trim()).filter(Boolean), []); opt("mouse_events", edMouseLegacy.text.split(",").map(s => s.trim()).filter(Boolean), [])
-        const eo = {}; for (let r = 0; r < envModel.count; r++) { const it = envModel.get(r); const k = String(it.envKey || "").trim(); if (k) eo[k] = String(it.envVal || "") }
+        if (validate && envModel.count > 64) { showMsg(I18n.t("common.error"), I18n.tr("Too many environment variables (max 64).", "Çok fazla ortam değişkeni (en fazla 64).")); return null }
+        const eo = {}; for (let r = 0; r < envModel.count; r++) { const it = envModel.get(r); const k = String(it.envKey || "").trim(); if (k) { if (validate && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) { showMsg(I18n.t("common.error"), I18n.tr("Invalid environment key: ", "Geçersiz ortam anahtarı: ") + k); return null } eo[k] = String(it.envVal || "") } }
         d.env = eo; return d
     }
     function hasUnsavedChanges() { if (!slug) return false; if (jsonDirty) return true; const cur = collectDict(false); return cur ? JSON.stringify(cur) !== loadedSnap : false }
-    function saveCurrent() {
-        if (!slug) return
-        let payload = ""; if (jsonDirty) payload = jsonEdit.text; else { const d = collectDict(true); if (!d) return; payload = JSON.stringify(d) }
+    property string pendingSavePayload: ""
+    function doSave(payload) {
         let res = {}; try { res = JSON.parse(backend.saveGameJson(slug, payload) || "{}") } catch (e) { showMsg(I18n.tr("Save Error", "Kayıt Hatası"), String(e)); return }
         if (res.err) { showMsg(I18n.tr("Save Error", "Kayıt Hatası"), res.err); return }
         loadGame(slug)
         if (res.need_add) showMsg(I18n.tr("DLL Update Needed", "DLL Güncellemesi Gerekli"), I18n.tr("Emulator settings changed. Run split-add to update overlay DLLs.", "Emülatör ayarları değişti. Katman DLL'lerini güncellemek için split-add çalıştırın."), true)
+    }
+    function saveCurrent() {
+        if (!slug) return
+        let payload = ""; if (jsonDirty) payload = jsonEdit.text; else { const d = collectDict(true); if (!d) return; payload = JSON.stringify(d) }
+        if (!jsonDirty && (cbRwRoot.checked || cbHooks.checked)) { pendingSavePayload = payload; saveConfirmDlg.open(); return }
+        doSave(payload)
     }
     function applyScanResult(rawJson) {
         let res = {}; try { res = JSON.parse(rawJson || "{}") } catch (e) { showMsg(I18n.tr("Scan Error", "Tarama Hatası"), String(e)); return }
@@ -294,7 +311,7 @@ Item {
                         Basic.MenuItem { text: I18n.tr("Add Steam Shortcut", "Steam Kısayolu Ekle"); onTriggered: ed.runSlugAct("split-steam-shortcut", "split-steam-shortcut", []) }
                         Basic.MenuItem { text: I18n.tr("Upgrade Game", "Oyunu Güncelle"); onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--no-context"]) }
                         Basic.MenuItem { text: I18n.tr("Upgrade (--force)", "Güncelle (--force)"); onTriggered: ed.runSlugAct("split-upgrade", "split-upgrade", ["--force", "--no-context"]) }
-                        Basic.MenuItem { text: I18n.tr("Run Checks", "Kontrolleri Çalıştır"); onTriggered: ed.runSlugAct("split-update", "split-update", []) }
+                        Basic.MenuItem { text: I18n.tr("Run Checks", "Kontrolleri Çalıştır"); onTriggered: ed.runSlugAct("split-doctor", "split-doctor", []) }
                         Basic.MenuItem { text: I18n.tr("Prepare Stream P1", "Yayın P1 Hazırla"); onTriggered: ed.runSlugAct("split-stream", "split-stream", ["--prepare", "1"]) }
                         Basic.MenuItem { text: I18n.tr("Export Recipe ZIP…", "Tarif ZIP Dışa Aktar…"); onTriggered: { if (ed.slug) ed.openPicker("export_recipe", "save", backend.homeUrl, "ZIP (*.zip)") } }
                     }
@@ -591,6 +608,13 @@ Item {
     Dialogs.FileDialog { id: fileDlg; onAccepted: ed.applyPicked(ed.pickTarget, backend.urlToPath(selectedFile.toString())) }
     Dialogs.FolderDialog { id: scanDirDlg; onAccepted: ed.applyPicked("scan", backend.urlToPath(selectedFolder.toString())) }
     Dialogs.FileDialog { id: exportRecipeDlg; fileMode: Dialogs.FileDialog.SaveFile; nameFilters: ["ZIP (*.zip)"]; onAccepted: ed.applyPicked("export_recipe", backend.urlToPath(selectedFile.toString())) }
+    Basic.Dialog {
+        id: saveConfirmDlg; modal: true; anchors.centerIn: parent; implicitWidth: 440; width: Math.min(440, ed.width - 40); standardButtons: Basic.Dialog.Ok | Basic.Dialog.Cancel
+        title: I18n.tr("Confirm Risky Setting", "Riskli Ayarı Onayla")
+        onAccepted: ed.doSave(ed.pendingSavePayload)
+        contentItem: ColumnLayout { spacing: 8; Text { Layout.fillWidth: true; text: I18n.tr("rw_gameroot or allow_handler_hooks is enabled. This grants write access to the game root or handler hooks. Save anyway?", "rw_gameroot veya allow_handler_hooks açık. Bu, oyun köküne yazma erişimi veya handler hook'ları verir. Yine de kaydedilsin mi?"); color: Theme.text; font.pixelSize: Theme.fontSm; wrapMode: Text.WordWrap } }
+        background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }
+    }
     Basic.Dialog {
         id: infoDialog; title: ed.msgTitle; modal: true; anchors.centerIn: parent; implicitWidth: 440; width: Math.min(440, ed.width - 40); standardButtons: Basic.Dialog.Ok
         contentItem: ColumnLayout { spacing: 12; Text { text: ed.msgBody; color: Theme.text; font.pixelSize: Theme.fontMd; wrapMode: Text.WordWrap; Layout.fillWidth: true } SgButton { visible: ed.msgOfferAdd && ed.slug.length > 0; variant: "primary"; text: I18n.tr("Run split-add now", "Şimdi split-add çalıştır"); onClicked: { infoDialog.close(); ed.runSlugAct("split-add", "split-add", []) } } }

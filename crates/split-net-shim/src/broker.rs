@@ -249,9 +249,10 @@ fn handle_client(
                         if conflict {
                             break;
                         }
+                        // Always close the previous registration (even for the
+                        // same slot_id) so two writers never share one fd.
                         if let Some((old_id, old_writer, old_closed)) =
                             registered.replace((frame.slot_id, writer, closed))
-                            && old_id != frame.slot_id
                         {
                             old_closed.store(true, Ordering::Release);
                             if let Ok(mut guard) = peers.lock()
@@ -465,10 +466,9 @@ impl UserspaceRelayBroker {
         }
 
         let listener = match parent_dirfd.as_ref() {
-            Some(dir_fd) => match bind_unix_socket_via_dirfd(dir_fd, Path::new(file_name)) {
-                Ok(l) => l,
-                Err(_) => UnixListener::bind(socket_path)?,
-            },
+            // Fail closed on dirfd bind error instead of silently falling
+            // back to a path-based bind (parent-swap TOCTOU).
+            Some(dir_fd) => bind_unix_socket_via_dirfd(dir_fd, Path::new(file_name))?,
             None => UnixListener::bind(socket_path)?,
         };
 

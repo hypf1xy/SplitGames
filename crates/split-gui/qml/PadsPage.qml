@@ -7,7 +7,6 @@ import io.splitgames.ui
 Item {
     id: padsPage
     required property var backend
-    required property var pal
     required property var rootWin
     required property PadListModel padModel
     required property ProfileListModel profileModel
@@ -65,7 +64,7 @@ Item {
                             Layout.fillWidth: true; spacing: 8
                             SgButton { text: I18n.tr("Up", "Yukarı"); enabled: padsPage.curPadRow > 0; onClicked: padsPage.backend.movePad(padsPage.curPadRow, -1) }
                             SgButton { text: I18n.tr("Down", "Aşağı"); enabled: padsPage.curPadRow >= 0 && padsPage.curPadRow < padsPage.padModel.count - 1; onClicked: padsPage.backend.movePad(padsPage.curPadRow, 1) }
-                            SgButton { iconName: "swap"; text: "P1 ↔ P2"; onClicked: padsPage.backend.swapPadOrder() }
+                            SgButton { iconName: "swap"; text: "P1 ↔ P2"; enabled: padsPage.padModel.count >= 2; onClicked: padsPage.backend.swapPadOrder() }
                             SgButton { variant: "ghost"; text: I18n.t("common.reset"); onClicked: padsPage.backend.resetPadOrder() }
                         }
 
@@ -164,7 +163,8 @@ Item {
                                 enabled: padsPage.profileModel.count > 0
                                 onClicked: {
                                     const idx = (padsPage.curProfRow >= 0 && padsPage.curProfRow < padsPage.profileModel.count) ? padsPage.curProfRow : 0
-                                    padsPage.backend.openPath(padsPage.profileModel.pathAt(idx))
+                                    const pth = padsPage.profileModel.pathAt(idx)
+                                    if (pth && String(pth).length > 0) padsPage.backend.openPath(pth)
                                 }
                             }
                         }
@@ -220,7 +220,7 @@ Item {
         contentItem: ColumnLayout {
             spacing: 8
             Text { text: I18n.tr("17 digits starting with 7656119:", "7656119 ile başlayan 17 haneli numara:"); color: Theme.textMuted; font.pixelSize: Theme.fontSm; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            SgTextField { id: sidInput; Layout.fillWidth: true; placeholderText: "76561198000000001" }
+            SgTextField { id: sidInput; Layout.fillWidth: true; maximumLength: 17; placeholderText: "76561198000000001"; validator: RegularExpressionValidator { regularExpression: /^7656119[0-9]{10}$/ } }
             Text { id: sidErrLbl; color: Theme.danger; font.pixelSize: Theme.fontSm; visible: text.length > 0; wrapMode: Text.WordWrap; Layout.fillWidth: true }
         }
         background: Rectangle { color: Theme.elevated; border.width: 1; border.color: Theme.borderStrong; radius: Theme.radiusLg }

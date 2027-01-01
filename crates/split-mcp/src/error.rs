@@ -47,25 +47,44 @@ impl From<McpError> for rmcp::ErrorData {
 
 /// Reads a regular, non-symlink file with a size cap, mirroring the
 /// capped/symlink-safe reads used by `split-probe` and `handler_plan`.
+/// The file is opened once with `O_NOFOLLOW`, type-checked on the open
+/// descriptor, then read with a `take(max + 1)` bound — no TOCTOU between
+/// a metadata check and the read, and FIFOs/devices are rejected.
 pub fn read_capped_file(path: &PathBuf, max_bytes: u64) -> Result<Vec<u8>, McpError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|source| McpError::Io {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // O_NONBLOCK: opening a FIFO must not block before the fd type check.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|source| McpError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    let meta = file.metadata().map_err(|source| McpError::Io {
         path: path.clone(),
         source,
     })?;
-    if meta.file_type().is_symlink() {
+    if !meta.is_file() {
         return Err(McpError::InvalidInput(format!(
-            "{} is a symlink; refusing to follow it",
+            "{} is not a regular file; refusing to read it",
             path.display()
         )));
     }
-    if meta.len() > max_bytes {
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| McpError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    if bytes.len() as u64 > max_bytes {
         return Err(McpError::Oversize(format!(
             "{} exceeds {max_bytes} bytes",
             path.display()
         )));
     }
-    std::fs::read(path).map_err(|source| McpError::Io {
-        path: path.clone(),
-        source,
-    })
+    Ok(bytes)
 }

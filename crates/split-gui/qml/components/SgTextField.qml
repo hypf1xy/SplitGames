@@ -21,6 +21,8 @@ T.TextField {
     selectByMouse: true
 
     Text {
+        clip: true
+        horizontalAlignment: control.horizontalAlignment
         anchors.fill: parent
         leftPadding: control.leftPadding
         rightPadding: control.rightPadding
@@ -31,7 +33,7 @@ T.TextField {
         color: control.placeholderTextColor
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
-        visible: control.text.length === 0 && !control.preeditText
+        visible: control.text.length === 0 && control.preeditText.length === 0
     }
 
     background: Rectangle {
@@ -43,7 +45,7 @@ T.TextField {
     }
     SgToolTip {
         anchorTarget: control
-        visible: control.tipText.length > 0 && control.hovered && !control.activeFocus
+        visible: control.tipText.length > 0 && (control.hovered || control.activeFocus)
         text: control.tipText
     }
 }

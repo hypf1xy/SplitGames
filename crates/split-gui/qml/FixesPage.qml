@@ -22,6 +22,7 @@ Item {
     property string pendingFixId: ""
     property string pendingVariantId: ""
     property string pendingFixLabel: ""
+    property string pendingFixSlug: ""
 
     readonly property var shownFixes: {
         const list = Array.isArray(fx.matches) ? fx.matches : []
@@ -73,6 +74,7 @@ Item {
         return Theme.elevated
     }
     function checkDotColor(chk) {
+        if (!chk || typeof chk !== "object") return Theme.textMuted
         if (chk.passed) return Theme.ok
         if (chk.severity === "error") return Theme.danger
         if (chk.severity === "warn") return Theme.warn
@@ -90,6 +92,8 @@ Item {
             fx.slug = wanted
             const gi = fx.gameModel.indexOfSlug(wanted)
             if (gi >= 0) gameCombo.currentIndex = gi
+        } else if (wanted && !fx.gameModel.hasSlug(wanted)) {
+            fx.slug = ""
         } else if (fx.gameModel.count > 0 && !fx.slug) {
             fx.slug = String(fx.gameModel.slugAt(0))
             gameCombo.currentIndex = 0
@@ -110,13 +114,15 @@ Item {
         fx.catalogCount = parseInt(res.catalog_count ?? 0) || 0
     }
     function doApply(fixId, variantId, confirmed) {
-        if (!fx.slug) {
+        // Confirmed applies use the slug captured when the dialog opened.
+        const targetSlug = (confirmed && fx.pendingFixSlug) ? fx.pendingFixSlug : fx.slug
+        if (!targetSlug) {
             fx.showMsg(I18n.t("common.warning"), I18n.tr("Select a game first.", "Önce bir oyun seçin."), false)
             return
         }
         let res = {}
         try {
-            res = JSON.parse(fx.backend.applyFixJson(fx.slug, fixId, variantId || "", !!confirmed) || "{}")
+            res = JSON.parse(fx.backend.applyFixJson(targetSlug, fixId, variantId || "", !!confirmed) || "{}")
         } catch (e) {
             fx.showMsg(I18n.t("common.error"), String(e), false)
             return
@@ -124,11 +130,13 @@ Item {
         if (res.err === "confirmation_required") {
             fx.pendingFixId = fixId
             fx.pendingVariantId = variantId || ""
+            fx.pendingFixSlug = fx.slug
+            fx.pendingFixLabel = fixId
             confirmDlg.open()
             return
         }
-        if (res.err) {
-            fx.showMsg(I18n.t("common.error"), String(res.err), false)
+        if (res.err || res.ok === false) {
+            fx.showMsg(I18n.t("common.error"), String(res.err || "apply failed"), false)
             return
         }
         fx.refresh()
@@ -138,12 +146,14 @@ Item {
         fx.showMsg(I18n.t("common.ok"), body + (res.notes ? "\n\n" + String(res.notes) : ""), !!res.need_add)
     }
     function requestApply(item, variantObj) {
+        if (!item || typeof item !== "object") return
         const fid = String(item.id || "")
         const vid = variantObj ? String(variantObj.id || "") : ""
         fx.pendingFixLabel = variantObj ? (String(item.name || "") + " — " + String(variantObj.label || "")) : String(item.name || "")
         if (item.needs_confirmation || item.tier === "no_match") {
             fx.pendingFixId = fid
             fx.pendingVariantId = vid
+            fx.pendingFixSlug = fx.slug
             confirmDlg.open()
             return
         }

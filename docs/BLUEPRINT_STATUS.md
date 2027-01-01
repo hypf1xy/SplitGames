@@ -1,4 +1,4 @@
-# SplitGames Architectural Blueprint Status (2026-12-21)
+# SplitGames Architectural Blueprint Status (2026-12-31)
 
 All 5 phases of `splitgames_roadmap_and_ai_blueprint.md` now have verified, tested Rust
 implementations in the workspace (zero new external crate dependencies added).
@@ -36,6 +36,8 @@ implementations in the workspace (zero new external crate dependencies added).
 | `v3.4.6` | GUI UX & VRAM polish: Normal window mode by default (`--gamepad` / Big Picture toggle & window close button in top bar), strict `padNav` setting enforcement + Steam Deck left-stick/trigger/shoulder/2D-grid navigation, in-app `Ctrl+K` fallback + `kbuildsycoca6` sync for emergency shortcut, bounded texture `sourceSize` + SVG watermark replacing per-card `Canvas` FBOs | `a79c8a6` |
 | `v3.4.7` | Fix native `LD_PRELOAD` wrapper (`env -- LD_PRELOAD=...` for AppImage/Minecraft Horizon), fix Qt Quick `Shortcut` dispatch in frameless Wayland `Window` via `appFocusScope` + `Qt.ApplicationShortcut`, and add customizable in-app keyboard & gamepad bindings in Settings (`gui-prefs.json`) with live footer/hint strip updates | `7734304`, `ee1a668` |
 | `v3.4.8` | Native unshare/pivot_root sandbox backend (`crates/split-core/src/ns/`) with caller `cwd` inheritance for Proton/Wine, opt-in Landlock scopes (`SPLIT_LANDLOCK`), runtime-dir/D-Bus preservation when `isolate_dbus=false`, `split-run` scope helper + doctor/session/virtual_pad/sandbox updates, gamescope `-b` + KWin `tile.rs` `fullScreenChanged`/`maximizedChanged` snapping, `split-lan-relay` `RuntimeDirectory` + `split-netexec` / `split-net-shim` / `split-padfwd` / `split-rtc` updates, `split-add --help` exit code `0`, and `cargo-audit` CI workflow update | *this release* |
+
+| `v3.5.0` | P3-05 performance core + GUI Recipe Builder (`PerformanceBuilder.qml`, `loadPerformanceJson`/`savePerformanceJson`), P3-06 packaging parity, `ksni 0.4.0` / `zbus 6.11.1` migration; docs sync to `898ae5a` | `dd6a025`, `898ae5a`, `6847c59`, `b4c0659` |
 
 ## Remaining Optional Follow-Ups
 - Optional: embed `str0m 0.25+` signaling server inside `split-rtc` if a GStreamer-free WebRTC path is desired.

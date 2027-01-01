@@ -17,11 +17,10 @@ RowLayout {
 
     RowLayout {
         Layout.preferredWidth: row.labelWidth
-        Layout.minimumWidth: 110
-        Layout.maximumWidth: 240
         Layout.alignment: Qt.AlignVCenter
         spacing: 6
         Text {
+            id: labelText
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             text: row.label
@@ -29,7 +28,7 @@ RowLayout {
             font.pixelSize: Theme.fontMd
             elide: Text.ElideRight
             MouseArea { id: lblHover; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
-            SgToolTip { visible: row.resolvedTip.length > 0 && lblHover.containsMouse; text: row.resolvedTip }
+            SgToolTip { visible: lblHover.containsMouse && (row.resolvedTip.length > 0 || labelText.implicitWidth > labelText.width); text: row.resolvedTip.length > 0 ? row.resolvedTip : row.label }
         }
         SgInfoTip { tipText: row.resolvedTip }
     }

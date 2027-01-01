@@ -330,7 +330,13 @@ fn rejects_wasm_when_capability_disabled() {
         "network = \"lan\"",
         "network = \"lan\"\nallow_wasm_plugin = true",
     );
-    let wasm_lock = r#"
+    let wasm_sha = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"\0asm\x01\0\0\0");
+        hex::encode(h.finalize())
+    };
+    let wasm_lock = format!(r#"
 schema = "splitgames.lock/v1"
 generated_at = "2026-12-28T08:00:00Z"
 
@@ -339,11 +345,11 @@ id = "sample-wasm"
 role = "wasm-plugin"
 version = "1.0.0"
 url = "https://example.invalid/plugin.wasm"
-sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+sha256 = "{wasm_sha}"
 size_bytes = 8
 license = "GPL-3.0-or-later"
 target_layer = "wasm_plugin"
-"#;
+"#);
     files.insert("recipe.toml".to_string(), wasm_recipe.into_bytes());
     files.insert("recipe.lock".to_string(), wasm_lock.as_bytes().to_vec());
     let packed = pack_sgh_bytes(&files, SghPackOptions::default()).expect("wasm allowed with lock");

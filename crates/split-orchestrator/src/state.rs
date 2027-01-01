@@ -76,7 +76,8 @@ impl SessionState {
     /// `TeardownRollback` is reachable from any state (idempotent error/SIGINT path).
     pub const fn can_transition_to(self, next: Self) -> bool {
         if matches!(next, Self::TeardownRollback) {
-            return true;
+            // Terminal states cannot re-enter teardown.
+            return !matches!(self, Self::Stopped | Self::Failed | Self::TeardownRollback);
         }
         matches!(
             (self, next),
@@ -96,6 +97,13 @@ impl SessionState {
                 | (Self::LobbyJoining, Self::LobbyVerified)
                 | (Self::LobbyJoining, Self::Failed)
                 | (Self::LobbyVerified, Self::Active)
+                | (Self::LobbyVerified, Self::Failed)
+                | (Self::LobbyHostReady, Self::Crashed)
+                | (Self::LobbyJoining, Self::Crashed)
+                | (Self::LobbyVerified, Self::Crashed)
+                | (Self::LobbyHostReady, Self::Stopping)
+                | (Self::LobbyJoining, Self::Stopping)
+                | (Self::LobbyVerified, Self::Stopping)
                 // DynamicReflow loop
                 | (Self::Active, Self::DynamicReflow)
                 | (Self::DynamicReflow, Self::Active)
@@ -110,12 +118,12 @@ impl SessionState {
                 | (Self::Crashed, Self::RestartPrompt)
                 | (Self::Crashed, Self::Failed)
                 // HotRespawn rejoins readiness/bind/mesh/active pipeline
+                // HotRespawn must re-enter via readiness, not skip checks.
                 | (Self::HotRespawn, Self::ProbeReady)
-                | (Self::HotRespawn, Self::SeatBind)
-                | (Self::HotRespawn, Self::ConnectMesh)
-                | (Self::HotRespawn, Self::Active)
                 | (Self::HotRespawn, Self::Crashed)
                 | (Self::HotRespawn, Self::Failed)
+                | (Self::HotRespawn, Self::Stopping)
+                | (Self::Crashed, Self::Stopping)
                 | (Self::RestartPrompt, Self::HotRespawn)
                 | (Self::RestartPrompt, Self::Stopping)
                 | (Self::RestartPrompt, Self::Failed)
@@ -245,14 +253,19 @@ impl SessionEventLog {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
+            let existed = std::fs::symlink_metadata(parent).is_ok();
             std::fs::create_dir_all(parent)
                 .map_err(|e| OrchestratorError::io("create session-events parent dir", e))?;
+            if !existed {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| OrchestratorError::io("chmod 0700 session-events parent", e))?;
+            }
         }
 
         let file = OpenOptions::new()
             .create(true)
             .append(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .mode(0o600)
             .open(&path)
             .map_err(|e| OrchestratorError::io("open session-events.jsonl", e))?;
@@ -299,6 +312,13 @@ impl SessionEventLog {
         error: Option<String>,
         live: Option<LiveEvent>,
     ) -> Result<SessionEvent, OrchestratorError> {
+        if from != to && !from.can_transition_to(to) {
+            return Err(OrchestratorError::InvalidTransition {
+                from: from.as_str().to_string(),
+                to: to.as_str().to_string(),
+                reason: "emit rejected illegal transition".to_string(),
+            });
+        }
         let ev = SessionEvent::now(&self.session_id, seat, from, to, reason, error, live);
         self.record(&ev)?;
         Ok(ev)
@@ -309,23 +329,26 @@ impl SessionEventLog {
             .map_err(|e| OrchestratorError::InvalidConfig(format!("serialize event: {e}")))?;
         line.push('\n');
 
-        {
-            let mut guard = self
-                .writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(file) = guard.as_mut() {
-                file.write_all(line.as_bytes())
-                    .map_err(|e| OrchestratorError::io("write session-events.jsonl", e))?;
-                file.flush()
-                    .map_err(|e| OrchestratorError::io("flush session-events.jsonl", e))?;
-            }
-        }
-
-        self.events
+        // Hold both locks together so disk order matches in-memory order.
+        let mut writer_guard = self
+            .writer
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(event.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut events_guard = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = writer_guard.as_mut() {
+            file.write_all(line.as_bytes())
+                .map_err(|e| OrchestratorError::io("write session-events.jsonl", e))?;
+            file.flush()
+                .map_err(|e| OrchestratorError::io("flush session-events.jsonl", e))?;
+        }
+        events_guard.push(event.clone());
+        if events_guard.len() > 10_000 {
+            let excess = events_guard.len() - 10_000;
+            events_guard.drain(..excess);
+        }
         Ok(())
     }
 
@@ -351,6 +374,12 @@ mod tests {
         assert!(SessionState::Planned.can_transition_to(SessionState::TeardownRollback));
         assert!(!SessionState::Planned.can_transition_to(SessionState::Active));
         assert!(!SessionState::Stopped.can_transition_to(SessionState::Active));
+        assert!(!SessionState::Stopped.can_transition_to(SessionState::TeardownRollback));
+        assert!(!SessionState::Failed.can_transition_to(SessionState::TeardownRollback));
+        assert!(!SessionState::HotRespawn.can_transition_to(SessionState::Active));
+        assert!(!SessionState::HotRespawn.can_transition_to(SessionState::SeatBind));
+        assert!(SessionState::LobbyVerified.can_transition_to(SessionState::Failed));
+        assert!(SessionState::Crashed.can_transition_to(SessionState::Stopping));
     }
 
     #[test]

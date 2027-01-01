@@ -18,7 +18,9 @@ ColumnLayout {
         spacing: 2
         Text {
             visible: sec.title.length > 0
-            text: sec.title.toUpperCase()
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            text: I18n.lang === "tr" ? sec.title.toLocaleUpperCase("tr-TR") : sec.title.toUpperCase()
             color: Theme.textSubtle
             font.pixelSize: Theme.fontXs
             font.weight: Font.DemiBold
@@ -37,6 +39,8 @@ ColumnLayout {
 
     Rectangle {
         Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        clip: true
         implicitHeight: bodyCol.implicitHeight + 32
         radius: Theme.radiusLg
         color: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.isDark ? 0.76 : 0.88)

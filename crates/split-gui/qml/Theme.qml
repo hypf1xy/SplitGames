@@ -45,7 +45,7 @@ QtObject {
         if (id === "midnight") return "obsidian"
         if (id === "graphite") return "slate"
         if (id === "emerald") return "moss"
-        return presets[id] ? id : "obsidian"
+        return Object.prototype.hasOwnProperty.call(presets, id) ? id : "obsidian"
     }
 
     readonly property var active: presets[resolveKey(themeId)]

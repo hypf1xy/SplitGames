@@ -1048,10 +1048,10 @@ impl PeerDiscovery for FakePeerDiscovery {
     fn discovered_peers<'a>(
         &'a self,
         host_seat: u8,
-    ) -> Pin<Box<dyn Future<Output = Result<u8, OrchestratorError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, OrchestratorError>> + Send + 'a>> {
         self.calls.lock().unwrap().push(host_seat);
-        let count = self.count;
-        Box::pin(async move { Ok(count) })
+        let peers: Vec<u8> = (host_seat + 1..=host_seat + self.count).collect();
+        Box::pin(async move { Ok(peers) })
     }
 }
 
@@ -1313,4 +1313,71 @@ async fn run_lobby_phase_rejects_anti_cheat_directly() {
         .unwrap_err();
     assert!(matches!(err, OrchestratorError::CapabilityDenied(_)), "{err:?}");
     assert_eq!(orch.state().await, SessionState::Planned);
+}
+
+#[tokio::test]
+async fn start_session_rejects_duplicate_and_out_of_range_seats() {
+    let events = Arc::new(SessionEventLog::in_memory("sess-seat-validation"));
+    let launcher = Arc::new(FakeLauncher::default());
+    let orch = Orchestrator::new(
+        SessionConfig::default(),
+        Arc::clone(&events),
+        Arc::clone(&launcher) as Arc<dyn SeatLauncher>,
+        Arc::new(FakeCompositor::default()),
+        Arc::new(FakeMesh::default()),
+        Arc::new(NoopLifecycleHooks),
+    );
+    // Duplicate seat 1.
+    let err = orch
+        .start_session(vec![
+            (seat_spec(1), ready_ctx_immediately_ready(1)),
+            (seat_spec(1), ready_ctx_immediately_ready(1)),
+        ])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OrchestratorError::InvalidConfig(_)), "{err:?}");
+    // Out-of-range seat 5 and seat 0: neither must spawn.
+    let err = orch
+        .start_session(vec![(seat_spec(5), ready_ctx_immediately_ready(5))])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OrchestratorError::InvalidConfig(_)), "{err:?}");
+    assert_eq!(launcher.spawn_count_for(5), 0);
+    assert_eq!(orch.state().await, SessionState::Planned);
+}
+
+#[tokio::test]
+async fn parallel_boot_emits_active_seat_state_ipc_for_each_seat() {
+    let events = Arc::new(SessionEventLog::in_memory("sess-parallel-ipc"));
+    let transport = Arc::new(RecordingTransport::default());
+    let cfg = SessionConfig {
+        lifecycle: LifecycleSpec {
+            boot_policy: BootPolicy::Parallel,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let orch = Orchestrator::new(
+        cfg,
+        Arc::clone(&events),
+        Arc::new(FakeLauncher::default()),
+        Arc::new(FakeCompositor::default()),
+        Arc::new(FakeMesh::default()),
+        Arc::new(NoopLifecycleHooks),
+    )
+    .with_mod_ipc(Arc::clone(&transport) as Arc<dyn ModIpcTransport>);
+    orch.start_session(vec![
+        (seat_spec(1), ready_ctx_immediately_ready(1)),
+        (seat_spec(2), ready_ctx_immediately_ready(2)),
+    ])
+    .await
+    .unwrap();
+    let seat_states = transport
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| matches!(m, ModIpcMessage::SeatState { .. }))
+        .count();
+    assert_eq!(seat_states, 2, "Parallel must notify Active per seat (SG-18)");
 }

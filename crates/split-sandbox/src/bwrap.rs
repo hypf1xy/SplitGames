@@ -8,7 +8,7 @@
 //! sensitive `$HOME` paths. `bwrap` is always invoked as an external `std::process::Command`.
 
 use crate::error::SandboxError;
-use crate::vfs::parse_semver_triplet;
+use crate::vfs::{normalize_for_overlap_check, parse_semver_triplet};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -154,9 +154,25 @@ pub struct BwrapPlan {
 /// Probes an external `bwrap` executable's version and setuid bit.
 #[must_use]
 pub fn probe_bwrap(bin: &Path) -> Option<BwrapProbe> {
-    let meta = fs::metadata(bin).ok()?;
+    // Canonicalize first and only trust system-owned locations; the
+    // canonical path (not the caller's spelling) is probed and returned.
+    if !bin.is_absolute() {
+        return None;
+    }
+    let canon = fs::canonicalize(bin).ok()?;
+    let parent = canon.parent()?;
+    if !matches!(
+        parent.as_os_str().to_str(),
+        Some("/usr/bin") | Some("/usr/local/bin") | Some("/bin") | Some("/sbin")
+    ) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let is_setuid = Some((meta.permissions().mode() & 0o4000) != 0);
-    let out = Command::new(bin)
+    let out = Command::new(&canon)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -170,7 +186,7 @@ pub fn probe_bwrap(bin: &Path) -> Option<BwrapProbe> {
         None
     };
     Some(BwrapProbe {
-        path: bin.to_path_buf(),
+        path: canon,
         version,
         is_setuid,
     })
@@ -257,7 +273,11 @@ pub fn build_bwrap_plan(cfg: &BwrapConfig) -> Result<BwrapPlan, SandboxError> {
     for (i, rw) in cfg.rw_binds.iter().enumerate() {
         let p = validate_abs_path(rw, &format!("rw_binds[{i}]"))?;
         if let Some(ref game_ro) = cfg.game_dir_ro
-            && (rw == game_ro || rw.starts_with(game_ro) || game_ro.starts_with(rw))
+            && {
+                let g = normalize_for_overlap_check(game_ro);
+                let c = normalize_for_overlap_check(rw);
+                c == g || c.starts_with(&g) || g.starts_with(&c)
+            }
         {
             return Err(SandboxError::CapabilityDenied(format!(
                 "refusing writable bind `{p}` overlapping read-only $GAMEDIR ({})",
@@ -283,7 +303,11 @@ pub fn build_bwrap_plan(cfg: &BwrapConfig) -> Result<BwrapPlan, SandboxError> {
                 let up_s = validate_abs_path(up, "overlay.upper_rw")?;
                 let wk_s = validate_abs_path(wk, "overlay.work_dir")?;
                 if let Some(ref game_ro) = cfg.game_dir_ro
-                    && (up.starts_with(game_ro) || wk.starts_with(game_ro))
+                    && {
+                        let g = normalize_for_overlap_check(game_ro);
+                        normalize_for_overlap_check(up).starts_with(&g)
+                            || normalize_for_overlap_check(wk).starts_with(&g)
+                    }
                 {
                     return Err(SandboxError::CapabilityDenied(
                         "overlay upper/work must never reside inside $GAMEDIR".to_owned(),
@@ -355,8 +379,10 @@ pub fn build_bwrap_plan(cfg: &BwrapConfig) -> Result<BwrapPlan, SandboxError> {
                 continue;
             }
             let full_s = validate_abs_path(&full, "sensitive_home")?;
+            // Follow symlinks: a symlinked ~/.ssh dir must get --tmpfs,
+            // not a /dev/null bind over the link itself.
             let actual_is_dir = if exists {
-                fs::symlink_metadata(&full).map(|m| m.is_dir()).unwrap_or(is_dir)
+                fs::metadata(&full).map(|m| m.is_dir()).unwrap_or(is_dir)
             } else {
                 is_dir
             };
@@ -375,7 +401,7 @@ pub fn build_bwrap_plan(cfg: &BwrapConfig) -> Result<BwrapPlan, SandboxError> {
                 "extra_hidden_home_paths entry `{extra_s}` must lie inside home_dir `{home_s}`"
             )));
         }
-        let is_dir = fs::symlink_metadata(extra).map(|m| m.is_dir()).unwrap_or(true);
+        let is_dir = fs::metadata(extra).map(|m| m.is_dir()).unwrap_or(true);
         if is_dir {
             args.extend(["--tmpfs".to_owned(), extra_s.clone()]);
         } else {
@@ -428,7 +454,9 @@ pub fn build_bwrap_plan(cfg: &BwrapConfig) -> Result<BwrapPlan, SandboxError> {
 
     let mut masked_hidraw = Vec::new();
     if cfg.hide_unassigned_hidraw {
-        for h in &cfg.all_hidraw_nodes {
+        let mut enumerated: Vec<PathBuf> = cfg.all_hidraw_nodes.clone();
+        enumerated.extend(discover_host_hidraw_nodes());
+        for h in &enumerated {
             let s = validate_abs_path(h, "all_hidraw_nodes")?;
             if !is_valid_hidraw_path(&s) {
                 return Err(SandboxError::CapabilityDenied(format!(
@@ -539,4 +567,25 @@ fn validate_abs_path(path: &Path, field: &str) -> Result<String, SandboxError> {
 fn is_valid_hidraw_path(s: &str) -> bool {
     s.strip_prefix("/dev/hidraw")
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Enumerates actual `/dev/hidraw*` nodes present on the host, so unassigned
+/// ones are masked even when the caller did not list them.
+fn discover_host_hidraw_nodes() -> Vec<PathBuf> {
+    let mut nodes = Vec::new();
+    let Ok(rd) = fs::read_dir("/dev") else {
+        return nodes;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("hidraw")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            nodes.push(Path::new("/dev").join(s.as_ref()));
+        }
+    }
+    nodes.sort();
+    nodes
 }

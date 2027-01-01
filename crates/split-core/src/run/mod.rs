@@ -254,9 +254,8 @@ fn rollback_fuse_mount(mnt: &Path, ovl_ldir: &Path) {
             }
         }
     }
-    if ovl_ldir.is_dir() {
-        let _ = fs::remove_dir_all(ovl_ldir);
-    }
+    // Symlink-safe removal (never follow a swapped symlink).
+    remove_non_symlink_dir(ovl_ldir);
 }
 
 fn remove_non_symlink_dir(path: &Path) {
@@ -536,16 +535,22 @@ pub fn cli_main(args: &[String]) -> i32 {
     let rpid_file = sdir.join(format!("{slug}.reaper.pid"));
     if let Ok(txt) = fs::read_to_string(&rpid_file)
         && let Ok(rpid) = txt.trim().parse::<i32>()
+        && rpid > 0
         && rpid != getpid().as_raw()
         && let Some(parts) = read_proc_cmdline(rpid)
         && is_reaper_cmdline(&parts, Some(slug))
     {
         let _ = kill(Pid::from_raw(rpid), Signal::SIGTERM);
+        let mut exited = false;
         for _ in 0..25 {
             if kill(Pid::from_raw(rpid), None).is_err() {
+                exited = true;
                 break;
             }
             thread::sleep(Duration::from_millis(160));
+        }
+        if !exited {
+            eprintln!("  [WARN] Previous reaper (pid {rpid}) did not exit after 4s.");
         }
     }
 
@@ -1930,6 +1935,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                 v.as_f64()
                     .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
             })
+            .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(2.0);
         let mut ch_cmd = Command::new(&chord_prefix[0]);
         ch_cmd
@@ -1939,7 +1945,9 @@ pub fn cli_main(args: &[String]) -> i32 {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let _ = spawn_detached(&mut ch_cmd);
+        if let Err(e) = spawn_detached(&mut ch_cmd) {
+            eprintln!("  [WARN] Failed to spawn exit-chord helper: {e}");
+        }
     }
 
     if wait_mode {
@@ -1987,7 +1995,9 @@ pub fn cli_main(args: &[String]) -> i32 {
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(rf))
                 .stderr(Stdio::from(rf_err));
-            let _ = spawn_detached(&mut rcmd);
+            if let Err(e) = spawn_detached(&mut rcmd) {
+                eprintln!("  [WARN] Failed to spawn detached reaper: {e}");
+            }
         } else {
             eprintln!(
                 "  [WARN] Cannot open reaper log {}; --reaper was NOT started.",

@@ -5,8 +5,8 @@ import io.splitgames.ui
 T.Switch {
     id: control
     property string tipText: ""
-    implicitWidth: indicator.width + (text.length > 0 ? contentItem.implicitWidth + spacing : 0) + leftPadding + rightPadding
-    implicitHeight: Math.max(24, indicator.height)
+    implicitWidth: (text.length > 0 ? contentItem.implicitWidth : indicator.width) + leftPadding + rightPadding
+    implicitHeight: Math.max(24, indicator.height, contentItem.implicitHeight)
     spacing: 8
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
@@ -18,8 +18,8 @@ T.Switch {
         y: (control.height - height) / 2
         radius: 11
         color: control.checked ? Theme.accent : (control.hovered ? Theme.hover : Theme.elevated)
-        border.width: control.visualFocus ? 1.5 : 1
-        border.color: control.visualFocus ? Theme.accent : (control.checked ? Theme.accent : Theme.borderStrong)
+        border.width: (control.checked && control.visualFocus) ? 2.5 : (control.visualFocus ? 1.5 : 1)
+        border.color: (control.checked && control.visualFocus) ? Theme.text : (control.visualFocus ? Theme.accent : (control.checked ? Theme.accent : Theme.borderStrong))
         Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
         Rectangle {
@@ -45,7 +45,7 @@ T.Switch {
 
     SgToolTip {
         anchorTarget: control
-        visible: control.tipText.length > 0 && control.hovered
+        visible: control.tipText.length > 0 && (control.hovered || control.visualFocus)
         text: control.tipText
     }
 }

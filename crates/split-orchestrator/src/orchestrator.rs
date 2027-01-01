@@ -137,35 +137,33 @@ pub fn compute_grid_tiles(
             ),
         ],
         _ => {
+            // Real row-major grid for n > 4: ceil(sqrt(n)) columns, no overlap.
+            let cols = (n as f64).sqrt().ceil() as usize;
+            let rows = n.div_ceil(cols);
             let mut out = Vec::with_capacity(n);
-            let slots = [
-                TileRect {
-                    x: monitor.x,
-                    y: monitor.y,
-                    width: hw,
-                    height: hh,
-                },
-                TileRect {
-                    x: monitor.x + hw as i32,
-                    y: monitor.y,
-                    width: rw,
-                    height: hh,
-                },
-                TileRect {
-                    x: monitor.x,
-                    y: monitor.y + hh as i32,
-                    width: hw,
-                    height: rh,
-                },
-                TileRect {
-                    x: monitor.x + hw as i32,
-                    y: monitor.y + hh as i32,
-                    width: rw,
-                    height: rh,
-                },
-            ];
             for (idx, &seat) in seats.iter().enumerate() {
-                out.push((seat, slots[idx % slots.len()]));
+                let (col, row) = (idx % cols, idx / cols);
+                let cell_w = monitor.width / cols as u32;
+                let cell_h = monitor.height / rows as u32;
+                let w = if col == cols - 1 {
+                    monitor.width - cell_w * (cols as u32 - 1)
+                } else {
+                    cell_w
+                };
+                let h = if row == rows - 1 {
+                    monitor.height - cell_h * (rows as u32 - 1)
+                } else {
+                    cell_h
+                };
+                out.push((
+                    seat,
+                    TileRect {
+                        x: monitor.x + (cell_w * col as u32) as i32,
+                        y: monitor.y + (cell_h * row as u32) as i32,
+                        width: w,
+                        height: h,
+                    },
+                ));
             }
             out
         }
@@ -517,16 +515,17 @@ impl Orchestrator {
                     "remote seat without CaptureBackend".to_string(),
                 ));
             };
-            capture.start_capture(
-                seat_num,
-                rspec.capture,
-                plan.effective_bitrate(seat_num),
-            )?;
             let Some(remote_launcher) = &self.remote_launcher else {
                 return Err(OrchestratorError::CapabilityDenied(
                     "remote seat without RemoteSeatLauncher".to_string(),
                 ));
             };
+            // Start capture only after the launcher exists; stop it on failure below.
+            capture.start_capture(
+                seat_num,
+                rspec.capture,
+                plan.effective_bitrate(seat_num),
+            )?;
             // Headless seats get the full monitor tile here; SeatBind refines
             // the grid afterwards.
             let full_tile = TileRect {
@@ -535,9 +534,16 @@ impl Orchestrator {
                 width: self.cfg.monitor.width,
                 height: self.cfg.monitor.height,
             };
-            remote_launcher
+            match remote_launcher
                 .launch_remote_seat(rspec, full_tile, instance_id)
-                .await?
+                .await
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = capture.stop_capture(seat_num);
+                    return Err(err);
+                }
+            }
         } else {
             self.launcher.spawn_seat(&spec, instance_id, &ready_ctx).await?
         };
@@ -547,10 +553,24 @@ impl Orchestrator {
             Ok(r) => r,
             Err(err) => {
                 let _ = handle.stop().await;
+                if let Some(capture) = &self.capture_backend
+                    && spec.is_remote
+                {
+                    let _ = capture.stop_capture(seat_num);
+                }
                 return Err(err);
             }
         };
-        self.notify_seat_state(seat_num, SeatStateKind::Active)?;
+        if let Err(err) = self.notify_seat_state(seat_num, SeatStateKind::Active) {
+            // Spawned seat must not be orphaned on IPC failure (SG-06).
+            let _ = handle.stop().await;
+            if let Some(capture) = &self.capture_backend
+                && spec.is_remote
+            {
+                let _ = capture.stop_capture(seat_num);
+            }
+            return Err(err);
+        }
 
         let window_id = ready_ctx.window_id().or_else(|| handle.window_id());
         let status = SeatStatus {
@@ -616,6 +636,22 @@ impl Orchestrator {
                 "session must contain at least one seat".to_string(),
             ));
         }
+        // Seat numbers are 1..=4 and must be unique (SG-05).
+        let mut seen_seats = std::collections::BTreeSet::new();
+        for (spec, _) in &seats {
+            if !(1..=4).contains(&spec.seat) {
+                return Err(OrchestratorError::InvalidConfig(format!(
+                    "seat {} outside 1..=4",
+                    spec.seat
+                )));
+            }
+            if !seen_seats.insert(spec.seat) {
+                return Err(OrchestratorError::InvalidConfig(format!(
+                    "duplicate seat {} in session",
+                    spec.seat
+                )));
+            }
+        }
         if let Some(lobby) = &self.cfg.lifecycle.lobby
             && lobby.enabled
             && !seats
@@ -642,6 +678,12 @@ impl Orchestrator {
                 let _ = DropGuard::dismiss(guard);
                 Err(err)
             }
+        }
+    }
+
+    async fn stop_booted(&self, booted: &[(RunningSeat, String)]) {
+        for (rs, _) in booted {
+            let _ = rs.handle.stop().await;
         }
     }
 
@@ -703,7 +745,7 @@ impl Orchestrator {
                 for (spec, ctx) in seats {
                     let seat_num = spec.seat;
                     let pair = self.boot_single_seat(spec, ctx).await?;
-                    self.events.emit(
+                    if let Err(err) = self.events.emit(
                         Some(seat_num),
                         SessionState::StaggeredBoot,
                         SessionState::ProbeReady,
@@ -713,7 +755,11 @@ impl Orchestrator {
                             seat: seat_num,
                             is_remote: pair.0.spec.is_remote,
                         }),
-                    )?;
+                    ) {
+                        let _ = pair.0.handle.stop().await;
+                        self.stop_booted(&booted).await;
+                        return Err(err);
+                    }
                     booted.push(pair);
                 }
             }
@@ -756,7 +802,15 @@ impl Orchestrator {
                     match joined {
                         Ok(Ok(pair)) => {
                             let seat_num = pair.0.spec.seat;
-                            self.events.emit(
+                            // Parallel/StaggerMs bypass boot_single_seat, so
+                            // Active IPC must be emitted here too (SG-18).
+                            if let Err(err) = self.notify_seat_state(seat_num, SeatStateKind::Active) {
+                                let _ = pair.0.handle.stop().await;
+                                self.stop_booted(&booted).await;
+                                set.abort_all();
+                                return Err(err);
+                            }
+                            if let Err(err) = self.events.emit(
                                 Some(seat_num),
                                 SessionState::StaggeredBoot,
                                 SessionState::ProbeReady,
@@ -766,7 +820,12 @@ impl Orchestrator {
                                     seat: seat_num,
                                     is_remote: pair.0.spec.is_remote,
                                 }),
-                            )?;
+                            ) {
+                                let _ = pair.0.handle.stop().await;
+                                self.stop_booted(&booted).await;
+                                set.abort_all();
+                                return Err(err);
+                            }
                             booted.push(pair);
                         }
                         Ok(Err(err)) => {
@@ -831,7 +890,15 @@ impl Orchestrator {
                     match joined {
                         Ok(Ok(pair)) => {
                             let seat_num = pair.0.spec.seat;
-                            self.events.emit(
+                            // Parallel/StaggerMs bypass boot_single_seat, so
+                            // Active IPC must be emitted here too (SG-18).
+                            if let Err(err) = self.notify_seat_state(seat_num, SeatStateKind::Active) {
+                                let _ = pair.0.handle.stop().await;
+                                self.stop_booted(&booted).await;
+                                set.abort_all();
+                                return Err(err);
+                            }
+                            if let Err(err) = self.events.emit(
                                 Some(seat_num),
                                 SessionState::StaggeredBoot,
                                 SessionState::ProbeReady,
@@ -841,7 +908,12 @@ impl Orchestrator {
                                     seat: seat_num,
                                     is_remote: pair.0.spec.is_remote,
                                 }),
-                            )?;
+                            ) {
+                                let _ = pair.0.handle.stop().await;
+                                self.stop_booted(&booted).await;
+                                set.abort_all();
+                                return Err(err);
+                            }
                             booted.push(pair);
                         }
                         Ok(Err(err)) => {
@@ -1076,9 +1148,17 @@ impl Orchestrator {
                 return Err(err);
             }
         };
-        if discovered != expected {
+        let discovered_ok = discovered.len() as u8 == expected
+            && discovered.iter().all(|s| *s != lobby.host_seat && active_seats.contains(s))
+            && {
+                let mut sorted = discovered.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                sorted.len() == discovered.len()
+            };
+        if !discovered_ok {
             let err = OrchestratorError::ProbeFailed(format!(
-                "peers_discovered mismatch: expected {expected}, discovered {discovered}"
+                "peers_discovered mismatch: expected {expected}, discovered {discovered:?}"
             ));
             let _ = self
                 .transition(
@@ -1095,7 +1175,7 @@ impl Orchestrator {
         self.transition(
             SessionState::LobbyVerified,
             Some(lobby.host_seat),
-            format!("peers_discovered:{discovered}"),
+            format!("peers_discovered:{:?}", discovered),
             None,
             None,
         )
@@ -1151,6 +1231,11 @@ impl Orchestrator {
             )));
         }
         let seat_num = spec.seat;
+        if !(1..=4).contains(&seat_num) {
+            return Err(OrchestratorError::InvalidConfig(format!(
+                "seat {seat_num} outside 1..=4"
+            )));
+        }
         {
             let inner = self.inner.lock().await;
             if inner.state != SessionState::Active {
@@ -1201,12 +1286,46 @@ impl Orchestrator {
             inner.seats.insert(seat_num, rs);
         }
 
-        let tiles = self.apply_layout_unlocked_all().await?;
-        let active_seats: Vec<u8> = {
-            let inner = self.inner.lock().await;
-            inner.seats.keys().copied().collect()
+        let layout_res = self.apply_layout_unlocked_all().await;
+        let connect_res = match &layout_res {
+            Ok(_) => {
+                let active_seats: Vec<u8> = {
+                    let inner = self.inner.lock().await;
+                    inner.seats.keys().copied().collect()
+                };
+                self.mesh.connect_seat(seat_num, &active_seats).await
+            }
+            Err(_) => Ok(()),
         };
-        self.mesh.connect_seat(seat_num, &active_seats).await?;
+        let err = match (layout_res.as_ref(), connect_res.as_ref()) {
+            (Err(e), _) => Some(e.to_string()),
+            (_, Err(e)) => Some(e.to_string()),
+            _ => None,
+        };
+        if let Some(err_str) = err {
+            let err = OrchestratorError::ProbeFailed(err_str);
+            // Roll back the just-added seat (SG-08/SG-09): remove it,
+            // stop its handle and restore Active instead of leaving an
+            // orphaned seat in DynamicReflow.
+            let removed = {
+                let mut inner = self.inner.lock().await;
+                inner.seats.remove(&seat_num)
+            };
+            if let Some(rs) = removed {
+                let _ = rs.handle.stop().await;
+            }
+            let _ = self
+                .transition(
+                    SessionState::Active,
+                    Some(seat_num),
+                    "seat_join_rolled_back",
+                    Some(err.to_string()),
+                    None,
+                )
+                .await;
+            return Err(err);
+        }
+        let tiles = layout_res.expect("layout checked above");
 
         self.events.emit(
             Some(seat_num),
@@ -1237,6 +1356,11 @@ impl Orchestrator {
     /// Dynamically removes one seat (e.g. `3P -> 2P`) via `DynamicReflow`
     /// **without restarting the remaining seats**.
     pub async fn remove_seat(&self, seat: u8) -> Result<Vec<(u8, TileRect)>, OrchestratorError> {
+        if !(1..=4).contains(&seat) {
+            return Err(OrchestratorError::InvalidConfig(format!(
+                "seat {seat} outside 1..=4"
+            )));
+        }
         if !self.compositor.supports_dynamic_reflow() {
             return Err(OrchestratorError::CapabilityDenied(format!(
                 "compositor `{}` does not support dynamic reflow",
@@ -1272,11 +1396,40 @@ impl Orchestrator {
             )));
         };
 
-        let _ = self.mesh.disconnect_seat(seat).await;
-        let _ = self.compositor.release_seat(seat).await;
+        // Stop the seat first, then surface disconnect/release errors
+        // instead of silently swallowing them (SG-09).
         let _ = rs.handle.stop().await;
-
-        let tiles = self.apply_layout_unlocked_all().await?;
+        let teardown_res = match self.mesh.disconnect_seat(seat).await {
+            Ok(()) => self.compositor.release_seat(seat).await,
+            Err(e) => Err(e),
+        };
+        let tiles = match self.apply_layout_unlocked_all().await {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = self
+                    .transition(
+                        SessionState::Active,
+                        Some(seat),
+                        "seat_leave_layout_failed",
+                        Some(err.to_string()),
+                        None,
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = teardown_res {
+            let _ = self
+                .transition(
+                    SessionState::Active,
+                    Some(seat),
+                    "seat_leave_teardown_failed",
+                    Some(err.to_string()),
+                    None,
+                )
+                .await;
+            return Err(err);
+        }
         self.events.emit(
             Some(seat),
             SessionState::DynamicReflow,
@@ -1435,6 +1588,14 @@ impl Orchestrator {
             .unwrap_or_else(|| format!("seat-{seat}"));
         let borderless = new_rs.spec.borderless;
 
+        self.transition(
+            SessionState::ProbeReady,
+            Some(seat),
+            ready_reason.clone(),
+            None,
+            None,
+        )
+        .await?;
         self.events.emit(
             Some(seat),
             SessionState::HotRespawn,
@@ -1469,6 +1630,22 @@ impl Orchestrator {
             }
         }
         self.transition(
+            SessionState::SeatBind,
+            Some(seat),
+            "hot_respawn_seat_bind",
+            None,
+            None,
+        )
+        .await?;
+        self.transition(
+            SessionState::ConnectMesh,
+            Some(seat),
+            "hot_respawn_connect_mesh",
+            None,
+            None,
+        )
+        .await?;
+        self.transition(
             SessionState::Active,
             Some(seat),
             "hot_respawn_complete",
@@ -1484,6 +1661,13 @@ impl Orchestrator {
     pub async fn stop_graceful(&self) -> Result<(), OrchestratorError> {
         self.transition(SessionState::Stopping, None, "graceful_stop", None, None)
             .await?;
+
+        // Notify mods before stopping seats / running rollback.
+        let _ = self.send_mod_ipc(&ModIpcMessage::Shutdown {
+            v: crate::ipc::IPC_PROTOCOL_VERSION,
+            reason: "graceful_stop".to_string(),
+            timeout_ms: 5000,
+        });
 
         let drained: Vec<RunningSeat> = {
             let mut inner = self.inner.lock().await;
@@ -1502,12 +1686,6 @@ impl Orchestrator {
 
         let _ = self.rollback.rollback();
 
-        let _ = self.send_mod_ipc(&ModIpcMessage::Shutdown {
-            v: crate::ipc::IPC_PROTOCOL_VERSION,
-            reason: "graceful_stop".to_string(),
-            timeout_ms: 5000,
-        });
-
         self.transition(SessionState::Stopped, None, "stopped", None, None)
             .await?;
         Ok(())
@@ -1517,9 +1695,12 @@ impl Orchestrator {
     pub async fn teardown_rollback(&self, reason: &str, error: Option<String>) {
         let already = self.rollback.is_rolled_back();
         if !already {
-            let from = self.inner.lock().await.state;
-            if from != SessionState::TeardownRollback && from != SessionState::Stopped {
-                let mut inner = self.inner.lock().await;
+            // Validate and apply in one lock acquisition.
+            let mut inner = self.inner.lock().await;
+            let from = inner.state;
+            // Failed may still enter teardown to drain seats (its state is
+            // recorded first); only Stopped / TeardownRollback are terminal.
+            if !matches!(from, SessionState::Stopped | SessionState::TeardownRollback) {
                 inner.state = SessionState::TeardownRollback;
                 drop(inner);
                 let _ = self.events.emit(

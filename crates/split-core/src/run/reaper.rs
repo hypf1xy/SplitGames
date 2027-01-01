@@ -51,7 +51,16 @@ pub(super) fn run_reaper(
             let mut hp_l = false;
             let mut wm_l = "auto".to_string();
 
-            let st_p = sdir.join("tile_state.json");
+            // Prefer a per-game tile_state so concurrent games do not
+            // overwrite each other's layout; fall back to the legacy global.
+            let st_p = {
+                let per_game = sdir.join(format!("tile_state-{slug}.json"));
+                if per_game.is_file() {
+                    per_game
+                } else {
+                    sdir.join("tile_state.json")
+                }
+            };
             if let Ok(raw) = fs::read_to_string(&st_p)
                 && let Ok(st) = serde_json::from_str::<Value>(&raw)
             {
@@ -141,7 +150,9 @@ pub(super) fn run_reaper(
             if matches!(wm_l.as_str(), "kwin" | "hyprland" | "niri") {
                 targs.extend(["--wm".into(), wm_l]);
             }
-            let _ = tile::cli_main(&targs);
+            if tile::cli_main(&targs) != 0 {
+                eprintln!("[split-reaper] late tile sync failed for {slug}");
+            }
             init_gs = cur.len();
             if cur.len() >= exp_players || Instant::now() >= late_dl {
                 late_done = true;
@@ -209,7 +220,7 @@ pub(super) fn run_reaper(
 
     if TERM_REQUESTED.load(Ordering::SeqCst) {
         if read_session_sid(&sess_file).as_deref() == Some(sid) {
-            let _ = stop::stop_game(Some(slug), true);
+            let _ = stop::stop_game_checked(slug, true, sid);
         }
         cleanup_rpid(&rpid_file, &mypid_s);
         return;
@@ -224,7 +235,7 @@ pub(super) fn run_reaper(
             g_cnt + umu_cnt
         };
         if live_cnt == 0 || (!seen && w_cnt == 0) || (use_gs && seen_gs && gs_cnt == 0) {
-            let _ = stop::stop_game(Some(slug), true);
+            let _ = stop::stop_game_checked(slug, true, sid);
         }
     }
     cleanup_rpid(&rpid_file, &mypid_s);

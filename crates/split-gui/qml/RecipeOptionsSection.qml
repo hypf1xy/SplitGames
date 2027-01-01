@@ -212,9 +212,7 @@ Item {
                         checked: fullRow.optValue === "true"
                         text: checked ? I18n.t("common.on") : I18n.t("common.off")
                         onToggled: {
-                            if (!secRoot.applyOption(fullRow.optId, checked ? "true" : "false")) {
-                                checked = (fullRow.optValue === "true")
-                            }
+                            secRoot.applyOption(fullRow.optId, checked ? "true" : "false")
                         }
                     }
 
@@ -225,10 +223,7 @@ Item {
                         model: secRoot.optionsModel.choicesAt(fullRow.index)
                         currentIndex: Math.max(0, model.indexOf(fullRow.optValue))
                         onActivated: {
-                            if (!secRoot.applyOption(fullRow.optId, currentText)) {
-                                const idx = find(fullRow.optValue)
-                                if (idx >= 0) currentIndex = idx
-                            }
+                            secRoot.applyOption(fullRow.optId, currentText)
                         }
                     }
 
@@ -240,9 +235,7 @@ Item {
                         editable: true
                         value: parseInt(fullRow.optValue, 10) || 0
                         onValueModified: {
-                            if (!secRoot.applyOption(fullRow.optId, String(value))) {
-                                value = parseInt(fullRow.optValue, 10) || 0
-                            }
+                            secRoot.applyOption(fullRow.optId, String(value))
                         }
                     }
 
@@ -252,10 +245,9 @@ Item {
                         Layout.fillWidth: true
                         text: fullRow.optValue
                         placeholderText: fullRow.optDefault
+                        validator: RegularExpressionValidator { regularExpression: fullRow.optPattern.length > 0 ? new RegExp(fullRow.optPattern) : new RegExp(".*") }
                         onAccepted: {
-                            if (!secRoot.applyOption(fullRow.optId, text)) {
-                                text = fullRow.optValue
-                            }
+                            secRoot.applyOption(fullRow.optId, text)
                         }
                     }
 
@@ -264,9 +256,7 @@ Item {
                         text: I18n.t("common.apply")
                         enabled: fullField.text !== fullRow.optValue
                         onClicked: {
-                            if (!secRoot.applyOption(fullRow.optId, fullField.text)) {
-                                fullField.text = fullRow.optValue
-                            }
+                            secRoot.applyOption(fullRow.optId, fullField.text)
                         }
                     }
                 }
@@ -369,9 +359,7 @@ Item {
                                 checked: cmpRow.optValue === "true"
                                 onToggled: {
                                     secRoot.padRowSelected(cmpRow.index)
-                                    if (!secRoot.applyOption(cmpRow.optId, checked ? "true" : "false")) {
-                                        checked = (cmpRow.optValue === "true")
-                                    }
+                                    secRoot.applyOption(cmpRow.optId, checked ? "true" : "false")
                                 }
                             }
                         }
@@ -384,10 +372,7 @@ Item {
                             model: secRoot.optionsModel.choicesAt(cmpRow.index)
                             currentIndex: Math.max(0, model.indexOf(cmpRow.optValue))
                             onActivated: {
-                                if (!secRoot.applyOption(cmpRow.optId, currentText)) {
-                                    const idx = find(cmpRow.optValue)
-                                    if (idx >= 0) currentIndex = idx
-                                }
+                                secRoot.applyOption(cmpRow.optId, currentText)
                             }
                         }
 
@@ -401,9 +386,7 @@ Item {
                             editable: true
                             value: parseInt(cmpRow.optValue, 10) || 0
                             onValueModified: {
-                                if (!secRoot.applyOption(cmpRow.optId, String(value))) {
-                                    value = parseInt(cmpRow.optValue, 10) || 0
-                                }
+                                secRoot.applyOption(cmpRow.optId, String(value))
                             }
                         }
 
@@ -417,10 +400,9 @@ Item {
                                 implicitHeight: 30
                                 text: cmpRow.optValue
                                 placeholderText: cmpRow.optDefault
+                                validator: RegularExpressionValidator { regularExpression: cmpRow.optPattern.length > 0 ? new RegExp(cmpRow.optPattern) : new RegExp(".*") }
                                 onAccepted: {
-                                    if (!secRoot.applyOption(cmpRow.optId, text)) {
-                                        text = cmpRow.optValue
-                                    }
+                                    secRoot.applyOption(cmpRow.optId, text)
                                 }
                             }
                             SgButton {
@@ -430,9 +412,7 @@ Item {
                                 text: I18n.t("common.apply")
                                 enabled: cmpField.text !== cmpRow.optValue
                                 onClicked: {
-                                    if (!secRoot.applyOption(cmpRow.optId, cmpField.text)) {
-                                        cmpField.text = cmpRow.optValue
-                                    }
+                                    secRoot.applyOption(cmpRow.optId, cmpField.text)
                                 }
                             }
                         }

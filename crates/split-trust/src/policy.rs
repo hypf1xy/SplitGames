@@ -121,10 +121,9 @@ pub fn check_forbidden_extension(rel_path: &str) -> Result<(), TrustError> {
     }
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
     let lower = file_name.to_ascii_lowercase();
-    if let Some((_, rest)) = lower.split_once(".so.")
-        && !rest.is_empty()
-        && rest.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    {
+    // Any `.so` segment (`.so`, `.so.1`, `.so.1a`, `.so.dev`, `.so.1.so.2`)
+    // is forbidden — not just digit-only version suffixes.
+    if lower.split('.').skip(1).any(|part| part == "so") {
         return Err(TrustError::ForbiddenBinary {
             path: rel_path.to_string(),
             reason: "versioned shared library (.so.*) is forbidden in .sgh packages".to_string(),

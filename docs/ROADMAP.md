@@ -1,6 +1,6 @@
 # SplitGames v3 Roadmap
 
-Last updated: 2026-12-20
+Last updated: 2026-12-31 (HEAD `b4c0659`, tag `v3.5.0`; Faz 0–5 / P0–P3 detayları `docs/specs/PROGRESS.md`)
 Repository: https://github.com/hypf1xy/SplitGames
 Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
 
@@ -95,9 +95,11 @@ Default branch: `main` (previous Python/PySide6 v2.0.1 is on `legacy-python`)
    - [x] Fullscreen gamepad UI mode (`split-gui-rs --gamepad`, 1280x800 + auto `padNav`); optional `systemd-sysext` remains backlog.
    - Test and document Hyprland and `niri` backends with screenshots.
 
-## Next chat starter prompt
+## Current state (2026-12-31)
 
-Read `AGENTS.md` and `docs/ROADMAP.md` (bundled in `splitgames-handoff.txt`) and implement **P0 (v3.0.1)** step by step:
-1. Verify current repo state (`git status`, `git log -n 5 --oneline`).
-2. Add the app icon under `assets/icons/`, update `ci.yml` (`shellcheck` + `split-gui` build/smoke), update GitHub topics, add `dependabot.yml` / issue templates / `CONTRIBUTING.md`, clean up `qmllint` noise in `split-update`, and add `STATUS=` + `SO_LOCK_FILTER` logging to `split-lan-relay`.
-3. Give copy-pasteable commands step by step and verify each change before committing.
+- P0–P2 above are completed; Faz 0–5 / P0–P3 (including P3-05 GUI Recipe
+  Builder `898ae5a` and P3-06 packaging parity) are recorded in
+  `docs/specs/PROGRESS.md`. Release `v3.5.0` (`b4c0659`) is tagged.
+- Remaining: real-hardware testing (`docs/HARDWARE_TEST_PLAN.md`, human
+  observation only — agent must not launch games) and optional follow-ups in
+  `docs/BLUEPRINT_STATUS.md`.

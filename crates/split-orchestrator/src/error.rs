@@ -28,28 +28,28 @@ pub enum OrchestratorError {
     #[error("E_DEPENDENCY_MISSING: {0}")]
     DependencyMissing(String),
 
-    #[error("E_VFS_FAILED: I/O error during {context}: {source}")]
+    #[error("E_IO_FAILED: I/O error during {context}: {source}")]
     Io {
         context: String,
         #[source]
         source: std::io::Error,
     },
 
-    #[error("E_PROBE_FAILED: seat {seat} exited unexpectedly with code {exit_code:?}: {detail}")]
+    #[error("E_SEAT_CRASHED: seat {seat} exited unexpectedly with code {exit_code:?}: {detail}")]
     SeatCrashed {
         seat: u8,
         exit_code: Option<i32>,
         detail: String,
     },
 
-    #[error("E_PROBE_FAILED: invalid state transition from {from} to {to}: {reason}")]
+    #[error("E_INVALID_TRANSITION: invalid state transition from {from} to {to}: {reason}")]
     InvalidTransition {
         from: String,
         to: String,
         reason: String,
     },
 
-    #[error("E_PROBE_FAILED: session interrupted by {signal}")]
+    #[error("E_INTERRUPTED: session interrupted by {signal}")]
     Interrupted { signal: String },
 }
 
@@ -64,11 +64,12 @@ impl OrchestratorError {
     pub const fn code(&self) -> ErrorCode {
         match self {
             Self::ReadyTimeout(_) => ErrorCode::ReadyTimeout,
-            Self::ProbeFailed(_)
-            | Self::SeatCrashed { .. }
-            | Self::InvalidTransition { .. }
-            | Self::Interrupted { .. } => ErrorCode::ProbeFailed,
-            Self::Overlay(_) | Self::Io { .. } => ErrorCode::VfsFailed,
+            Self::ProbeFailed(_) => ErrorCode::ProbeFailed,
+            Self::SeatCrashed { .. } => ErrorCode::SeatCrashed,
+            Self::InvalidTransition { .. } => ErrorCode::InvalidTransition,
+            Self::Interrupted { .. } => ErrorCode::Interrupted,
+            Self::Overlay(_) => ErrorCode::VfsFailed,
+            Self::Io { .. } => ErrorCode::IoFailed,
             Self::Mesh(_) => ErrorCode::NetnsFailed,
             Self::CapabilityDenied(_) => ErrorCode::CapabilityDenied,
             Self::InvalidConfig(_) => ErrorCode::SchemaInvalid,
@@ -82,13 +83,25 @@ impl OrchestratorError {
 
     pub fn to_cli_envelope(&self, stage: impl Into<String>) -> CliErrorEnvelope {
         let code = self.code();
+        let suggestion = match self {
+            Self::DependencyMissing(msg) => Some(format!(
+                "Install or enable the missing dependency: {msg}"
+            )),
+            Self::CapabilityDenied(msg) => Some(format!(
+                "Reduce the requested capability or grant it in the recipe: {msg}"
+            )),
+            Self::ReadyTimeout(_) => Some("Increase the readiness timeout or check the child log.".into()),
+            Self::SeatCrashed { .. } => Some("Check the seat log and restart the session.".into()),
+            Self::InvalidTransition { .. } => Some("Do not force state transitions; restart the session.".into()),
+            _ => None,
+        };
         CliErrorEnvelope {
             schema: CliErrorEnvelope::SCHEMA.to_string(),
             code,
             exit_code: code.exit_code(),
             stage: stage.into(),
             message: self.to_string(),
-            suggestion: None,
+            suggestion,
         }
     }
 }

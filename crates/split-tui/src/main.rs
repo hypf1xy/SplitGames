@@ -205,7 +205,10 @@ impl App {
                 self.persist_option(&spec.id, spec.choices[next_idx].clone());
             }
             OptionType::Int => {
-                let cur_n = cur.parse::<i64>().unwrap_or(0);
+                let Ok(cur_n) = cur.parse::<i64>() else {
+                    self.msg = format!("Invalid integer for {}: {cur}", spec.id);
+                    return;
+                };
                 let delta = if dir == 0 { 1 } else { dir };
                 let mut next = cur_n.saturating_add(delta);
                 if let Some(lo) = spec.min {
@@ -249,7 +252,7 @@ impl App {
                 KeyCode::Backspace => {
                     self.opt_text_buf.pop();
                 }
-                KeyCode::Char(c) if !c.is_control() => {
+                KeyCode::Char(c) if !c.is_control() && self.opt_text_buf.len() < 512 => {
                     self.opt_text_buf.push(c);
                 }
                 _ => {}
@@ -335,8 +338,8 @@ impl App {
             KeyCode::Char('p') => self.swap_p = !self.swap_p,
             KeyCode::Char('r') => {
                 let (games, load_warns) = load_all_games_with_warnings(&self.paths);
-                for w in &load_warns {
-                    eprintln!("[split-tui] WARN: {w}");
+                if !load_warns.is_empty() {
+                    self.msg = format!("Refreshed. Warnings: {}", load_warns.join("; "));
                 }
                 self.games = games;
                 if !self.games.is_empty() {
@@ -373,6 +376,7 @@ impl App {
             KeyCode::Char('x') if !self.games.is_empty() => {
                 let sg = self.games[self.sel].0.clone();
                 self.msg = match Command::new(bin_path(&self.paths, "split-stop"))
+                    .arg("--")
                     .arg(&sg)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -387,6 +391,7 @@ impl App {
                 let sg = self.games[self.sel].0.clone();
                 let mut cmd = Command::new(bin_path(&self.paths, "split-run"));
                 cmd.args([
+                    "--",
                     sg.as_str(),
                     "--players",
                     &self.players.to_string(),
@@ -409,13 +414,35 @@ impl App {
                 if WMS[self.wm_i] != "auto" {
                     cmd.args(["--wm", WMS[self.wm_i]]);
                 }
-                match cmd.output() {
-                    Ok(out) if out.status.success() => {
-                        self.msg = format!("Launched {sg} (rc=0)");
-                    }
-                    Ok(out) => {
-                        let rc = out.status.code().unwrap_or(1);
-                        self.msg = format!("Failed (rc={rc})");
+                // Spawn + poll with a 10s deadline instead of blocking
+                // `output()` unbounded on the UI thread.
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                match cmd.spawn() {
+                    Ok(mut child) => {
+                        loop {
+                            match child.try_wait() {
+                                Ok(Some(status)) if status.success() => {
+                                    self.msg = format!("Launched {sg} (rc=0)");
+                                    break;
+                                }
+                                Ok(Some(status)) => {
+                                    self.msg = format!("Failed (rc={})", status.code().unwrap_or(1));
+                                    break;
+                                }
+                                Ok(None) if std::time::Instant::now() >= deadline => {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    self.msg = format!("Launch timed out after 10s: {sg}");
+                                    break;
+                                }
+                                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                                Err(e) => {
+                                    self.msg = format!("Launch error: {e}");
+                                    break;
+                                }
+                            }
+                        }
                     }
                     Err(e) => {
                         self.msg = format!("Launch error: {e}");

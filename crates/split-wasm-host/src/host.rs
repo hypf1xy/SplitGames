@@ -36,13 +36,14 @@ pub type HostError = splitgames::handler::types::HostError;
 pub type CapabilityKind = splitgames::handler::types::CapabilityKind;
 
 fn alias_to_host_error(e: AliasError, kind: CapabilityKind) -> HostError {
+    // Guest-facing errors must not leak host paths (e.g. lstat /home/...).
     match e {
         AliasError::UnknownAlias(_) | AliasError::PolicyDenied(_) => {
             HostError::PolicyDenied(kind)
         }
-        AliasError::InvalidArgument(m) => HostError::InvalidArgument(m),
-        AliasError::NotFound(m) => HostError::NotFound(m),
-        AliasError::Io(m) => HostError::IoError(m),
+        AliasError::InvalidArgument(_) => HostError::InvalidArgument("invalid alias argument".into()),
+        AliasError::NotFound(_) => HostError::NotFound("alias path not found".into()),
+        AliasError::Io(_) => HostError::IoError("alias I/O error".into()),
     }
 }
 
@@ -92,13 +93,25 @@ impl HostState {
     }
     fn read_file(&self, path: &PathBuf) -> Result<Vec<u8>, HostError> {
         reject_symlink(path).map_err(|e| alias_to_host_error(e, CapabilityKind::FsRead))?;
-        let bytes = fs::read(path).map_err(|e| {
+        let mut file = fs::File::open(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                HostError::NotFound(path.display().to_string())
+                HostError::NotFound("file not found".into())
             } else {
-                HostError::IoError(e.to_string())
+                HostError::IoError("file open failed".into())
             }
         })?;
+        // Fail before allocating: metadata check first, then a bounded read
+        // (`take(MAX + 1)`) so a growing file cannot exceed the quota in RAM.
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_READ_BYTES as u64
+        {
+            return Err(HostError::QuotaExceeded);
+        }
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        std::io::Read::take(&mut file, (MAX_READ_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| HostError::IoError(e.to_string()))?;
         if bytes.len() > MAX_READ_BYTES {
             return Err(HostError::QuotaExceeded);
         }
@@ -111,7 +124,7 @@ impl HostState {
         reject_symlink(path).map_err(|e| alias_to_host_error(e, CapabilityKind::FsWrite))?;
         let parent = path.parent().ok_or(HostError::InvalidArgument("no parent".into()))?;
         if !parent.is_dir() {
-            return Err(HostError::NotFound(parent.display().to_string()));
+            return Err(HostError::NotFound("parent directory not found".into()));
         }
         fs::write(path, data).map_err(|e| HostError::IoError(e.to_string()))?;
         Ok(())
@@ -229,11 +242,22 @@ impl splitgames::handler::host_fs_and_patch::Host for HostState {
                 matches.len()
             ))));
         }
-        let pos = if offset != 0 { offset as usize } else { matches.first().copied().unwrap_or(0) };
-        if pos + repl.len() > bytes.len() {
+        let pos = if offset != 0 {
+            offset as usize
+        } else {
+            match matches.first().copied() {
+                Some(p) => p,
+                None => return Ok(Err(HostError::InvalidArgument("no AOB match for offset 0".into()))),
+            }
+        };
+        let end = match pos.checked_add(repl.len()) {
+            Some(e) => e,
+            None => return Ok(Err(HostError::InvalidArgument("replacement overflow".into()))),
+        };
+        if end > bytes.len() {
             return Ok(Err(HostError::InvalidArgument("replacement out of bounds".into())));
         }
-        bytes[pos..pos + repl.len()].copy_from_slice(&repl);
+        bytes[pos..end].copy_from_slice(&repl);
         Ok(self.write_file(&path, &bytes).map(|_| matches.len() as u32))
     }
 }
@@ -246,28 +270,55 @@ impl splitgames::handler::host_events::Host for HostState {
     }
 }
 
+/// Upper bound for host wait imports: the largest per-hook budget
+/// (`HookKind::OnReady` = 60 s). Guests cannot block the host thread for
+/// `u32::MAX` ms (~49 days); values above the bound are clamped.
+pub const MAX_WAIT_MS: u32 = 60_000;
+
+fn validate_wait_seat(seat: u8) -> Result<(), HostError> {
+    if !(1..=4).contains(&seat) {
+        return Err(HostError::InvalidArgument(format!(
+            "seat {seat} outside 1..=4"
+        )));
+    }
+    Ok(())
+}
+
 // --- host-events (async, host-driven poll) ---
 impl splitgames::handler::host_events::HostWithStore<HostState> for HostState {
-    fn wait_window_mapped(accessor: &Accessor<HostState, HostState>, _seat: u8, timeout_ms: u32) -> impl std::future::Future<Output = wasmtime::Result<Result<(), HostError>>> + Send {
+    fn wait_window_mapped(accessor: &Accessor<HostState, HostState>, seat: u8, _timeout_ms: u32) -> impl std::future::Future<Output = wasmtime::Result<Result<(), HostError>>> + Send {
         let allowed = accessor.with(|mut access| access.get().policy.allow_window_ipc);
         async move {
             if !allowed {
                 return Ok(Err(HostError::PolicyDenied(CapabilityKind::WindowIpc)));
             }
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-            while Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
+            if let Err(e) = validate_wait_seat(seat) {
+                return Ok(Err(e));
             }
-            Ok(Err(HostError::Timeout))
+            // No window-probe backend is wired into this host; fail honestly
+            // instead of sleeping until timeout and reporting a fake timeout.
+            Ok(Err(HostError::InvalidArgument(
+                "window probe backend not configured".into(),
+            )))
         }
     }
-    fn wait_port(accessor: &Accessor<HostState, HostState>, _seat: u8, protocol: String, port: u16, timeout_ms: u32) -> impl std::future::Future<Output = wasmtime::Result<Result<(), HostError>>> + Send {
+    fn wait_port(accessor: &Accessor<HostState, HostState>, seat: u8, protocol: String, port: u16, timeout_ms: u32) -> impl std::future::Future<Output = wasmtime::Result<Result<(), HostError>>> + Send {
         let allowed = accessor.with(|mut access| access.get().policy.allow_window_ipc);
         async move {
             if !allowed {
                 return Ok(Err(HostError::PolicyDenied(CapabilityKind::WindowIpc)));
             }
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            if let Err(e) = validate_wait_seat(seat) {
+                return Ok(Err(e));
+            }
+            if !matches!(protocol.as_str(), "tcp" | "udp") {
+                return Ok(Err(HostError::InvalidArgument(format!(
+                    "unsupported protocol {protocol:?}"
+                ))));
+            }
+            let deadline = Instant::now() + Duration::from_millis(
+                timeout_ms.min(MAX_WAIT_MS) as u64,
+            );
             while Instant::now() < deadline {
                 if port_listening(port, &protocol) {
                     return Ok(Ok(()));
@@ -277,17 +328,21 @@ impl splitgames::handler::host_events::HostWithStore<HostState> for HostState {
             Ok(Err(HostError::Timeout))
         }
     }
-    fn wait_log_match(accessor: &Accessor<HostState, HostState>, _seat: u8, _pattern: String, timeout_ms: u32) -> impl std::future::Future<Output = wasmtime::Result<Result<String, HostError>>> + Send {
+    fn wait_log_match(accessor: &Accessor<HostState, HostState>, seat: u8, _pattern: String, timeout_ms: u32) -> impl std::future::Future<Output = wasmtime::Result<Result<String, HostError>>> + Send {
         let allowed = accessor.with(|mut access| access.get().policy.allow_window_ipc);
         async move {
             if !allowed {
                 return Ok(Err(HostError::PolicyDenied(CapabilityKind::WindowIpc)));
             }
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-            while Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
+            if let Err(e) = validate_wait_seat(seat) {
+                return Ok(Err(e));
             }
-            Ok(Err(HostError::Timeout))
+            let _ = timeout_ms.min(MAX_WAIT_MS);
+            // No log backend is wired into this host; fail honestly instead
+            // of sleeping until timeout and reporting a fake timeout.
+            Ok(Err(HostError::InvalidArgument(
+                "log backend not configured".into(),
+            )))
         }
     }
 }
@@ -316,6 +371,9 @@ impl splitgames::handler::host_ui::Host for HostState {
 
 // --- helpers ---
 fn set_ini_key(text: &str, section: &str, key: &str, value: &str) -> String {
+    if section.contains(['\r', '\n']) || key.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+        return text.to_owned();
+    }
     let mut out = String::new();
     let mut in_target = false;
     let mut found = false;
@@ -328,10 +386,15 @@ fn set_ini_key(text: &str, section: &str, key: &str, value: &str) -> String {
             }
             in_target = trimmed[1..trimmed.len() - 1].trim() == section;
         }
-        if in_target && !found && trimmed.starts_with(key) && trimmed.contains('=') {
-            out.push_str(&format!("{key} = {value}\n"));
-            found = true;
-            continue;
+        if in_target && !found && trimmed.contains('=') {
+            // Exact key match only: compare the trimmed left-hand side, so
+            // `WidthOverride` never matches a `Width` patch.
+            let lhs = trimmed.split_once('=').map(|(l, _)| l.trim()).unwrap_or("");
+            if lhs == key {
+                out.push_str(&format!("{key} = {value}\n"));
+                found = true;
+                continue;
+            }
         }
         out.push_str(line);
         out.push('\n');
@@ -365,7 +428,15 @@ fn set_json_pointer(doc: &mut serde_json::Value, pointer: &str, value: serde_jso
             }
             serde_json::Value::Array(arr) => {
                 let idx = part.parse::<usize>().map_err(|_| format!("bad array index {part}"))?;
-                if idx >= arr.len() {
+                // Only `idx == len` may append a placeholder; sparse indices
+                // (`idx > len`) must error instead of panicking on `arr[idx]`.
+                if idx > arr.len() {
+                    return Err(format!(
+                        "array index {idx} out of bounds (len {})",
+                        arr.len()
+                    ));
+                }
+                if idx == arr.len() {
                     arr.push(serde_json::Value::Null);
                 }
                 &mut arr[idx]
@@ -454,20 +525,30 @@ fn find_aob(bytes: &[u8], pat: &[Option<u8>]) -> Vec<usize> {
 }
 
 fn port_listening(port: u16, protocol: &str) -> bool {
+    // Unknown protocols are fail-closed (never `true`).
+    if !matches!(protocol, "tcp" | "udp") {
+        return false;
+    }
     let hex = format!("{port:04X}");
     for path in ["/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"] {
+        let is_tcp = path.contains("tcp");
+        if (protocol == "tcp") != is_tcp {
+            continue;
+        }
         if let Ok(text) = fs::read_to_string(path) {
             for line in text.lines().skip(1) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() < 4 || !parts[0].ends_with(&format!(":{hex}")) {
                     continue;
                 }
-                let proto_ok = match protocol {
-                    "tcp" => path.contains("tcp"),
-                    "udp" => path.contains("udp"),
-                    _ => true,
+                // TCP LISTEN is `0A`; UDP bound sockets are `07`
+                // (unconnected) or `01` (connected) — never `0A`.
+                let state_ok = if is_tcp {
+                    parts[3] == "0A"
+                } else {
+                    matches!(parts[3], "07" | "01")
                 };
-                if proto_ok && parts[3] == "0A" {
+                if state_ok {
                     return true;
                 }
             }
@@ -534,12 +615,13 @@ fn map_guest_error(e: HandlerError) -> WasmHostError {
 }
 
 pub fn run_hook(opts: HostOptions) -> Result<HookResult, WasmHostError> {
-    // Signed-only gate, before any wasmtime work.
+    // Read the plugin exactly once; verification and loading both use this
+    // in-memory slice, so a file swapped between check and load cannot run.
+    let bytes = fs::read(&opts.plugin).map_err(|e| WasmHostError::Io(format!("read plugin: {e}")))?;
     if !opts.allow_unsigned {
         let Some(lock) = &opts.recipe_lock else {
             return Err(WasmHostError::Unsigned);
         };
-        let bytes = fs::read(&opts.plugin).map_err(|e| WasmHostError::Io(format!("read plugin: {e}")))?;
         verify_lock_hash(&bytes, lock)?;
     }
     let (timeout_ms, default_fuel) = opts.hook.budget();
@@ -568,7 +650,7 @@ pub fn run_hook(opts: HostOptions) -> Result<HookResult, WasmHostError> {
     store.set_epoch_deadline((timeout_ms / 10).max(1) + 2);
     store.epoch_deadline_trap();
 
-    let component = wasmtime::component::Component::from_file(&engine, &opts.plugin)
+    let component = wasmtime::component::Component::from_binary(&engine, &bytes)
         .map_err(|e| WasmHostError::Trap(format!("component load: {e}")))?;
     let mut linker = Linker::new(&engine);
     GameHandler::add_to_linker::<HostState, HostState>(&mut linker, |state: &mut HostState| &mut *state)
@@ -583,7 +665,10 @@ pub fn run_hook(opts: HostOptions) -> Result<HookResult, WasmHostError> {
     let stop = Arc::new(AtomicBool::new(false));
     let epoch_thread = run_epoch_thread(&engine, Arc::clone(&stop));
 
-    let result: Result<HookResult, WasmHostError> = match opts.hook {
+    // Inner closure: every `?` inside the match returns to here, so the
+    // epoch thread is always stopped and joined below (SG-12).
+    let result: Result<HookResult, WasmHostError> = (|| -> Result<HookResult, WasmHostError> {
+        match opts.hook {
         HookKind::BeforeLaunch => handler
             .call_before_launch(&mut store, &opts.ctx)
             .map_err(|e| WasmHostError::Trap(format!("before-launch trap: {e}")))?
@@ -639,7 +724,8 @@ pub fn run_hook(opts: HostOptions) -> Result<HookResult, WasmHostError> {
             }))
             .map_err(|e| WasmHostError::Trap(format!("run_concurrent: {e}")))?
         }
-    };
+        }
+    })();
 
     stop.store(true, Ordering::Relaxed);
     let _ = epoch_thread.join();
@@ -649,4 +735,69 @@ pub fn run_hook(opts: HostOptions) -> Result<HookResult, WasmHostError> {
         r.audit = store.data_mut().audit.clone();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_patch_matches_exact_key_only() {
+        let text = "[Video]\nWidth = 800\nWidthOverride = 900\n";
+        let out = set_ini_key(text, "Video", "Width", "1920");
+        assert!(out.contains("Width = 1920"));
+        assert!(out.contains("WidthOverride = 900"));
+        // Whitespace-tolerant exact LHS, wrong-section keys untouched.
+        let text2 = "[Other]\nWidth = 1\n[Video]\n  Width = 800\n";
+        let out2 = set_ini_key(text2, "Video", "Width", "1920");
+        assert!(out2.contains("[Other]\nWidth = 1"));
+        assert!(out2.contains("Width = 1920"));
+    }
+
+    #[test]
+    fn json_pointer_sparse_array_index_errors_without_panic() {
+        let mut doc = serde_json::json!([1]);
+        let err = set_json_pointer(&mut doc, "/10", serde_json::json!(2));
+        assert!(err.is_err());
+        // Append at len is allowed; traversal appends only one placeholder.
+        let mut doc2 = serde_json::json!([1]);
+        assert!(set_json_pointer(&mut doc2, "/1", serde_json::json!(2)).is_ok());
+        assert_eq!(doc2, serde_json::json!([1, 2]));
+        let mut doc3 = serde_json::json!([1]);
+        assert!(set_json_pointer(&mut doc3, "/10/x", serde_json::json!(2)).is_err());
+    }
+
+    #[test]
+    fn port_listening_rejects_unknown_protocol_and_closed_ports() {
+        assert!(!port_listening(59999, "sctp"));
+        assert!(!port_listening(59999, "tcp"));
+        assert!(!port_listening(59999, "udp"));
+        assert_eq!(MAX_WAIT_MS, 60_000);
+        assert!(validate_wait_seat(1).is_ok());
+        assert!(validate_wait_seat(0).is_err());
+        assert!(validate_wait_seat(5).is_err());
+    }
+
+    #[test]
+    fn read_file_enforces_quota_before_allocating_oversized_buffer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big = dir.path().join("big.bin");
+        std::fs::write(&big, vec![0u8; MAX_READ_BYTES + 1]).expect("write big");
+        let state = HostState {
+            policy: Policy::default(),
+            alias_roots: BTreeMap::new(),
+            audit: Vec::new(),
+            peer_ips: Vec::new(),
+            limits: StoreLimitsBuilder::new().memory_size(MAX_MEMORY_BYTES).build(),
+            table: ResourceTable::new(),
+            wasi: wasmtime_wasi::WasiCtx::builder().build(),
+        };
+        assert!(matches!(
+            state.read_file(&big),
+            Err(HostError::QuotaExceeded)
+        ));
+        let small = dir.path().join("small.bin");
+        std::fs::write(&small, b"ok").expect("write small");
+        assert_eq!(state.read_file(&small).expect("small ok"), b"ok".to_vec());
+    }
 }

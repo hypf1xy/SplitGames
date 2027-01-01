@@ -16,6 +16,8 @@ struct NamedStep {
 #[derive(Default)]
 struct RollbackInner {
     executed: AtomicBool,
+    /// Serializes rollback execution and late `register()` immediate runs.
+    exec_lock: Mutex<()>,
     steps: Mutex<Vec<NamedStep>>,
     errors: Mutex<Vec<(String, String)>>,
     executed_labels: Mutex<Vec<String>>,
@@ -42,14 +44,13 @@ impl RollbackRegistry {
         F: FnOnce() -> Result<(), String> + Send + 'static,
     {
         let label = label.into();
-        if self.inner.executed.load(Ordering::Acquire) {
-            self.run_single(NamedStep {
-                label,
-                action: Box::new(action),
-            });
-            return;
-        }
-
+        // Hold exec_lock so a late registration cannot run in parallel with
+        // an in-progress rollback (violating LIFO order).
+        let _exec = self
+            .inner
+            .exec_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut steps = self
             .inner
             .steps
@@ -72,6 +73,13 @@ impl RollbackRegistry {
     /// Executes all registered steps once in reverse (LIFO) order.
     /// Subsequent invocations return immediately with zero duplicate calls.
     pub fn rollback(&self) -> Vec<(String, String)> {
+        // Serialize concurrent rollbacks: a second caller waits for the
+        // first to finish instead of returning incomplete errors.
+        let _exec = self
+            .inner
+            .exec_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self
             .inner
             .executed
@@ -99,7 +107,8 @@ impl RollbackRegistry {
 
     fn run_single(&self, step: NamedStep) {
         let label = step.label;
-        let res = (step.action)();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (step.action)()))
+            .map_err(|_| "rollback step panicked".to_string());
         self.inner
             .executed_labels
             .lock()
@@ -118,7 +127,9 @@ impl RollbackRegistry {
     /// if the scope exits without [`DropGuard::dismiss`].
     pub fn into_drop_guard(self) -> DropGuard<Self, impl FnOnce(Self)> {
         DropGuard::new(self, |registry| {
-            let _ = registry.rollback();
+            for (label, err) in registry.rollback() {
+                eprintln!("rollback guard error for {label}: {err}");
+            }
         })
     }
 
@@ -167,6 +178,22 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(reg.executed_labels(), vec!["seat-1", "patch", "overlay"]);
+    }
+
+    #[test]
+    fn panicking_step_does_not_skip_remaining_steps() {
+        let reg = RollbackRegistry::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = Arc::clone(&ran);
+        reg.register("first", move || {
+            r.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        reg.register("panics", || -> Result<(), String> { panic!("boom") });
+        let errs = reg.rollback();
+        assert!(ran.load(Ordering::SeqCst));
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "panics");
     }
 
     #[test]

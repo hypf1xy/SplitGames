@@ -22,10 +22,13 @@ fn print_usage() {
 fn verify_registry_fail(e: split_trust::TrustError, json_mode: bool, stage: &str) -> i32 {
     let code = e.exit_code() as i32;
     if json_mode {
-        println!(
-            "{}",
-            serde_json::to_string(&e.to_cli_envelope(stage)).unwrap_or_default()
-        );
+        match serde_json::to_string(&e.to_cli_envelope(stage)) {
+            Ok(s) => println!("{s}"),
+            Err(e2) => {
+                eprintln!("ERROR: failed to serialize error envelope: {e2}");
+                return 1;
+            }
+        }
     } else {
         eprintln!("ERROR: {e}");
     }
@@ -45,8 +48,14 @@ fn verify_registry_cli(args: &[String]) -> i32 {
     let mut trust_policy_path: Option<String> = None;
     let mut trusted_root_path: Option<String> = None;
     let mut json_mode = false;
+    let mut seen_flags: Vec<&str> = Vec::new();
     let mut i = 4;
     while i < args.len() {
+        if seen_flags.contains(&args[i].as_str()) {
+            eprintln!("ERROR: Duplicate flag: {}", args[i]);
+            return 1;
+        }
+        seen_flags.push(args[i].as_str());
         match args[i].as_str() {
             "--trust-policy" if i + 1 < args.len() => {
                 trust_policy_path = Some(args[i + 1].clone());
@@ -71,6 +80,11 @@ fn verify_registry_cli(args: &[String]) -> i32 {
         return 1;
     };
     let read_file = |path: &str| -> Option<Vec<u8>> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+            eprintln!("ERROR: {path} is not a regular file under 64 MiB");
+            return None;
+        }
         std::fs::read(path).map_err(|e| {
             eprintln!("ERROR: read {path}: {e}");
         })
@@ -117,9 +131,15 @@ fn verify_registry_cli(args: &[String]) -> i32 {
                 "tlog_verified": report.tlog_verified,
             });
             if json_mode {
-                println!("{}", serde_json::to_string(&out).unwrap_or_default());
+                match serde_json::to_string(&out) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => { eprintln!("ERROR: serialize output: {e}"); return 1; }
+                }
             } else {
-                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                match serde_json::to_string_pretty(&out) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => { eprintln!("ERROR: serialize output: {e}"); return 1; }
+                }
             }
             0
         }
@@ -128,7 +148,7 @@ fn verify_registry_cli(args: &[String]) -> i32 {
 }
 
 fn scan_cli_main(args: &[String]) -> i32 {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         println!("Usage: splitgames scan <game_dir> [--max-depth N]");
         return 0;
     }
@@ -167,7 +187,10 @@ fn scan_cli_main(args: &[String]) -> i32 {
                 "profile": detected,
                 "validation_warnings": validation_warnings,
             });
-            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            match serde_json::to_string_pretty(&out) {
+                Ok(s) => println!("{s}"),
+                Err(e) => { eprintln!("ERROR: serialize output: {e}"); return 1; }
+            }
             0
         }
         Err(e) => {

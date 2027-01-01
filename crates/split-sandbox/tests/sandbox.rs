@@ -184,6 +184,11 @@ fn vfs_6layer_enforces_gamedir_immutability_and_drop_guard_rollback() {
     let opts = build_kernel_overlayfs_opts(&["/a".into(), "/b".into()], "/u", "/w").expect("opts");
     assert!(opts.contains(KERNEL_OVERLAYFS_SAFE_OPTS));
 
+    // Comma / backslash / newline paths must not inject mount options.
+    let comma_dir = tmp.path().join("dir,with,comma");
+    assert!(safe_overlay_arg(&comma_dir, &tmp.path().join("links2"), "C").is_err());
+    assert!(safe_overlay_arg(Path::new("/tmp/a\\b"), &tmp.path().join("links2"), "C").is_err());
+
     // Colon rewriting via symlink.
     let colon_dir = tmp.path().join("dir:with:colon");
     fs::create_dir_all(&colon_dir).expect("colon dir");
@@ -279,6 +284,31 @@ fn bwrap_rejects_old_or_setuid_and_masks_sensitive_home_and_hidraw() {
 }
 
 #[test]
+fn bwrap_rw_bind_via_symlinked_ancestor_into_gamedir_denied() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let game = tmp.path().join("game");
+    fs::create_dir_all(&game).expect("create game dir");
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&game, &link).expect("symlink to game dir");
+    let mut cfg = BwrapConfig::new(
+        1,
+        tmp.path().join("home"),
+        tmp.path().join("run"),
+    );
+    cfg.game_dir_ro = Some(game.clone());
+    cfg.rw_binds = vec![link.join("save")];
+    assert_eq!(
+        build_bwrap_plan(&cfg).unwrap_err().code(),
+        ErrorCode::CapabilityDenied
+    );
+    // A sibling under the temp root (not inside game) is allowed.
+    let mut ok = BwrapConfig::new(1, tmp.path().join("home"), tmp.path().join("run"));
+    ok.game_dir_ro = Some(game.clone());
+    ok.rw_binds = vec![tmp.path().join("saves")];
+    assert!(build_bwrap_plan(&ok).is_ok());
+}
+
+#[test]
 fn landlock_hard_v1_blocks_etc_and_ssh_with_eacces() {
     let Some(host_abi) = query_host_landlock_abi() else {
         eprintln!("SKIPPED: host kernel does not support Landlock");
@@ -371,6 +401,8 @@ fn landlock_best_effort_blocks_unauthorized_etc_ssh_and_ports() {
         vec![PortRule {
             proto: Protocol::Tcp,
             port: allowed_tcp_port,
+            allow_bind: true,
+            allow_connect: true,
         }],
     );
 
@@ -378,7 +410,10 @@ fn landlock_best_effort_blocks_unauthorized_etc_ssh_and_ports() {
     let udp_perm = PortPermission::from_port_rule(PortRule {
         proto: Protocol::Udp,
         port: 47584,
+        allow_bind: true,
+        allow_connect: false,
     });
+    assert!(udp_perm.allow_bind && !udp_perm.allow_connect);
     assert!(!udp_perm.to_access_net().is_empty());
 
     let handle = thread::spawn(move || {
@@ -433,6 +468,22 @@ fn landlock_best_effort_blocks_unauthorized_etc_ssh_and_ports() {
     });
 
     handle.join().expect("landlock best_effort thread panicked");
+}
+
+#[test]
+fn seccomp_extra_allowlist_rejects_escape_syscalls_and_arch_allowlist_is_runtime() {
+    let arch = current_target_arch().expect("arch");
+    for nr in [libc::SYS_mount, libc::SYS_ptrace, libc::SYS_bpf, libc::SYS_unshare] {
+        assert!(
+            build_seccomp_filter(SeccompProfileKind::StrictWorker, arch, &[nr]).is_err(),
+            "extra syscall {nr} must be rejected"
+        );
+    }
+    // GameLauncher filter compiles (clone/prctl/personality argument rules).
+    build_seccomp_filter(SeccompProfileKind::GameLauncher, arch, &[]).expect("game filter");
+    // Runtime arch: aarch64 allowlist must not contain x86_64 legacy numbers.
+    let aarch = split_sandbox::default_allowlist(SeccompProfileKind::StrictWorker, seccompiler::TargetArch::aarch64);
+    assert!(!aarch.contains(&libc::SYS_arch_prctl));
 }
 
 #[test]

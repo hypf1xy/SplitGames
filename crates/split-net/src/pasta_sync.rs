@@ -81,11 +81,15 @@ pub fn parse_bwrap_info_pid(json_str: &str) -> Result<u32, PastaSyncError> {
 
 /// Builds arguments to attach `pasta` to a blocked `bwrap` child user/net namespace.
 pub fn build_pasta_attach_args(cfg: &PastaAttachConfig) -> Result<Vec<String>, PastaSyncError> {
-    if cfg.child_pid < 2 {
+    if cfg.child_pid < 2 || cfg.child_pid > i32::MAX as u32 {
         return Err(PastaSyncError::InvalidChildPid(cfg.child_pid.to_string()));
     }
-    if cfg.dns_forward.parse::<IpAddr>().is_err() {
-        return Err(PastaSyncError::InvalidDnsForward(cfg.dns_forward.clone()));
+    match cfg.dns_forward.parse::<IpAddr>() {
+        Ok(ip) if ip.is_unspecified() => {
+            return Err(PastaSyncError::InvalidDnsForward(cfg.dns_forward.clone()));
+        }
+        Ok(_) => {}
+        Err(_) => return Err(PastaSyncError::InvalidDnsForward(cfg.dns_forward.clone())),
     }
     let pid_file_s = cfg
         .pasta_pid_file

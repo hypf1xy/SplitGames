@@ -35,7 +35,8 @@ Item {
     function parseSlots() {
         try {
             const p = JSON.parse(slotsJson || "[]")
-            return Array.isArray(p) ? p : []
+            if (!Array.isArray(p)) return []
+            return p.filter(s => s && typeof s.x === "number" && typeof s.y === "number" && typeof s.w === "number" && typeof s.h === "number" && typeof s.slot === "number")
         } catch (e) {
             return []
         }
@@ -74,6 +75,7 @@ Item {
                 return
             }
 
+            if (!slots[0] || typeof slots[0].x !== "number" || typeof slots[0].y !== "number" || typeof slots[0].w !== "number" || typeof slots[0].h !== "number") return
             let minX = slots[0].x, minY = slots[0].y
             let maxX = slots[0].x + slots[0].w, maxY = slots[0].y + slots[0].h
             for (let i = 1; i < slots.length; i++) {
@@ -87,6 +89,7 @@ Item {
 
             for (let idx = 0; idx < slots.length; idx++) {
                 const s = slots[idx]
+                if (!s || typeof s.x !== "number" || typeof s.y !== "number" || typeof s.w !== "number" || typeof s.h !== "number") continue
                 const rx = ((s.x - minX) / tw) * w
                 const ry = ((s.y - minY) / th) * h
                 const rw = (s.w / tw) * w
@@ -155,6 +158,7 @@ Item {
             const slots = preview.parsedSlots
             if (preview.hoveredIdx >= 0 && preview.hoveredIdx < slots.length) {
                 const s = slots[preview.hoveredIdx]
+                if (!s || typeof s.slot !== "number" || typeof s.w !== "number" || typeof s.h !== "number") return preview.monLabel + " — " + I18n.t("lib.layout_hint")
                 return "P" + s.slot + " · " + (s.profile || "") + " · " + s.w + "×" + s.h
                     + " · " + (s.pad_short || I18n.t("lib.no_pads"))
                     + "\n" + I18n.t("lib.layout_hint")

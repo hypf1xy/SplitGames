@@ -235,7 +235,12 @@ pub(super) fn resolve_proton(cfg: &Map<String, Value>) -> Option<PathBuf> {
         PathBuf::new()
     };
     let candidate = if !proton_exp.as_os_str().is_empty() && proton_exp.is_absolute() {
-        proton_exp
+        // Absolute / `~` paths must canonicalize and stay under the home dir.
+        let home_canon = home_dir().canonicalize().unwrap_or_else(|_| home_dir());
+        match proton_exp.canonicalize() {
+            Ok(canon) if canon.starts_with(&home_canon) => canon,
+            _ => PathBuf::new(),
+        }
     } else if !proton_name.is_empty()
         && !proton_exp
             .components()
@@ -298,6 +303,17 @@ pub(super) fn sanitized_base_env() -> HashMap<String, String> {
         }
     }
     for k in [
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "LD_DEBUG",
+        "LD_ORIGIN_PATH",
+        "LD_DYNAMIC_WEAK",
+        "PERL5OPT",
+        "RUBYOPT",
+        "NODE_OPTIONS",
+        "IFS",
+        "CDPATH",
         "STEAM_RUNTIME",
         "PRESSURE_VESSEL_RUNTIME",
         "LD_PRELOAD",

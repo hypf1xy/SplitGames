@@ -17,12 +17,17 @@ Basic.Dialog {
     property string slug: ""
 
     // Model QString qproperties are normalized to JS values here.
-    readonly property string dTierBefore: String(diffModel.tierBefore || "")
-    readonly property string dTierAfter: String(diffModel.tierAfter || "")
-    readonly property int dCount: diffModel.count
-    readonly property bool dTierRaised: diffModel.tierRaised
-    readonly property int dAdded: diffModel.addedCount
-    readonly property int dRemoved: diffModel.removedCount
+    property string approveError: ""
+    function permKindLabel(k) {
+        const v = I18n.t("perms." + k)
+        return v === "perms." + k ? k : v
+    }
+    readonly property string dTierBefore: diffModel ? String(diffModel.tierBefore || "") : ""
+    readonly property string dTierAfter: diffModel ? String(diffModel.tierAfter || "") : ""
+    readonly property int dCount: diffModel ? diffModel.count : 0
+    readonly property bool dTierRaised: diffModel ? diffModel.tierRaised : false
+    readonly property int dAdded: diffModel ? diffModel.addedCount : 0
+    readonly property int dRemoved: diffModel ? diffModel.removedCount : 0
 
     modal: true
     anchors.centerIn: parent
@@ -71,7 +76,10 @@ Basic.Dialog {
 
             ListView {
                 anchors.fill: parent
-                anchors.margins: 4
+                anchors.topMargin: 8
+                anchors.bottomMargin: 8
+                anchors.leftMargin: 4
+                anchors.rightMargin: 4
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 model: dlg.diffModel
@@ -85,7 +93,7 @@ Basic.Dialog {
                     width: ListView.view ? ListView.view.width : 300
                     height: 24
                     radius: Theme.radiusSm
-                    color: diffRow.diffChange === "added" ? Theme.okSoft
+                    color: diffRow.diffChange === "added" ? Theme.warnSoft
                          : (diffRow.diffChange === "removed" ? Theme.dangerSoft : "transparent")
 
                     RowLayout {
@@ -102,8 +110,8 @@ Basic.Dialog {
                         }
                         Text {
                             Layout.preferredWidth: 110
-                            text: diffRow.diffKind
-                            color: Theme.textMuted
+                            text: dlg.permKindLabel(diffRow.diffKind)
+                            color: diffRow.diffChange === "added" ? Theme.warn : Theme.textMuted
                             font.pixelSize: Theme.fontXs
                             elide: Text.ElideRight
                         }
@@ -118,6 +126,15 @@ Basic.Dialog {
                     }
                 }
             }
+        }
+
+        Text {
+            visible: dlg.approveError.length > 0
+            Layout.fillWidth: true
+            text: dlg.approveError
+            color: Theme.danger
+            font.pixelSize: Theme.fontSm
+            wrapMode: Text.WordWrap
         }
 
         RowLayout {
@@ -138,8 +155,9 @@ Basic.Dialog {
                 implicitHeight: 32
                 text: I18n.t("trust.approve")
                 onClicked: {
+                    if (dlg.slug.length === 0) { dlg.approveError = I18n.t("trust.no_slug"); return }
                     const err = String(dlg.backend.approveTrustUpdate(dlg.slug) || "")
-                    if (!err) dlg.accept()
+                    if (!err) { dlg.approveError = ""; dlg.accept() } else dlg.approveError = err
                 }
             }
         }

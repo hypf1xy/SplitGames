@@ -40,6 +40,14 @@ pub enum ErrorCode {
     ProbeFailed = 51,
     #[serde(rename = "E_DEPENDENCY_MISSING")]
     DependencyMissing = 60,
+    #[serde(rename = "E_IO_FAILED")]
+    IoFailed = 61,
+    #[serde(rename = "E_SEAT_CRASHED")]
+    SeatCrashed = 62,
+    #[serde(rename = "E_INVALID_TRANSITION")]
+    InvalidTransition = 63,
+    #[serde(rename = "E_INTERRUPTED")]
+    Interrupted = 64,
 }
 
 impl ErrorCode {
@@ -61,6 +69,10 @@ impl ErrorCode {
             Self::ReadyTimeout => "E_READY_TIMEOUT",
             Self::ProbeFailed => "E_PROBE_FAILED",
             Self::DependencyMissing => "E_DEPENDENCY_MISSING",
+            Self::IoFailed => "E_IO_FAILED",
+            Self::SeatCrashed => "E_SEAT_CRASHED",
+            Self::InvalidTransition => "E_INVALID_TRANSITION",
+            Self::Interrupted => "E_INTERRUPTED",
         }
     }
 

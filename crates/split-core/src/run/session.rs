@@ -102,7 +102,10 @@ pub(super) fn accumulate_process_counts(
         || tok_hit
         || exe_bn == target
         || ((comm == "main thread" || comm == stem15)
-            && parts.iter().any(|a| a.contains(target)))
+            && parts.iter().any(|a| {
+                path_basename(a) == target
+                    || a.split_whitespace().any(|tk| path_basename(tk) == target)
+            }))
     {
         counts.g_cnt += 1;
     }
@@ -138,6 +141,10 @@ pub(crate) fn tracked_userns_ids_for(sdir: &Path, slug: Option<&str>) -> Vec<(u6
         };
         if !slot_ok {
             continue;
+        }
+        match fs::symlink_metadata(entry.path()) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() && m.len() <= 8192 => {}
+            _ => continue,
         }
         let Ok(raw) = fs::read_to_string(entry.path()) else {
             continue;

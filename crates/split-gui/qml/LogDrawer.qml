@@ -6,7 +6,6 @@ import io.splitgames.ui
 Rectangle {
     id: drawer
     required property var backend
-    required property var pal
     property bool opened: false
 
     color: Theme.surface
@@ -19,7 +18,7 @@ Rectangle {
     }
     readonly property string activePath: {
         const idx = srcCombo.currentIndex
-        if (idx >= 0 && idx < sources.length) return sources[idx].path
+        if (idx >= 0 && idx < sources.length && sources[idx]) return sources[idx].path
         return "__gui__"
     }
     readonly property string shownText: activePath === "__gui__" ? drawer.backend.guiLogText : drawer.backend.logFileText
@@ -58,8 +57,8 @@ Rectangle {
                 model: drawer.sources.map(s => s.label)
             }
             Item { Layout.fillWidth: true }
-            SgButton { implicitHeight: 30; iconName: "copy"; text: drawer.width >= 600 ? I18n.t("common.copy") : ""; tipText: I18n.t("common.copy"); onClicked: drawer.backend.copyText(drawer.shownText, "Log copied.") }
-            SgButton { implicitHeight: 30; text: I18n.t("common.clear"); onClicked: drawer.backend.clearGuiLog() }
+            SgButton { implicitHeight: 30; iconName: "copy"; text: drawer.width >= 600 ? I18n.t("common.copy") : ""; tipText: I18n.t("common.copy"); onClicked: drawer.backend.copyText(drawer.shownText, I18n.tr("Log copied.", "Kayıt kopyalandı.")) }
+            SgButton { implicitHeight: 30; text: I18n.t("common.clear"); enabled: drawer.activePath === "__gui__"; onClicked: drawer.backend.clearGuiLog() }
             SgButton { implicitHeight: 30; variant: "ghost"; iconName: "close"; tipText: I18n.t("common.close"); onClicked: drawer.opened = false }
         }
 

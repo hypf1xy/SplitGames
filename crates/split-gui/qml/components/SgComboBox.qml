@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic as Basic
+import QtQuick.Window
 import QtQuick.Templates as T
 import io.splitgames.ui
 
@@ -10,7 +11,7 @@ T.ComboBox {
     implicitWidth: 150
     implicitHeight: 34
     leftPadding: 9
-    rightPadding: 26
+    rightPadding: 32
     font.pixelSize: Theme.fontSm
     hoverEnabled: true
 
@@ -51,6 +52,7 @@ T.ComboBox {
         highlighted: control.highlightedIndex === itemDel.index
         contentItem: Text {
             text: {
+                if (!itemDel.model) return ""
                 if (control.textRole.length > 0) {
                     const v = itemDel.model[control.textRole]
                     if (v !== undefined && v !== null) return String(v)
@@ -83,7 +85,7 @@ T.ComboBox {
         border.color: (control.visualFocus || control.popup.visible) ? Theme.accent : (control.hovered ? Theme.borderStrong : Theme.border)
     }
     popup: T.Popup {
-        y: control.height + 4
+        y: (Window.window && control.y + control.height + 4 + implicitHeight > Window.window.height) ? -implicitHeight - 4 : control.height + 4
         width: control.width
         implicitHeight: Math.min(contentItem.implicitHeight + 8, 280)
         padding: 4
@@ -104,7 +106,7 @@ T.ComboBox {
     }
     SgToolTip {
         anchorTarget: control
-        visible: control.tipText.length > 0 && control.hovered && !control.popup.visible
+        visible: control.tipText.length > 0 && (control.hovered || control.visualFocus) && !control.popup.visible
         text: control.tipText
     }
 }

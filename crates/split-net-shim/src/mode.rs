@@ -69,6 +69,8 @@ fn is_valid_ipv4_prefix(prefix: &str) -> bool {
         octets[idx] = val;
     }
     (1..=254).contains(&octets[0])
+        && octets[0] != 127
+        && !(224..=254).contains(&octets[0])
 }
 
 fn validate_ports(ports: &[u16]) -> Result<(), ModeValidationError> {
@@ -104,7 +106,13 @@ impl NetworkMode {
                 relay_ports,
                 ..
             } => {
-                if socket_path.as_os_str().is_empty() || !socket_path.is_absolute() {
+                if socket_path.as_os_str().is_empty()
+                    || !socket_path.is_absolute()
+                    || socket_path.as_os_str().len() > 107
+                    || socket_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
                     return Err(ModeValidationError::RelativePath(socket_path.clone()));
                 }
                 validate_ports(relay_ports)
@@ -181,5 +189,19 @@ mod tests {
             Err(ModeValidationError::RelativePath(_))
         ));
         assert!(NetworkMode::try_default_userspace_relay(Path::new("/run/user/1000")).is_ok());
+        for bad_prefix in ["127.0.0", "224.1.2", "254.0.0"] {
+            let m = NetworkMode::NetnsBridge {
+                bridge_name: "br-split".to_owned(),
+                subnet_prefix: bad_prefix.to_owned(),
+                relay_ports: vec![47584],
+            };
+            assert!(matches!(m.validate(), Err(ModeValidationError::InvalidSubnetPrefix(_))), "{bad_prefix}");
+        }
+        let traversal = NetworkMode::UserspaceRelay {
+            socket_path: PathBuf::from("/run/../run/lan.sock"),
+            relay_ports: vec![47584],
+            rewrite_broadcast: false,
+        };
+        assert!(matches!(traversal.validate(), Err(ModeValidationError::RelativePath(_))));
     }
 }

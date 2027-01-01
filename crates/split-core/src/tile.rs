@@ -90,6 +90,23 @@ fn parse_window_pid(window_id: &str) -> Option<i32> {
     raw.parse::<i32>().ok().filter(|&pid| pid > 0)
 }
 
+fn hyprland_selector(wid: &str) -> String {
+    // Only an explicit `pid:` prefix means PID; bare numerics are addresses.
+    if let Some(pid) = wid.strip_prefix("pid:").and_then(|r| r.parse::<i32>().ok()).filter(|&p| p > 0) {
+        format!("pid:{pid}")
+    } else {
+        format!("address:{wid}")
+    }
+}
+
+fn build_hyprland_release_cmd(window_id: &str) -> Result<String, BackendError> {
+    let wid = validate_window_id(window_id)?;
+    let selector = hyprland_selector(wid);
+    Ok(format!(
+        "dispatch unfloat {selector} ; dispatch setprop {selector} noborder 0"
+    ))
+}
+
 /// Builds a `hyprctl --batch` command string placing one seat window.
 pub fn build_hyprland_batch_cmd(
     window_id: &str,
@@ -98,13 +115,7 @@ pub fn build_hyprland_batch_cmd(
 ) -> Result<String, BackendError> {
     let wid = validate_window_id(window_id)?;
     let g = GeoRect::try_from(rect)?;
-    let selector = if wid.starts_with("0x") {
-        format!("address:{wid}")
-    } else if let Some(pid) = parse_window_pid(wid) {
-        format!("pid:{pid}")
-    } else {
-        format!("address:{wid}")
-    };
+    let selector = hyprland_selector(wid);
     let mut cmds = vec![
         format!("dispatch setfloating {selector}"),
         format!("dispatch resizewindowpixel exact {} {},{selector}", g.w, g.h),
@@ -206,6 +217,7 @@ impl KwinBackend {
             &extra,
             &pids,
             self.session_token.as_deref(),
+            guard.values().all(|sp| sp.borderless),
         ))
     }
 
@@ -346,11 +358,30 @@ impl CompositorBackend for HyprlandBackend {
 
     fn release_seat(&self, seat: u8) -> Result<(), BackendError> {
         validate_seat_id(seat)?;
-        let mut guard = self
-            .seats
-            .lock()
-            .map_err(|_| BackendError::Io("hyprland seat mutex poisoned".into()))?;
-        guard.remove(&seat);
+        let removed = {
+            let mut guard = self
+                .seats
+                .lock()
+                .map_err(|_| BackendError::Io("hyprland seat mutex poisoned".into()))?;
+            guard.remove(&seat)
+        };
+        if let Some(sp) = removed
+            && which("hyprctl").is_some()
+        {
+                let batch = build_hyprland_release_cmd(&sp.window_id)?;
+                let status = Command::new("hyprctl")
+                    .args(["--batch", &batch])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| BackendError::Io(format!("hyprctl exec failed: {e}")))?;
+                if !status.success() {
+                    return Err(BackendError::CommandFailed {
+                        backend: "hyprland",
+                        message: format!("hyprctl release exited with {status}"),
+                    });
+                }
+        }
         Ok(())
     }
 }
@@ -416,11 +447,30 @@ impl CompositorBackend for NiriBackend {
 
     fn release_seat(&self, seat: u8) -> Result<(), BackendError> {
         validate_seat_id(seat)?;
-        let mut guard = self
-            .seats
-            .lock()
-            .map_err(|_| BackendError::Io("niri seat mutex poisoned".into()))?;
-        guard.remove(&seat);
+        let removed = {
+            let mut guard = self
+                .seats
+                .lock()
+                .map_err(|_| BackendError::Io("niri seat mutex poisoned".into()))?;
+            guard.remove(&seat)
+        };
+        if let Some(sp) = removed
+            && which("niri").is_some()
+            && sp.window_id.bytes().all(|b| b.is_ascii_digit())
+        {
+                let status = Command::new("niri")
+                    .args(["msg", "action", "move-window-to-tiling", "--id", &sp.window_id])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| BackendError::Io(format!("niri exec failed: {e}")))?;
+                if !status.success() {
+                    return Err(BackendError::CommandFailed {
+                        backend: "niri",
+                        message: format!("niri release exited with {status}"),
+                    });
+                }
+        }
         Ok(())
     }
 }
@@ -1215,7 +1265,7 @@ pub fn validate_session_token(token: &str) -> bool {
 }
 
 fn build_kwin_js(geo: &[GeoRect], extra_matches: &[String], target_pids: &[i32]) -> String {
-    build_kwin_js_with_session(geo, extra_matches, target_pids, None)
+    build_kwin_js_with_session(geo, extra_matches, target_pids, None, true)
 }
 
 /// Builds a KWin 6 script that tracks windows by host `gamescope` PID (even across empty
@@ -1225,6 +1275,7 @@ pub fn build_kwin_js_with_session(
     extra_matches: &[String],
     target_pids: &[i32],
     session_token: Option<&str>,
+    borderless: bool,
 ) -> String {
     let geo_j = serde_json::to_string(geo).unwrap_or_else(|_| "[]".into());
     let extra_j = serde_json::to_string(extra_matches).unwrap_or_else(|_| "[]".into());
@@ -1237,7 +1288,7 @@ pub fn build_kwin_js_with_session(
         "(function() {".to_string(),
         "  var sgRoot = (typeof globalThis !== 'undefined') ? globalThis : (this || null);".into(),
         "  if (sgRoot && sgRoot.__sgCleanup) { try { sgRoot.__sgCleanup(); } catch (e) {} }".into(),
-        format!("  var geo = {geo_j}; var extra = {extra_j}; var targetPids = {pids_j}; var sessionToken = {tok_j};"),
+        format!("  var geo = {geo_j}; var extra = {extra_j}; var targetPids = {pids_j}; var sessionToken = {tok_j}; var borderless = {borderless};"),
         "  var wsConns = [], winConns = {}, watched = {}, retries = {};".into(),
         "  function isTarget(w) {".into(),
         "    if (!w || w.deleted || w.desktopWindow || w.popupWindow) return false;".into(),
@@ -1258,7 +1309,7 @@ pub fn build_kwin_js_with_session(
         "  if (sgRoot) { sgRoot.__sgCleanup = cleanup; sgRoot.__sgSessionToken = sessionToken; }".into(),
         "  function listWins() { if (workspace && workspace.windowList) return workspace.windowList(); if (workspace && workspace.clientList) return workspace.clientList(); return []; }".into(),
         "  function enforceGeom(w, g, wid, keepTop) {".into(),
-        "    try { if (w.fullScreen) w.fullScreen = false; w.setMaximize(false, false); w.noBorder = true; w.keepAbove = keepTop; } catch (e) {}".into(),
+        "    try { if (w.fullScreen) w.fullScreen = false; w.setMaximize(false, false); w.noBorder = borderless; w.keepAbove = keepTop; } catch (e) {}".into(),
         "    try { var fg = w.frameGeometry; if (!fg || Math.abs(fg.x - g.x) > 1 || Math.abs(fg.y - g.y) > 1 || Math.abs(fg.width - g.w) > 1 || Math.abs(fg.height - g.h) > 1) { if ((retries[wid] || 0) < 8) { retries[wid] = (retries[wid] || 0) + 1; w.frameGeometry = {x: g.x, y: g.y, width: g.w, height: g.h}; } } else { retries[wid] = 0; } } catch (e) {}".into(),
         "  }".into(),
         "  function tileAll() { if (disposed || tiling) return; tiling = true; try {".into(),
@@ -1596,6 +1647,7 @@ mod tests {
             &[],
             &[4321],
             Some("sess_2026-abcd"),
+            true,
         );
         assert!(js.contains(r#"var sessionToken = "sess_2026-abcd""#));
         assert!(js.contains("rc === ''"));
@@ -1604,7 +1656,8 @@ mod tests {
         assert!(js.contains("function onAdded(w)"));
         assert!(js.contains("cs[j].sig.disconnect"));
 
-        let bad = build_kwin_js_with_session(&[], &[], &[1], Some("bad;quote"));
+        let bad = build_kwin_js_with_session(&[], &[], &[1], Some("bad;quote"), false);
+        assert!(bad.contains("var borderless = false"));
         assert!(bad.contains("var sessionToken = null"));
     }
 
@@ -1649,6 +1702,11 @@ mod tests {
         assert!(validate_window_id("").is_err());
 
         let rect = TileRect::new(0, 0, 960, 1080);
+        let release = build_hyprland_release_cmd("pid:4321").expect("release cmd");
+        assert!(release.contains("dispatch unfloat pid:4321"));
+        assert!(release.contains("noborder 0"));
+        let bare = build_hyprland_batch_cmd("4321", rect, true).expect("bare cmd");
+        assert!(bare.contains("address:4321"));
         let hypr = build_hyprland_batch_cmd("0xdeadbeef", rect, true).expect("hypr cmd");
         assert!(hypr.contains("dispatch setfloating address:0xdeadbeef"));
         assert!(hypr.contains("dispatch resizewindowpixel exact 960 1080,address:0xdeadbeef"));

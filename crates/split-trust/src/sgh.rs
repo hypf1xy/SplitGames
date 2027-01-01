@@ -245,6 +245,30 @@ fn validate_package_entries(
         None
     };
 
+    if let Some(ref lock) = recipe_lock
+        && !wasm_paths.is_empty()
+    {
+        let pinned: std::collections::HashSet<String> = lock
+            .artifacts
+            .iter()
+            .filter(|a| matches!(a.role, split_handler_spec::ArtifactRole::WasmPlugin))
+            .map(|a| a.sha256.to_ascii_lowercase())
+            .collect();
+        for rel in &wasm_paths {
+            let digest = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(files.get(rel).map(|v| v.as_slice()).unwrap_or(&[]));
+                hex::encode(h.finalize())
+            };
+            if !pinned.contains(&digest.to_ascii_lowercase()) {
+                return Err(TrustError::Schema(format!(
+                    ".wasm entry {rel:?} SHA-256 is not pinned in {RECIPE_LOCK_FILE}"
+                )));
+            }
+        }
+    }
+
     if let Some(ref rec) = recipe {
         if !wasm_paths.is_empty() && !rec.capabilities.allow_wasm_plugin {
             return Err(TrustError::CapabilityDenied(format!(
@@ -638,22 +662,21 @@ pub fn unpack_sgh_file(
     let dst_real = fs::canonicalize(dst_dir)
         .map_err(|e| TrustError::io(format!("canonicalize {}", dst_dir.display()), e))?;
 
+    // Anchor all writes to a dirfd opened with O_NOFOLLOW on the canonical
+    // destination; intermediate dirs and the leaf are opened via openat
+    // (mkdirat on ENOENT), so a parent swap after the checks cannot redirect
+    // the write outside dst_real.
+    use std::os::unix::fs::OpenOptionsExt;
+    let dst_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(&dst_real)
+        .map_err(|e| TrustError::io(format!("open dirfd {}", dst_real.display()), e))?;
+    let root_fd = std::os::fd::AsRawFd::as_raw_fd(&dst_file);
     for (rel, data) in &contents.files {
         let rel_path = Path::new(rel);
         ensure_no_symlink_components(&dst_real, rel_path)?;
-        let target = dst_real.join(rel_path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| TrustError::io(format!("create_dir_all {}", parent.display()), e))?;
-            let parent_real = fs::canonicalize(parent)
-                .map_err(|e| TrustError::io(format!("canonicalize {}", parent.display()), e))?;
-            if !parent_real.starts_with(&dst_real) {
-                return Err(TrustError::InvalidArchive(format!(
-                    "target parent escapes destination: {rel:?}"
-                )));
-            }
-        }
-        write_file_no_follow(&target, data)?;
+        write_via_dirfd(root_fd, rel_path, data, &dst_real)?;
     }
 
     Ok(contents.report)
@@ -673,6 +696,13 @@ pub(crate) fn read_regular_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| TrustError::io(format!("open {}", path.display()), e))?;
+    // Re-check on the opened fd (TOCTOU: lstat alone is not enough).
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(TrustError::InvalidArchive(format!(
+            "opened fd is not a regular file: {}",
+            path.display()
+        )));
+    }
     let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -708,18 +738,55 @@ pub(crate) fn ensure_no_symlink_components(base_real: &Path, rel: &Path) -> Resu
     Ok(())
 }
 
-fn write_file_no_follow(path: &Path, data: &[u8]) -> Result<(), TrustError> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| TrustError::io(format!("open write {}", path.display()), e))?;
-    file.write_all(data)
-        .map_err(|e| TrustError::io(format!("write {}", path.display()), e))?;
-    file.set_permissions(fs::Permissions::from_mode(0o644))
-        .map_err(|e| TrustError::io(format!("chmod {}", path.display()), e))?;
+fn write_via_dirfd(root_fd: libc::c_int, rel: &Path, data: &[u8], dst_real: &Path) -> Result<(), TrustError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::fd::FromRawFd;
+    let comps: Vec<std::ffi::OsString> = rel.components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_owned()),
+            _ => None,
+        })
+        .collect();
+    if comps.is_empty() {
+        return Err(TrustError::InvalidArchive(format!("empty rel path under {}", dst_real.display())));
+    }
+    let mut parent_fd = root_fd;
+    for comp in &comps[..comps.len() - 1] {
+        let cstr = CString::new(comp.as_bytes()).map_err(|_| TrustError::InvalidArchive("NUL in path component".to_string()))?;
+        // SAFETY: parent_fd is a live dirfd; cstr is valid.
+        let mut fd = unsafe { libc::openat(parent_fd, cstr.as_ptr(), libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            // SAFETY: mkdirat on the anchored parent fd.
+            let rc = unsafe { libc::mkdirat(parent_fd, cstr.as_ptr(), 0o700) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                return Err(TrustError::io(format!("mkdirat {}", comp.display()), std::io::Error::last_os_error()));
+            }
+            fd = unsafe { libc::openat(parent_fd, cstr.as_ptr(), libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        }
+        if fd < 0 {
+            return Err(TrustError::io(format!("openat dir {}", comp.display()), std::io::Error::last_os_error()));
+        }
+        if parent_fd != root_fd {
+            unsafe { libc::close(parent_fd) };
+        }
+        parent_fd = fd;
+    }
+    let last = CString::new(comps.last().unwrap().as_bytes()).map_err(|_| TrustError::InvalidArchive("NUL in path component".to_string()))?;
+    // SAFETY: parent_fd is a live dirfd; O_NOFOLLOW prevents leaf symlink swaps.
+    let fd = unsafe {
+        libc::openat(parent_fd, last.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644)
+    };
+    if fd < 0 {
+        if parent_fd != root_fd { unsafe { libc::close(parent_fd) }; }
+        return Err(TrustError::io(format!("openat write {}", rel.display()), std::io::Error::last_os_error()));
+    }
+    // SAFETY: fd is a fresh owned descriptor from openat.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let res = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    if parent_fd != root_fd { unsafe { libc::close(parent_fd) }; }
+    res.map_err(|e| TrustError::io(format!("write {}", rel.display()), e))?;
     Ok(())
 }
 
@@ -737,7 +804,8 @@ pub(crate) fn write_atomic_bytes(out_path: &Path, data: &[u8]) -> Result<(), Tru
     tmp.as_file()
         .sync_all()
         .map_err(|e| TrustError::io("sync temp file", e))?;
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644))
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))
         .map_err(|e| TrustError::io("chmod temp file", e))?;
     tmp.persist(out_path).map_err(|e| {
         TrustError::io(format!("persist {}", out_path.display()), e.error)

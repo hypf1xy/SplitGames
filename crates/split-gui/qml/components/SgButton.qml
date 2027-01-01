@@ -59,6 +59,7 @@ T.Button {
                 strokeColor: control.fgColor
             }
             Text {
+                width: control.text.length > 0 ? Math.max(0, control.width - control.leftPadding - control.rightPadding - (control.iconName.length > 0 ? control.iconSize + control.spacing : 0)) : 0
                 visible: control.text.length > 0
                 anchors.verticalCenter: parent.verticalCenter
                 text: control.text

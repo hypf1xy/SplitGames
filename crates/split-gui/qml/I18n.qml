@@ -11,21 +11,24 @@ QtObject {
     function tr(en, trStr) { return lang === "tr" ? trStr : en }
     function t(key) {
         const d = lang === "tr" ? trStrings : enStrings
-        if (d[key] !== undefined) return d[key]
-        if (enStrings[key] !== undefined) return enStrings[key]
+        if (Object.prototype.hasOwnProperty.call(d, key)) return d[key]
+        if (Object.prototype.hasOwnProperty.call(enStrings, key)) return enStrings[key]
         return key
     }
     function tf(key, vars) {
         let s = t(key)
         if (!vars || typeof vars !== "object") return s
-        const ks = Object.keys(vars)
-        for (let i = 0; i < ks.length; i++) s = s.split("{" + ks[i] + "}").join(String(vars[ks[i]]))
-        return s
+        // Single pass: only own properties, null/undefined become "".
+        return s.replace(/\{([^{}]+)\}/g, function(m, k) {
+            if (!Object.prototype.hasOwnProperty.call(vars, k)) return m
+            const v = vars[k]
+            return (v === null || v === undefined) ? "" : String(v)
+        })
     }
     function helpBody(key) {
         const d = lang === "tr" ? trHelp : enHelp
-        if (d[key] !== undefined) return d[key]
-        if (enHelp[key] !== undefined) return enHelp[key]
+        if (Object.prototype.hasOwnProperty.call(d, key)) return d[key]
+        if (Object.prototype.hasOwnProperty.call(enHelp, key)) return enHelp[key]
         return ""
     }
     function formatPadHint(b) {
@@ -56,8 +59,8 @@ QtObject {
         const opt = String(b.gpOptions || "")
         if (opt && opt !== "None") parts.push(opt + " " + tr("Edit", "Düzenle"))
         const fs = String(b.gpFullscreen || "")
-        if (fs && fs !== "None") parts.push(fs + " Big Picture")
-        return "Gamepad: " + parts.join(" · ")
+        if (fs && fs !== "None") parts.push(fs + " " + tr("Big Picture", "Büyük Resim"))
+        return tr("Gamepad:", "Oyun Kumanda:") + " " + parts.join(" · ")
     }
 
     readonly property var enStrings: ({
@@ -144,7 +147,7 @@ QtObject {
         "lib.saves": "Kayıtlar", "lib.overlay": "Katman", "lib.select_game": "Bir oyun seçin",
         "lib.sc_launch": "Ctrl+L Başlat", "lib.sc_stop": "Ctrl+K Durdur", "lib.sc_swap": "Ctrl+T Değiştir",
         "lib.no_pads": "Kontrolcü algılanmadı", "lib.keyboard": "Klavye",
-        "lib.pad_nav_hint": "Gamepad: D-Pad/Çubuk Gezin · LT/RT Oyuncu · LB/RB Sekme · X Düzen · Y Değiştir · A Başlat · Start Düzenle · Select Big Picture",
+        "lib.pad_nav_hint": "Oyun Kumanda: D-Pad/Çubuk Gezin · LT/RT Oyuncu · LB/RB Sekme · X Düzen · Y Değiştir · A Başlat · Start Düzenle · Select Büyük Resim",
         "lib.pad_nav_paused": "Oyun çalışırken, test açıkken veya pencere odakta değilken gamepad gezinmesi duraklatıldı.",
         "win.big_picture": "Big Picture",
         "win.normal_mode": "Normal",
@@ -156,7 +159,7 @@ QtObject {
         "bp.exit_title": "SplitGames Kapatılsın mı?",
         "bp.exit_body": "SplitGames tamamen kapatılsın mı?",
         "bp.exit_body_tasks": "{count} arka plan görevi hâlâ çalışıyor. Yine de kapatılsın mı?",
-        "bp.exit_hint": "A / Enter: Seç  ·  B / O / Esc: İptal",
+        "bp.exit_hint": "A / Enter: Onayla  ·  B / O / Esc: İptal",
         "dlg.unsaved_title": "Kaydedilmemiş Değişiklikler", "dlg.unsaved_body": "Kaydedilmemiş değişiklikler silinip çıkılsın mı?",
         "dlg.quit_title": "Görevler Çalışıyor", "dlg.quit_body": "{count} arka plan görevi hâlâ çalışıyor. Yine de çıkılsın mı?",
         "dlg.tray_hint": "Sistem tepsisine küçültüldü. Çıkmak için tepsi ikonuna sağ tıklayıp Çıkış'ı seçin.",
@@ -173,7 +176,7 @@ QtObject {
         "trust.pending_warning": "Başlatmadan önce izin değişiklikleri onaylanmalı.",
         "trust.review": "Değişiklikleri incele", "trust.update_title": "İzin değişiklikleri",
         "trust.update_body": "Bu oyunun tarifi izinlerini veya yetenek seviyesini değiştirdi. Farkı inceleyip başlatmadan önce onaylayın.",
-        "trust.approve": "Onayla", "trust.cancel": "Vazgeç",
+        "trust.approve": "Onayla", "trust.cancel": "İptal",
         "trust.tier_raise": "Yetenek seviyesi yükseltildi: {before} → {after}",
         "trust.diff_summary": "+{added} eklendi, −{removed} kaldırıldı",
         "perms.fs_read": "Dosya okuma", "perms.fs_write": "Dosya yazma", "perms.network_mode": "Ağ modu",
@@ -267,7 +270,7 @@ QtObject {
         "vkbasalt": "Kuruluysa vkBasalt keskinleştirme filtresini açar.",
         "grab_cursor": "Odaktayken fare imlecini oyuncu penceresi içinde kilitler.",
         "pause_between_starts": "Çakışmaları önlemek için P1–P4 açılışları arası bekleme (sn).",
-        "layout_mode": "3 oyunculu düzen: auto en uygununu seçer, 3x1 dikey, 1x3 yatay.",
+        "layout_mode": "3 oyunculu düzen: auto en uygununu seçer; 3x1 = 3 sütun yan yana (dikey bölünme), 1x3 = 3 satır üst üste (yatay bölünme).",
         "divider_px": "Bölünmüş pencereler arasındaki piksel boşluğu.",
         "border_color": "#RRGGBB biçiminde ayırıcı / arka plan rengi.",
         "player_monitors": "Her oyuncu için virgülle ayrılmış monitör sırası (ör. 0, 1).",
@@ -287,7 +290,7 @@ QtObject {
         "hidraw": "Ham kontrolcü HID erişimi: auto en uygununu seçer, false çakışmayı önler.",
         "allow_steam_input": "Steam sanal kollarını filtrelemeden oyunlara görünür bırakır.",
         "steam_appid": "Goldberg emülatörü ve kapak resmi aramada kullanılan Steam AppID.",
-        "goldberg_mode": "Steam LAN emülatörü: none, dll veya steamclient enjeksiyonu.",
+        "goldberg_mode": "Steam LAN emülatörü: yok, dll veya steamclient enjeksiyonu.",
         "goldberg_variant": "Experimental yeni API'ler içerir; regular daha hafif/eskidir.",
         "goldberg_win_dir": "Windows Goldberg DLL klasörü.",
         "goldberg_linux_dir": "Linux Goldberg kütüphane klasörü.",

@@ -25,6 +25,12 @@ Item {
     }
 
     function applyPerf(p) {
+        if (!p || !p.performance) {
+            perfRoot.loaded = false
+            perfRoot.editable = false
+            perfRoot.errMsg = I18n.tr("Performance settings could not be loaded.", "Performans ayarları yüklenemedi.")
+            return
+        }
         perfRoot.editable = !!p.editable
         perfRoot.loaded = true
         perfRoot.errMsg = ""
@@ -43,18 +49,23 @@ Item {
     function reload() {
         if (!perfRoot.slug) return
         let parsed = {}
-        try { parsed = JSON.parse(String(perfRoot.backend.loadPerformanceJson(perfRoot.slug) || "{}")) } catch (e) { parsed = {} }
+        try { parsed = JSON.parse(String(perfRoot.backend.loadPerformanceJson(perfRoot.slug) || "{}")) } catch (e) {
+            perfRoot.loaded = false
+            perfRoot.editable = false
+            perfRoot.errMsg = I18n.tr("Performance settings could not be parsed.", "Performans ayarları ayrıştırılamadı.")
+            return
+        }
         if (!parsed || !parsed.ok) {
             perfRoot.loaded = false
             perfRoot.editable = false
-            perfRoot.errMsg = String(parsed.error || I18n.tr("Performance settings could not be loaded.", "Performans ayarları yükülemedi."))
+            perfRoot.errMsg = String(parsed.error || I18n.tr("Performance settings could not be loaded.", "Performans ayarları yüklenemedi."))
             return
         }
         applyPerf(parsed)
     }
 
     function collect() {
-        const numOrNull = (v) => { const n = parseFloat(String(v || "")); return isNaN(n) ? null : n }
+        const numOrNull = (v) => { const n = Number(String(v || "")); return Number.isFinite(n) ? n : null }
         const weight = (v) => { const n = parseInt(v, 10) || 0; return n > 0 ? n : null }
         const tool = cbFrameGen.currentText
         return {
@@ -135,17 +146,17 @@ Item {
         SgSettingRow {
             label: I18n.tr("Sharpness", "Keskinlik")
             helpText: I18n.tr("gamescope --sharpness (0–20). Empty = unset.", "gamescope --sharpness (0–20). Boş = belirtilmemiş.")
-            SgTextField { id: tfSharpness; Layout.fillWidth: true; placeholderText: "0.0 – 20.0"; enabled: perfRoot.editable }
+            SgTextField { id: tfSharpness; Layout.fillWidth: true; placeholderText: "0.0 – 20.0"; enabled: perfRoot.editable; validator: RegularExpressionValidator { regularExpression: /^[0-9]*\.?[0-9]*$/ } }
         }
         SgSettingRow {
             label: I18n.tr("Render scale", "Render ölçeği")
             helpText: I18n.tr("gamescope -m maximum scale factor (0–4]. Empty = unset.", "gamescope -m maksimum ölçek çarpanı (0–4]. Boş = belirtilmemiş.")
-            SgTextField { id: tfScale; Layout.fillWidth: true; placeholderText: "1.0 – 4.0"; enabled: perfRoot.editable }
+            SgTextField { id: tfScale; Layout.fillWidth: true; placeholderText: "1.0 – 4.0"; enabled: perfRoot.editable; validator: RegularExpressionValidator { regularExpression: /^[0-9]*\.?[0-9]*$/ } }
         }
         SgSettingRow {
             label: I18n.tr("Prefer Vulkan device", "Vulkan cihazını tercih et")
             helpText: I18n.tr("PCI id like 1002:7300. Empty = unset.", "1002:7300 gibi PCI kimliği. Boş = belirtilmemiş.")
-            SgTextField { id: tfDevice; Layout.fillWidth: true; placeholderText: "1002:7300"; enabled: perfRoot.editable }
+            SgTextField { id: tfDevice; Layout.fillWidth: true; placeholderText: "1002:7300"; enabled: perfRoot.editable; validator: RegularExpressionValidator { regularExpression: /^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$/ } }
         }
         SgSettingRow {
             label: I18n.tr("Allow frame generation", "Frame üretimine izin ver")

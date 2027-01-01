@@ -180,12 +180,18 @@ pub(crate) fn validate_slot_config(cfg: &SlotSandboxConfig) -> Result<ValidatedS
         let rel = sock
             .strip_prefix(&cfg.runtime_dir)
             .map_err(|_| SandboxError::ForbiddenRuntimeSocket(sock_s.clone()))?;
+        let first = rel.components().next().and_then(|c| c.as_os_str().to_str());
+        let is_compositor = matches!(
+            first,
+            Some("hyprland") | Some("niri") | Some("sway")
+        ) || first.is_some_and(|f| f.starts_with("wayland"));
         if rel.as_os_str().is_empty()
             || rel == Path::new("bus")
             || rel.starts_with("systemd")
             || rel.starts_with("at-spi")
             || rel.starts_with("gnupg")
             || rel.starts_with("gpg-agent")
+            || is_compositor
         {
             return Err(SandboxError::ForbiddenRuntimeSocket(sock_s));
         }
@@ -251,7 +257,8 @@ pub(crate) fn validate_slot_config(cfg: &SlotSandboxConfig) -> Result<ValidatedS
             && (rel == Path::new("bus")
                 || rel.starts_with("systemd")
                 || rel.starts_with("at-spi")
-                || rel.starts_with("gnupg"))
+                || rel.starts_with("gnupg")
+                || rel.starts_with("gpg-agent"))
         {
             return Err(SandboxError::ForbiddenRuntimeSocket(s));
         }
@@ -322,6 +329,10 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
         bwrap_args.push("--unshare-ipc".to_owned());
     }
 
+    // tmpfs mounts must precede overlay mounts, otherwise a later
+    // `--tmpfs /tmp` / `--tmpfs <rt_dir>` would mask an overlay dest.
+    bwrap_args.extend(["--tmpfs".to_owned(), "/tmp".to_owned()]);
+    bwrap_args.extend(["--tmpfs".to_owned(), rt_dir.clone()]);
     if let Some(ref ovl) = cfg.overlay {
         if ovl.lowers.is_empty() {
             return Err(SandboxError::InvalidOverlay(
@@ -333,6 +344,11 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
             bwrap_args.extend(["--overlay-src".to_owned(), ls]);
         }
         let dest_s = validate_abs_path(&ovl.dest, "overlay.dest")?;
+        if dest_s.starts_with("/tmp") || dest_s.starts_with(&rt_dir) {
+            return Err(SandboxError::InvalidOverlay(
+                "overlay dest must not lie under /tmp or the runtime dir".to_owned(),
+            ));
+        }
         match (&ovl.upper_rw, &ovl.work_dir) {
             (Some(rw), Some(work)) => {
                 let rw_s = validate_abs_path(rw, "overlay.upper_rw")?;
@@ -350,8 +366,6 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
         }
     }
 
-    // Fresh /tmp avoids stale host sockets and root-owned .X11-unix UID 65534 errors.
-    bwrap_args.extend(["--tmpfs".to_owned(), "/tmp".to_owned()]);
     if let Some(dnum) = cfg.x11_socket_num {
         let xsock = format!("/tmp/.X11-unix/X{dnum}");
         bwrap_args.extend([
@@ -363,8 +377,6 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
         ]);
     }
 
-    // Mask host session bus, user systemd/private, and compositor sockets in one tmpfs layer.
-    bwrap_args.extend(["--tmpfs".to_owned(), rt_dir]);
     for sock_s in validated.allowed_runtime_sockets {
         bwrap_args.extend(["--bind".to_owned(), sock_s.clone(), sock_s]);
     }

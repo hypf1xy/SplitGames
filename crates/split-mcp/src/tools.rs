@@ -6,7 +6,7 @@
 //! `inspect_binary`, `diff_game_update` and `diff_logs` are pure.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -337,6 +337,23 @@ pub struct DiffGameUpdateOutput {
     pub suggested_patch: Option<String>,
 }
 
+/// Rejects any symlink component (intermediate or leaf) under `game_dir`.
+fn reject_symlink_components(game_dir: &Path, rel: &str) -> Result<(), McpError> {
+    let mut cur = game_dir.to_path_buf();
+    for comp in std::path::Path::new(rel).components() {
+        cur.push(comp);
+        if let Ok(m) = std::fs::symlink_metadata(&cur)
+            && m.file_type().is_symlink()
+        {
+            return Err(McpError::InvalidInput(format!(
+                "symlink component in {rel:?}: {}",
+                cur.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn diff_game_update(input: &DiffGameUpdateInput) -> Result<DiffGameUpdateOutput, McpError> {
     let recipe = parse_recipe_toml(&read_recipe(&PathBuf::from(&input.recipe_path))?)
         .map_err(|e| McpError::Spec(e.to_string()))?;
@@ -347,6 +364,7 @@ pub fn diff_game_update(input: &DiffGameUpdateInput) -> Result<DiffGameUpdateOut
 
     validate_safe_rel_path("launch.exe", &recipe.launch.exe)
         .map_err(|e| McpError::Spec(e.to_string()))?;
+    reject_symlink_components(&game_dir, &recipe.launch.exe)?;
     let exe_path = game_dir.join(&recipe.launch.exe);
     match read_capped_file(&exe_path, 64 * 1024 * 1024) {
         Ok(bytes) => {
@@ -371,6 +389,7 @@ pub fn diff_game_update(input: &DiffGameUpdateInput) -> Result<DiffGameUpdateOut
 
     for patch in &recipe.patches {
         validate_safe_rel_path("patch.file", &patch.file).map_err(|e| McpError::Spec(e.to_string()))?;
+        reject_symlink_components(&game_dir, &patch.file)?;
         let target = game_dir.join(&patch.file);
         match read_capped_file(&target, 64 * 1024 * 1024) {
             Ok(bytes) => match plan_aob_patch(&bytes, patch) {
@@ -389,6 +408,12 @@ pub fn diff_game_update(input: &DiffGameUpdateInput) -> Result<DiffGameUpdateOut
                     detail: e.to_string(),
                 }),
             },
+            Err(McpError::Oversize(_)) => {
+                aob_mismatches.push(AobMismatch {
+                    file: patch.file.clone(),
+                    detail: "patch target exceeds 64 MiB inspect cap".to_owned(),
+                });
+            }
             Err(_) => {
                 missing_paths.insert(patch.file.clone());
                 aob_mismatches.push(AobMismatch {
@@ -431,6 +456,7 @@ pub struct DiffLogsOutput {
 
 struct LogDigest {
     lines: usize,
+    malformed: usize,
     errors: BTreeSet<String>,
     events: BTreeSet<String>,
 }
@@ -439,6 +465,7 @@ fn digest_log(path: &PathBuf) -> Result<LogDigest, McpError> {
     let text = read_text_file(path, MAX_FILE_BYTES)?;
     let mut digest = LogDigest {
         lines: 0,
+        malformed: 0,
         errors: BTreeSet::new(),
         events: BTreeSet::new(),
     };
@@ -448,6 +475,7 @@ fn digest_log(path: &PathBuf) -> Result<LogDigest, McpError> {
         }
         digest.lines += 1;
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            digest.malformed += 1;
             continue;
         };
         if let Some(event) = value.get("event").and_then(|v| v.as_str())
@@ -475,9 +503,11 @@ pub fn diff_logs(input: &DiffLogsInput) -> Result<DiffLogsOutput, McpError> {
     let missing_events: Vec<String> = a.events.difference(&b.events).cloned().collect();
     Ok(DiffLogsOutput {
         summary: format!(
-            "a_lines={} b_lines={} added_errors={} missing_events={}",
+            "a_lines={} b_lines={} a_malformed={} b_malformed={} added_errors={} missing_events={}",
             a.lines,
             b.lines,
+            a.malformed,
+            b.malformed,
             added_errors.len(),
             missing_events.len()
         ),
@@ -506,8 +536,14 @@ pub struct ScreenshotOutput {
 }
 
 pub fn capture_tile_screenshot(input: &CaptureTileScreenshotInput, backends: &Backends) -> Result<ScreenshotOutput, McpError> {
-    if input.run_id.trim().is_empty() {
-        return Err(McpError::InvalidInput("run_id must be non-empty".to_owned()));
+    if input.run_id.trim().is_empty()
+        || input.run_id.contains('/')
+        || input.run_id.contains("..")
+        || input.run_id.contains('\0')
+    {
+        return Err(McpError::InvalidInput(
+            "run_id must be a non-empty single path component without `/` or `..`".to_owned(),
+        ));
     }
     if input.seat > 3 {
         return Err(McpError::InvalidInput("seat must be in 0..=3".to_owned()));

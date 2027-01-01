@@ -954,6 +954,14 @@
     "PortRule": {
       "type": "object",
       "properties": {
+        "allow_bind": {
+          "type": "boolean",
+          "default": true
+        },
+        "allow_connect": {
+          "type": "boolean",
+          "default": true
+        },
         "port": {
           "type": "integer",
           "format": "uint16",

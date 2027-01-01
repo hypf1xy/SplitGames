@@ -7,8 +7,8 @@
 //!
 //! Symlinks and special files (FIFOs, sockets, device nodes) are refused.
 
-use crate::atomic::{AtomicError, atomic_write_bytes, atomic_write_json, unix_timestamp};
-use crate::sha256::sha256_hex;
+use crate::atomic::{AtomicError, atomic_write_json, unix_timestamp};
+use crate::sha256::{Sha256Hasher, sha256_hex, sha256_reader_hex};
 use crate::validate::valid_slug;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -297,6 +297,19 @@ fn allocate_snapshot_dir(
     )))
 }
 
+fn streaming_sha256(path: &Path) -> Result<String, SaveGuardError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+        .map_err(SaveGuardError::from)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(SaveGuardError::UnsupportedFileType(path.to_path_buf()));
+    }
+    Ok(sha256_reader_hex(&mut f, MAX_SAVE_FILE_BYTES)?)
+}
+
 fn copy_and_verify(
     src: &Path,
     dst: &Path,
@@ -304,19 +317,68 @@ fn copy_and_verify(
     expected_sha256: &str,
     mode: u32,
 ) -> Result<(), SaveGuardError> {
-    let (data, _) = read_regular_file_checked(src)?;
-    let actual_src = sha256_hex(&data);
-    if actual_src != expected_sha256 {
-        return Err(SaveGuardError::IntegrityMismatch {
-            path: rel_key.to_owned(),
-            expected: expected_sha256.to_owned(),
-            actual: actual_src,
+    // Stream-copy in chunks, hashing the source once as it is written
+    // (no 256 MiB Vec materialization, no double read of the source).
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut src_f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(src)
+        .map_err(SaveGuardError::from)?;
+    if !src_f.metadata()?.file_type().is_file() {
+        return Err(SaveGuardError::UnsupportedFileType(src.to_path_buf()));
+    }
+    if src_f.metadata()?.len() > MAX_SAVE_FILE_BYTES {
+        return Err(SaveGuardError::FileTooLarge {
+            path: src.to_path_buf(),
+            size: src_f.metadata()?.len(),
+            limit: MAX_SAVE_FILE_BYTES,
         });
     }
     let safe_mode = if (mode & 0o777) == 0 { 0o600 } else { mode & 0o777 };
-    atomic_write_bytes(dst, &data, safe_mode)?;
-    let (written, _) = read_regular_file_checked(dst)?;
-    let actual_dst = sha256_hex(&written);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut dst_f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .custom_flags(nix::libc::O_CLOEXEC)
+        .mode(safe_mode)
+        .open(dst)
+        .map_err(SaveGuardError::from)?;
+    let mut hasher = Sha256Hasher::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = src_f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_SAVE_FILE_BYTES {
+            return Err(SaveGuardError::FileTooLarge {
+                path: src.to_path_buf(),
+                size: total,
+                limit: MAX_SAVE_FILE_BYTES,
+            });
+        }
+        hasher.update(&buf[..n]);
+        dst_f.write_all(&buf[..n])?;
+    }
+    dst_f.sync_all()?;
+    drop(dst_f);
+    let actual = hasher.finalize_hex();
+    if actual != expected_sha256 {
+        return Err(SaveGuardError::IntegrityMismatch {
+            path: rel_key.to_owned(),
+            expected: expected_sha256.to_owned(),
+            actual,
+        });
+    }
+    // Verify the written file by streaming hash (bounded memory).
+    let actual_dst = streaming_sha256(dst)?;
     if actual_dst != expected_sha256 {
         return Err(SaveGuardError::IntegrityMismatch {
             path: rel_key.to_owned(),
@@ -325,6 +387,23 @@ fn copy_and_verify(
         });
     }
     Ok(())
+}
+
+fn lock_save_guard(root: &Path, game_id: &str) -> Result<nix::fcntl::Flock<std::fs::File>, SaveGuardError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::create_dir_all(root)?;
+    let fp = root.join(format!(".{game_id}.lock"));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(fp)
+        .map_err(SaveGuardError::from)?;
+    let guard = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
+        .map_err(|(_, e)| SaveGuardError::Io(std::io::Error::from(e)))?;
+    Ok(guard)
 }
 
 /// Computes a deterministic SHA-256 diff from `master_dir` (baseline) to `candidate_dir`.
@@ -352,6 +431,17 @@ pub fn diff_dirs(master_dir: &Path, candidate_dir: &Path) -> Result<DiffReport, 
 
 /// Creates a verified snapshot of `source_dir` under `<snapshots_root>/<game_id>/<ts[-n]>/`.
 pub fn create_snapshot(
+    snapshots_root: &Path,
+    game_id: &str,
+    source_dir: &Path,
+    label: &str,
+) -> Result<(PathBuf, SnapshotManifest), SaveGuardError> {
+    validate_game_id(game_id)?;
+    let _guard = lock_save_guard(snapshots_root, game_id)?;
+    create_snapshot_inner(snapshots_root, game_id, source_dir, label)
+}
+
+fn create_snapshot_inner(
     snapshots_root: &Path,
     game_id: &str,
     source_dir: &Path,
@@ -489,7 +579,8 @@ pub fn commit_master(
     }
 
     let slot_entries = collect_dir_entries(slot_dir)?;
-    let (backup_dir, _) = create_snapshot(snapshots_root, game_id, master_dir, "pre-commit")?;
+    let _guard = lock_save_guard(snapshots_root, game_id)?;
+    let (backup_dir, _) = create_snapshot_inner(snapshots_root, game_id, master_dir, "pre-commit")?;
     verify_snapshot(&backup_dir)?;
     if fs::symlink_metadata(master_dir)?.file_type().is_symlink() {
         return Err(SaveGuardError::SymlinkRefused(master_dir.to_path_buf()));
@@ -557,7 +648,8 @@ pub fn rollback_to_snapshot(
     }
 
     let safety_backup = if master_dir.exists() {
-        let (bak, _) = create_snapshot(snapshots_root, game_id, master_dir, "pre-rollback")?;
+        let _guard = lock_save_guard(snapshots_root, game_id)?;
+        let (bak, _) = create_snapshot_inner(snapshots_root, game_id, master_dir, "pre-rollback")?;
         verify_snapshot(&bak)?;
         Some(bak)
     } else {

@@ -80,11 +80,31 @@ const PHASE1_SKIP: &[&str] = &[
     "powerprofilesct",
 ];
 
+fn proc_starttime(pid: i32) -> Option<u64> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = raw.rsplit_once(')')?.1.trim_start();
+    // Field 22 (starttime) is the 20th field after the comm parentheses.
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
 fn kill_sig(pid: i32, sig: Signal) {
     let _ = kill(Pid::from_raw(pid), sig);
 }
 
-fn find_pids(slug: Option<&str>, mnt_prefixes: &[String], include_wineserver: bool) -> Vec<i32> {
+fn kill_sig_checked(pid: i32, expected_start: Option<u64>, sig: Signal) {
+    // PID-reuse guard: only signal if the process still has the starttime
+    // captured when it was matched.
+    if expected_start.is_some() && proc_starttime(pid) != expected_start {
+        return;
+    }
+    kill_sig(pid, sig);
+}
+
+fn find_pids(
+    slug: Option<&str>,
+    mnt_prefixes: &[String],
+    include_wineserver: bool,
+) -> Vec<(i32, Option<u64>)> {
     let mypid = getpid().as_raw();
     let ppid = getppid().as_raw();
     let ev_pat = match slug {
@@ -133,7 +153,7 @@ fn find_pids(slug: Option<&str>, mnt_prefixes: &[String], include_wineserver: bo
             && let Some(uid) = crate::run::session::pid_userns_id(pid)
             && crate::run::session::tracked_userns_ids_for(&split_run_dir(), slug).contains(&uid)
         {
-            targets.push(pid);
+            targets.push((pid, proc_starttime(pid)));
             continue;
         }
         if !include_wineserver
@@ -152,13 +172,13 @@ fn find_pids(slug: Option<&str>, mnt_prefixes: &[String], include_wineserver: bo
         if split_sess == Some("1") {
             let g = env_map.get("SPLIT_GAME").map(String::as_str);
             if slug.is_none() || g == slug {
-                targets.push(pid);
+                targets.push((pid, proc_starttime(pid)));
                 continue;
             }
         }
         let joined = parts.join(" ");
         if mnt_prefixes.iter().any(|pref| joined.contains(pref.as_str())) {
-            targets.push(pid);
+            targets.push((pid, proc_starttime(pid)));
             continue;
         }
         let is_netexec = parts
@@ -173,7 +193,7 @@ fn find_pids(slug: Option<&str>, mnt_prefixes: &[String], include_wineserver: bo
                 .take(5)
                 .any(|a| re.is_match(path_basename(a)))
         {
-            targets.push(pid);
+            targets.push((pid, proc_starttime(pid)));
         }
     }
     targets.sort_unstable();
@@ -279,6 +299,14 @@ fn safe_prune_tmp_dir(dir: &Path, active_mounts: &HashSet<String>) {
         return;
     }
     for dp in subdirs {
+        // Re-read mounts immediately before removal: the snapshot may be
+        // stale if a new mount appeared since it was taken (SG-33).
+        let fresh: HashSet<String> = read_mounts().into_iter().map(|(p, _)| p).collect();
+        if fresh.contains(dp.to_string_lossy().as_ref())
+            || fresh.iter().any(|m| m.starts_with(&format!("{}/", dp.to_string_lossy())))
+        {
+            continue;
+        }
         if is_mount(&dp) || active_mounts.contains(dp.to_string_lossy().as_ref()) {
             continue;
         }
@@ -327,6 +355,51 @@ fn belongs_to_slug(fp: &Path, target_slug: &str) -> bool {
         == Some(target_slug)
 }
 
+/// Acquires the per-slug (or global `all`) stop lock. Returns `None` on
+/// failure; `Some(guard)` on success (global stop always takes a lock).
+fn acquire_stop_lock(slug: Option<&str>, quiet: bool) -> Option<Flock<std::fs::File>> {
+    let sdir = split_run_dir();
+    if let Err(e) = ensure_dir_0700(&sdir) {
+        if !quiet {
+            println!("ERROR: Cannot prepare runtime directory {}: {e}", sdir.display());
+        }
+        return None;
+    }
+    let name = slug.map(|s| s.to_string()).unwrap_or_else(|| "all".to_string());
+    let lock_fp = sdir.join(format!("{name}.lock"));
+    let Ok(lock_file) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .mode(0o600)
+        .open(&lock_fp)
+    else {
+        if !quiet {
+            println!("ERROR: Cannot open lock file {}", lock_fp.display());
+        }
+        return None;
+    };
+    let mut cur_file = lock_file;
+    for attempt in 0..20 {
+        match Flock::lock(cur_file, FlockArg::LockExclusiveNonblock) {
+            Ok(g) => return Some(g),
+            Err((f, _)) => {
+                if attempt == 19 {
+                    if !quiet {
+                        println!("ERROR: A launch/stop operation is already running for {name}.");
+                    }
+                    return None;
+                }
+                cur_file = f;
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    None
+}
+
 pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
     if let Some(s) = slug
         && !valid_slug(s)
@@ -336,56 +409,30 @@ pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {
         }
         return 1;
     }
-
-    let _lock_guard = if let Some(s) = slug {
-        let sdir = split_run_dir();
-        if let Err(e) = ensure_dir_0700(&sdir) {
-            if !quiet {
-                println!("ERROR: Cannot prepare runtime directory {}: {e}", sdir.display());
-            }
-            return 1;
-        }
-        let lock_fp = sdir.join(format!("{s}.lock"));
-        let Ok(lock_file) = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-            .mode(0o600)
-            .open(&lock_fp)
-        else {
-            if !quiet {
-                println!("ERROR: Cannot open lock file {}", lock_fp.display());
-            }
-            return 1;
-        };
-        let mut guard = None;
-        let mut cur_file = lock_file;
-        for attempt in 0..20 {
-            match Flock::lock(cur_file, FlockArg::LockExclusiveNonblock) {
-                Ok(g) => {
-                    guard = Some(g);
-                    break;
-                }
-                Err((f, _)) => {
-                    if attempt == 19 {
-                        if !quiet {
-                            println!("ERROR: A launch/stop operation is already running for {s}.");
-                        }
-                        return 1;
-                    }
-                    cur_file = f;
-                    thread::sleep(Duration::from_millis(100));
-                }
-            }
-        }
-        guard
-    } else {
-        None
+    let Some(_lock_guard) = acquire_stop_lock(slug, quiet) else {
+        return 1;
     };
-
     stop_game_locked(slug, quiet)
+}
+
+/// Like `stop_game`, but re-verifies the session SID *after* acquiring the
+/// lock, so a stale reaper cannot stop a newer session (SG-34).
+pub fn stop_game_checked(slug: &str, quiet: bool, expected_sid: &str) -> i32 {
+    if !valid_slug(slug) {
+        if !quiet {
+            println!("ERROR: Invalid game slug: {slug}");
+        }
+        return 1;
+    }
+    let Some(_lock_guard) = acquire_stop_lock(Some(slug), quiet) else {
+        return 1;
+    };
+    let sess = split_run_dir().join(format!("{slug}.session"));
+    let current = fs::read_to_string(&sess).ok().map(|s| s.trim().to_string());
+    if current.as_deref() != Some(expected_sid) {
+        return 1;
+    }
+    stop_game_locked(Some(slug), quiet)
 }
 
 pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
@@ -475,8 +522,8 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
         if !quiet {
             println!("[split-stop] Stopping processes: {p1:?}");
         }
-        for &pid in &p1 {
-            kill_sig(pid, Signal::SIGTERM);
+        for &(pid, start) in &p1 {
+            kill_sig_checked(pid, start, Signal::SIGTERM);
         }
         for _ in 0..30 {
             thread::sleep(Duration::from_millis(200));
@@ -484,8 +531,8 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
                 break;
             }
         }
-        for pid in find_pids(slug, &mnt_prefixes, false) {
-            kill_sig(pid, Signal::SIGKILL);
+        for (pid, start) in find_pids(slug, &mnt_prefixes, false) {
+            kill_sig_checked(pid, start, Signal::SIGKILL);
         }
     }
 
@@ -501,8 +548,8 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
         }
     }
     if !ws_pids.is_empty() {
-        for &pid in &ws_pids {
-            kill_sig(pid, Signal::SIGTERM);
+        for &(pid, start) in &ws_pids {
+            kill_sig_checked(pid, start, Signal::SIGTERM);
         }
         for _ in 0..15 {
             thread::sleep(Duration::from_millis(200));
@@ -510,8 +557,8 @@ pub(crate) fn stop_game_locked(slug: Option<&str>, quiet: bool) -> i32 {
                 break;
             }
         }
-        for pid in find_pids(slug, &mnt_prefixes, true) {
-            kill_sig(pid, Signal::SIGKILL);
+        for (pid, start) in find_pids(slug, &mnt_prefixes, true) {
+            kill_sig_checked(pid, start, Signal::SIGKILL);
         }
     }
 

@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -104,8 +105,11 @@ pub fn cli_main(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let delete_saves =
-        opts.iter().any(|a| a == "--delete-saves") && !opts.iter().any(|a| a == "--keep-saves");
+    if opts.iter().any(|a| a == "--delete-saves") && opts.iter().any(|a| a == "--keep-saves") {
+        println!("ERROR: --delete-saves and --keep-saves are mutually exclusive.");
+        return 1;
+    }
+    let delete_saves = opts.iter().any(|a| a == "--delete-saves");
     let assume_yes = opts.iter().any(|a| a == "--yes");
 
     let mut slug = raw_arg.to_string();
@@ -176,6 +180,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                 rows.push(r);
             }
         }
+        let tx_ok = con.execute("BEGIN", params![]).is_ok();
         for (gid, cfgname) in rows {
             if let Some(cn) = cfgname.filter(|s| {
                 !s.is_empty()
@@ -194,9 +199,16 @@ pub fn cli_main(args: &[String]) -> i32 {
                     }
                 }
             }
-            let _ = con.execute("DELETE FROM games_categories WHERE game_id = ?1", params![gid]);
-            let _ = con.execute("DELETE FROM games WHERE id = ?1", params![gid]);
-            removed.push(format!("lutris-db:id={gid} ({lslug})"));
+            let ok1 = con.execute("DELETE FROM games_categories WHERE game_id = ?1", params![gid]).is_ok();
+            let ok2 = con.execute("DELETE FROM games WHERE id = ?1", params![gid]).is_ok();
+            if ok1 && ok2 {
+                removed.push(format!("lutris-db:id={gid} ({lslug})"));
+            }
+        }
+        if tx_ok {
+            let _ = con.execute("COMMIT", params![]);
+        } else {
+            let _ = con.execute("ROLLBACK", params![]);
         }
     }
 
@@ -370,7 +382,16 @@ pub fn cli_main(args: &[String]) -> i32 {
                     rm_path(&fp, &mut removed, &mut freed);
                 } else if (fnm.starts_with("inst-") || fnm.starts_with("env-"))
                     && fnm.ends_with(".json")
-                    && let Ok(raw) = fs::read(&fp)
+                    && meta.is_file()
+                    && meta.len() <= 64 * 1024
+                    && let Ok(raw) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+                        .open(&fp)
+                        .and_then(|mut f| {
+                            let mut buf = Vec::new();
+                            std::io::Read::read_to_end(&mut f, &mut buf).map(|_| buf)
+                        })
                     && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&raw)
                 {
                     let matches_game = map.get("SPLIT_GAME").and_then(Value::as_str) == Some(slug.as_str())
@@ -388,6 +409,15 @@ pub fn cli_main(args: &[String]) -> i32 {
         }
     }
 
+    // Clean up per-slug runtime leftovers (audio record + stop lock).
+    for leftover in [
+        sdir.join(format!("audio-{slug}.modules")),
+        sdir.join(format!("{slug}.lock")),
+    ] {
+        if fs::symlink_metadata(&leftover).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+            rm_path(&leftover, &mut removed, &mut freed);
+        }
+    }
     if removed.is_empty() {
         println!("WARN: Nothing found to remove for {slug}.");
         return 1;

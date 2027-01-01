@@ -59,7 +59,7 @@ pub(super) fn read_existing_steamid(paths: &[PathBuf]) -> Option<u64> {
     None
 }
 
-fn write_ini_atomic(path: &Path, text: &str) -> Result<(), String> {
+fn acquire_ini_lock(path: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, String> {
     let sdir = split_run_dir();
     let _ = ensure_dir_0700(&sdir);
     let h = sha256_hex(path.to_string_lossy().as_bytes());
@@ -73,25 +73,35 @@ fn write_ini_atomic(path: &Path, text: &str) -> Result<(), String> {
         .mode(0o600)
         .open(&lk)
         .map_err(|e| e.to_string())?;
-    let _guard = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, e)| e.to_string())?;
-    write_atomic(path, text.as_bytes(), 0o644).map_err(|e| e.to_string())?;
-    Ok(())
+    Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, e)| e.to_string())
 }
 
 pub(super) fn sync_user_ini(path: &Path, pname: &str, steamid: u64) -> Result<(), String> {
-    if !path.is_file() {
-        let body = format!(
-            "[user::general]\naccount_name={pname}\naccount_steamid={steamid}\nlanguage=english\nip_country=US\n"
-        );
-        return write_ini_atomic(path, &body);
+    if pname.contains(['\r', '\n']) {
+        return Err("pname contains CR/LF (INI injection)".into());
     }
+    // Lock before checking/reading the target (SG-38).
+    let _guard = acquire_ini_lock(path)?;
     if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
         return Err(format!("Refusing symlink INI: {}", path.display()));
     }
-    let raw = match fs::read(path) {
+    if !path.is_file() {
+        let body = format!(
+            "[user::general]\naccount_name={pname}\naccount_steamid={steamid}\nlanguage=english\nip_country=US\n"
+        );
+        return write_atomic(path, body.as_bytes(), 0o644).map_err(|e| e.to_string());
+    }
+    let raw = match OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)
+        .and_then(|mut f| {
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut buf).map(|_| buf)
+        }) {
         Ok(bytes) => {
             if bytes.len() > 2 * 1024 * 1024 {
                 return Err(format!("Refusing oversized INI ({} bytes): {}", bytes.len(), path.display()));
@@ -198,7 +208,7 @@ pub(super) fn sync_user_ini(path: &Path, pname: &str, steamid: u64) -> Result<()
     }
     let mut final_txt = out.join("\n");
     final_txt.push('\n');
-    write_ini_atomic(path, &final_txt)
+    write_atomic(path, final_txt.as_bytes(), 0o644).map_err(|e| e.to_string())
 }
 
 pub(super) fn check_emu_username_mismatch(p_ovl: &Path, pname: &str, slot: usize, slug: &str) {

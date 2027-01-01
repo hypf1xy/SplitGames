@@ -9,8 +9,8 @@ Item {
     visible: tipText.length > 0
     implicitWidth: 18
     implicitHeight: 18
-    width: 18
-    height: 18
+    Accessible.name: "?"
+    Accessible.description: tipText
 
     Rectangle {
         anchors.fill: parent
@@ -21,17 +21,19 @@ Item {
         Text {
             anchors.centerIn: parent
             text: "?"
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontXs
             font.bold: true
             color: (ma.containsMouse || root.pinned) ? Theme.accent : Theme.textMuted
         }
     }
+    property bool wasPinned: false
     MouseArea {
         id: ma
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: root.pinned = !root.pinned
+        onPressed: root.wasPinned = root.pinned
+        onClicked: root.pinned = !root.wasPinned
     }
 
     SgToolTip {

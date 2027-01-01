@@ -390,7 +390,8 @@ fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("soket ust dizini olusturulamadi: {}: {e}", parent.display()))?;
         if let Ok(meta) = std::fs::symlink_metadata(parent)
             && (meta.file_type().is_symlink() || !meta.is_dir())
         {
@@ -419,6 +420,9 @@ fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
     addr.sun_path[bytes.len()] = 0;
     let addr_len = (offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
 
+    // Restrict socket creation permissions before bind/listen (no post-bind
+    // window where a group/world-writable socket is exposed).
+    let old_umask = unsafe { libc::umask(0o077) };
     let raw_fd = unsafe {
         libc::socket(
             libc::AF_UNIX,
@@ -426,6 +430,7 @@ fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
             0,
         )
     };
+    unsafe { libc::umask(old_umask) };
     if raw_fd < 0 {
         return Err(format!("AF_UNIX socket hatasi: {}", io::Error::last_os_error()));
     }
@@ -442,19 +447,18 @@ fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
         return Err(format!("AF_UNIX bind({}) hatasi: {}", path.display(), io::Error::last_os_error()));
     }
 
-    if unsafe { libc::listen(fd.as_raw_fd(), 16) } != 0 {
-        return Err(format!("AF_UNIX listen({}) hatasi: {}", path.display(), io::Error::last_os_error()));
-    }
-
-    // Service runs under UMask=0077; allow group/local readers (`split-gui`/`splitgames status`)
-    // to connect to this read-only stats endpoint without needing sudo or journal access.
-    let c_path = CString::new(bytes).map_err(|e| format!("soket yolu NUL iceriyor: {e}"))?;
-    if unsafe { libc::chmod(c_path.as_ptr(), 0o660) } != 0 {
+    // The service runs as root with no dedicated group configured, so
+    // 0o660 would only help root-group members. Keep the stats socket
+    // root-only (0o600) via fchmod on the bound fd, before listen().
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o600) } != 0 {
         return Err(format!(
-            "AF_UNIX chmod({}) hatasi: {}",
+            "AF_UNIX fchmod({}) hatasi: {}",
             path.display(),
             io::Error::last_os_error()
         ));
+    }
+    if unsafe { libc::listen(fd.as_raw_fd(), 16) } != 0 {
+        return Err(format!("AF_UNIX listen({}) hatasi: {}", path.display(), io::Error::last_os_error()));
     }
     Ok(fd)
 }
@@ -521,14 +525,31 @@ fn serve_status_clients_for_slots(
             break;
         }
         let client = unsafe { OwnedFd::from_raw_fd(client_raw) };
-        let _ = unsafe {
-            libc::send(
-                client.as_raw_fd(),
-                payload.as_ptr().cast(),
-                payload.len(),
-                libc::MSG_NOSIGNAL,
-            )
-        };
+        let mut sent = 0usize;
+        while sent < payload.len() {
+            let n = unsafe {
+                libc::send(
+                    client.as_raw_fd(),
+                    payload.as_ptr().add(sent).cast(),
+                    payload.len() - sent,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if n > 0 {
+                sent += n as usize;
+            } else if n == 0 {
+                break;
+            } else {
+                let err = Errno::last();
+                if err == Errno::EAGAIN || err == Errno::EWOULDBLOCK || err == Errno::EINTR {
+                    if err == Errno::EINTR {
+                        continue;
+                    }
+                    break;
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -1018,6 +1039,9 @@ fn is_cand_forbidden(b: u8) -> bool {
 /// `(a=candidate:[^\r\n"\\]*? )127\.0\.0\.1( [0-9]+ )` -> `\g<1>127.0.0.1<src_slot>\g<2>`
 /// Degisiklik yapildiysa `true` dondurur (yapilmadiysa hic bellek ayirmaz).
 fn rewrite_eos_candidates(payload: &[u8], src_slot: u8, out: &mut Vec<u8>) -> bool {
+    if payload.len() > MAX_UDP_PAYLOAD_LEN || src_slot > 9 {
+        return false;
+    }
     const PREFIX: &[u8] = b"a=candidate:";
     const TOKEN: &[u8] = b" 127.0.0.1 ";
 

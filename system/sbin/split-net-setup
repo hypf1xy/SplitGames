@@ -37,14 +37,18 @@ restore_host_state() {
     prev="$(cat "$STATE_DIR/prev_bridge_nf_iptables" 2>/dev/null || true)"
     if [[ "$prev" == "0" || "$prev" == "1" ]]; then
       if [[ -w /proc/sys/net/bridge/bridge-nf-call-iptables ]]; then
-        if ! sysctl -q -w "net.bridge.bridge-nf-call-iptables=$prev" 2>/dev/null; then
-          echo "UYARI: bridge-nf-call-iptables=$prev geri yuklenemedi." >&2
+        if sysctl -q -w "net.bridge.bridge-nf-call-iptables=$prev" 2>/dev/null; then
+          rm -f "$STATE_DIR/prev_bridge_nf_iptables"
+        else
+          # Keep the saved state so a later stop/restart can retry.
+          echo "UYARI: bridge-nf-call-iptables=$prev geri yuklenemedi; yedek korundu." >&2
         fi
       else
-        echo "UYARI: bridge-nf-call-iptables=$prev geri yuklenemedi (yazilabilir degil)." >&2
+        echo "UYARI: bridge-nf-call-iptables=$prev geri yuklenemedi (yazilabilir degil); yedek korundu." >&2
       fi
+    else
+      rm -f "$STATE_DIR/prev_bridge_nf_iptables"
     fi
-    rm -f "$STATE_DIR/prev_bridge_nf_iptables"
   fi
   if [[ -f "$STATE_DIR/ufw_route_added" ]]; then
     if command -v ufw >/dev/null 2>&1; then
@@ -110,8 +114,12 @@ case "$CMD" in
       cur_bnf="$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || true)"
       if [[ -n "$cur_bnf" && "$cur_bnf" != "0" ]]; then
         # Not: Docker kullanan sistemlerde global bridge-nf-call-iptables=0 trafigi (orn. --icc=false) etkileyebilir.
-        if sysctl -q -w net.bridge.bridge-nf-call-iptables=0 2>/dev/null; then
+        # Save the previous value BEFORE changing it (SG-17): if the script
+        # dies between sysctl and the save, restore would be impossible.
+        if [[ ! -f "$STATE_DIR/prev_bridge_nf_iptables" ]]; then
           printf '%s\n' "$cur_bnf" > "$STATE_DIR/prev_bridge_nf_iptables"
+        fi
+        if sysctl -q -w net.bridge.bridge-nf-call-iptables=0 2>/dev/null; then
           echo "UYARI: Host genelinde bridge-nf-call-iptables=0 ayarlandi (Docker --icc=false kurallarini etkileyebilir)." >&2
         else
           echo "UYARI: bridge-nf-call-iptables=0 ayarlanamadi." >&2

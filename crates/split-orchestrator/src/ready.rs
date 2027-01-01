@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Read;
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,8 @@ pub const MAX_READY_TIMEOUT_MS: u64 = 180_000;
 
 /// Internal poll interval for OS resources lacking portable async notification (`/proc/net`, fs).
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const PROBE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_READY_DEPTH: usize = 8;
 
 /// Clamps an optional timeout into `1..=MAX_READY_TIMEOUT_MS`, defaulting to 30 seconds.
 pub const fn clamp_timeout_ms(timeout_ms: Option<u64>) -> u64 {
@@ -91,6 +93,37 @@ impl SystemWindowProbe {
     }
 }
 
+
+/// Token match at a non-alphanumeric / `_` / `-` boundary, so `split-p1`
+/// does not match `split-p10`.
+fn token_boundary_match(value: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = value[start..].find(token) {
+        let idx = start + pos;
+        let before_ok = idx == 0 || !value.as_bytes()[idx - 1].is_ascii_alphanumeric() && value.as_bytes()[idx - 1] != b'_' && value.as_bytes()[idx - 1] != b'-';
+        let end = idx + token.len();
+        let after_ok = end >= value.len() || !value.as_bytes()[end].is_ascii_alphanumeric() && value.as_bytes()[end] != b'_' && value.as_bytes()[end] != b'-';
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+async fn run_probe_command(program: &str, args: &[&str]) -> Result<std::process::Output, OrchestratorError> {
+    let out = tokio::time::timeout(
+        PROBE_COMMAND_TIMEOUT,
+        tokio::process::Command::new(program).args(args).output(),
+    )
+    .await
+    .map_err(|_| OrchestratorError::ProbeFailed(format!("{program} probe timed out after 5s")))?;
+    out.map_err(|e| OrchestratorError::io(format!("exec {program}"), e))
+}
+
 impl WindowProbe for SystemWindowProbe {
     fn is_window_mapped<'a>(
         &'a self,
@@ -100,24 +133,22 @@ impl WindowProbe for SystemWindowProbe {
             let token = self.token_for(seat).to_ascii_lowercase();
             match self.kind {
                 CompositorKind::Hyprland => {
-                    let out = tokio::process::Command::new("hyprctl")
-                        .args(["-j", "clients"])
-                        .output()
-                        .await
-                        .map_err(|e| OrchestratorError::io("exec hyprctl -j clients", e))?;
+                    let out = run_probe_command("hyprctl", &["-j", "clients"]).await?;
                     if !out.status.success() {
-                        return Ok(None);
+                        return Err(OrchestratorError::ProbeFailed(
+                            "hyprctl -j clients exited non-zero".to_string(),
+                        ));
                     }
-                    let clients: serde_json::Value = match serde_json::from_slice(&out.stdout) {
-                        Ok(v) => v,
-                        Err(_) => return Ok(None),
-                    };
+                    let clients: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+                        OrchestratorError::ProbeFailed(format!("hyprctl -j clients JSON parse: {e}"))
+                    })?;
                     if let Some(arr) = clients.as_array() {
                         for c in arr {
                             let class = c["class"].as_str().unwrap_or("").to_ascii_lowercase();
                             let title = c["title"].as_str().unwrap_or("").to_ascii_lowercase();
-                            if (class.contains(&token) || title.contains(&token))
-                                && c["mapped"].as_bool().unwrap_or(true)
+                            if (token_boundary_match(&class, &token)
+                                || token_boundary_match(&title, &token))
+                                && c["mapped"].as_bool().is_some_and(|m| m)
                             {
                                 let id = c["address"]
                                     .as_str()
@@ -130,23 +161,20 @@ impl WindowProbe for SystemWindowProbe {
                     Ok(None)
                 }
                 CompositorKind::Niri => {
-                    let out = tokio::process::Command::new("niri")
-                        .args(["msg", "-j", "windows"])
-                        .output()
-                        .await
-                        .map_err(|e| OrchestratorError::io("exec niri msg -j windows", e))?;
+                    let out = run_probe_command("niri", &["msg", "-j", "windows"]).await?;
                     if !out.status.success() {
-                        return Ok(None);
+                        return Err(OrchestratorError::ProbeFailed(
+                            "niri msg -j windows exited non-zero".to_string(),
+                        ));
                     }
-                    let windows: serde_json::Value = match serde_json::from_slice(&out.stdout) {
-                        Ok(v) => v,
-                        Err(_) => return Ok(None),
-                    };
+                    let windows: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+                        OrchestratorError::ProbeFailed(format!("niri msg -j windows JSON parse: {e}"))
+                    })?;
                     if let Some(arr) = windows.as_array() {
                         for w in arr {
                             let app_id = w["app_id"].as_str().unwrap_or("").to_ascii_lowercase();
                             let title = w["title"].as_str().unwrap_or("").to_ascii_lowercase();
-                            if app_id.contains(&token) || title.contains(&token) {
+                            if token_boundary_match(&app_id, &token) || token_boundary_match(&title, &token) {
                                 let id = w["id"]
                                     .as_u64()
                                     .map(|n| n.to_string())
@@ -159,20 +187,18 @@ impl WindowProbe for SystemWindowProbe {
                 }
                 CompositorKind::Kwin => {
                     // Query KWin scripting/DBus window presence cleanly without blocking forever.
-                    let out = tokio::process::Command::new("qdbus6")
-                        .args([
-                            "org.kde.KWin",
-                            "/KWin",
-                            "org.kde.KWin.supportInformation",
-                        ])
-                        .output()
-                        .await
-                        .map_err(|e| OrchestratorError::io("exec qdbus6 KWin", e))?;
+                    let out = run_probe_command(
+                        "qdbus6",
+                        &["org.kde.KWin", "/KWin", "org.kde.KWin.supportInformation"],
+                    )
+                    .await?;
                     if !out.status.success() {
-                        return Ok(None);
+                        return Err(OrchestratorError::ProbeFailed(
+                            "qdbus6 KWin supportInformation exited non-zero".to_string(),
+                        ));
                     }
                     let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-                    if text.contains(&token) {
+                    if token_boundary_match(&text, &token) {
                         Ok(Some(format!("kwin:{token}")))
                     } else {
                         Ok(None)
@@ -201,10 +227,10 @@ pub trait PortProbe: Send + Sync {
 pub struct SystemPortProbe;
 
 impl SystemPortProbe {
-    fn proc_table_has_port(path: &str, port: u16, is_tcp: bool) -> bool {
-        let Ok(contents) = std::fs::read_to_string(path) else {
-            return false;
-        };
+    fn proc_table_has_port(path: &str, port: u16, is_tcp: bool) -> Result<bool, OrchestratorError> {
+        let contents = std::fs::read_to_string(path).map_err(|e| {
+            OrchestratorError::ProbeFailed(format!("/proc/net read {path}: {e}"))
+        })?;
         let target_hex = format!("{port:04X}");
         for line in contents.lines().skip(1) {
             let mut cols = line.split_whitespace();
@@ -216,20 +242,35 @@ impl SystemPortProbe {
             let Some(state) = cols.next() else {
                 continue;
             };
-            // TCP_LISTEN == "0A". For UDP, bound sockets have state "07".
+            // TCP_LISTEN == "0A". UDP: only bound state "07" (not "01").
             let listening = if is_tcp {
                 state.eq_ignore_ascii_case("0A")
             } else {
-                state.eq_ignore_ascii_case("07") || state.eq_ignore_ascii_case("01")
+                state.eq_ignore_ascii_case("07")
             };
-            if listening
-                && let Some((_, port_hex)) = local_addr.rsplit_once(':')
-                && port_hex.eq_ignore_ascii_case(&target_hex)
-            {
-                return true;
+            if !listening {
+                continue;
+            }
+            let Some((ip, port_hex)) = local_addr.rsplit_once(':') else {
+                continue;
+            };
+            // Require a parseable local IP so malformed/foreign rows do not
+            // create false positives.
+            if ip.parse::<std::net::IpAddr>().is_err() {
+                continue;
+            }
+            if port_hex.eq_ignore_ascii_case(&target_hex) {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
+    }
+
+    async fn proc_table_has_port_async(path: &str, port: u16, is_tcp: bool) -> Result<bool, OrchestratorError> {
+        let path_owned = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::proc_table_has_port(&path_owned, port, is_tcp))
+            .await
+            .map_err(|e| OrchestratorError::ProbeFailed(format!("proc_table_has_port task failed: {e}")))?
     }
 }
 
@@ -242,8 +283,8 @@ impl PortProbe for SystemPortProbe {
         Box::pin(async move {
             match proto {
                 Protocol::Tcp => {
-                    if Self::proc_table_has_port("/proc/net/tcp", port, true)
-                        || Self::proc_table_has_port("/proc/net/tcp6", port, true)
+                    if Self::proc_table_has_port_async("/proc/net/tcp", port, true).await?
+                        || Self::proc_table_has_port_async("/proc/net/tcp6", port, true).await?
                     {
                         return Ok(true);
                     }
@@ -255,8 +296,8 @@ impl PortProbe for SystemPortProbe {
                     Ok(matches!(attempt, Ok(Ok(_))))
                 }
                 Protocol::Udp => Ok(
-                    Self::proc_table_has_port("/proc/net/udp", port, false)
-                        || Self::proc_table_has_port("/proc/net/udp6", port, false),
+                    Self::proc_table_has_port_async("/proc/net/udp", port, false).await?
+                        || Self::proc_table_has_port_async("/proc/net/udp6", port, false).await?,
                 ),
             }
         })
@@ -277,10 +318,14 @@ impl LogBuffer {
     }
 
     pub fn push_line(&self, line: impl Into<String>) {
-        self.lines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(line.into());
+        let mut guard = self.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(line.into());
+        // Ring cap: drop oldest lines so a chatty child cannot OOM the waiter.
+        if guard.len() > 1024 {
+            let excess = guard.len() - 1024;
+            guard.drain(..excess);
+        }
+        drop(guard);
         self.notify.notify_waiters();
     }
 
@@ -323,6 +368,7 @@ pub type ReadyFdWatcher = tokio::task::JoinHandle<Result<bool, OrchestratorError
 #[derive(Clone)]
 pub struct ReadyFdSignal {
     ready: Arc<std::sync::atomic::AtomicBool>,
+    eof: Arc<std::sync::atomic::AtomicBool>,
     notify: Arc<Notify>,
     payload: Arc<Mutex<Option<String>>>,
 }
@@ -337,6 +383,7 @@ impl ReadyFdSignal {
     pub fn new() -> Self {
         Self {
             ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            eof: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             payload: Arc::new(Mutex::new(None)),
         }
@@ -358,6 +405,11 @@ impl ReadyFdSignal {
     pub async fn wait(&self, deadline: Instant) -> Result<String, OrchestratorError> {
         loop {
             let notified = self.notify.notified();
+            if self.eof.load(std::sync::atomic::Ordering::Acquire) && !self.is_ready() {
+                return Err(OrchestratorError::ReadyTimeout(
+                    "gamescope_ready_fd EOF before readiness line".to_string(),
+                ));
+            }
             if self.is_ready() {
                 let msg = self
                     .payload
@@ -431,9 +483,18 @@ impl ReadyFdSignal {
                             sig_clone.mark_ready(line);
                             return Ok(true);
                         }
+                        // EOF with no data: signal immediately so wait() fails
+                        // fast instead of hanging until the deadline.
+                        sig_clone.eof.store(true, std::sync::atomic::Ordering::Release);
+                        sig_clone.notify.notify_waiters();
                         return Ok(false);
                     }
                     Ok(Ok(n)) => {
+                        if buf.len() + n > 4096 {
+                            return Err(OrchestratorError::ReadyTimeout(
+                                "gamescope_ready_fd line exceeds 4096 bytes".to_string(),
+                            ));
+                        }
                         buf.extend_from_slice(&chunk[..n]);
                         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                             let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
@@ -453,10 +514,6 @@ impl ReadyFdSignal {
         Ok((signal, write_fd, handle))
     }
 
-    /// Reads an `OwnedFd` synchronously (useful when draining a small test pipe).
-    pub fn into_raw_fd(fd: OwnedFd) -> RawFd {
-        fd.into_raw_fd()
-    }
 }
 
 trait OwnedFdExt {
@@ -542,8 +599,27 @@ impl FileAliases {
     }
 }
 
-/// Checks if a file exists safely without following symlinks at the leaf.
+/// Checks if a file exists safely: intermediate components are opened with
+/// `O_NOFOLLOW | O_DIRECTORY` so a swapped symlink cannot redirect the leaf.
 fn safe_file_exists(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let comps: Vec<Component> = path.components().collect();
+    if comps.is_empty() {
+        return false;
+    }
+    let mut current = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        current.push(comp.as_os_str());
+        if idx + 1 < comps.len()
+            && std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(&current)
+                .is_err()
+        {
+            return false;
+        }
+    }
     std::fs::symlink_metadata(path)
         .map(|m| m.is_file() || m.is_dir())
         .unwrap_or(false)
@@ -598,7 +674,21 @@ pub fn evaluate_ready_expr<'a>(
     ctx: &'a ReadyContext,
     parent_deadline: Option<Instant>,
 ) -> Pin<Box<dyn Future<Output = Result<String, OrchestratorError>> + Send + 'a>> {
+    evaluate_ready_expr_inner(expr, ctx, parent_deadline, 0)
+}
+
+fn evaluate_ready_expr_inner<'a>(
+    expr: &'a ReadyExpr,
+    ctx: &'a ReadyContext,
+    parent_deadline: Option<Instant>,
+    depth: usize,
+) -> Pin<Box<dyn Future<Output = Result<String, OrchestratorError>> + Send + 'a>> {
     Box::pin(async move {
+        if depth > MAX_READY_DEPTH {
+            return Err(OrchestratorError::InvalidConfig(format!(
+                "ready_when nesting depth exceeds {MAX_READY_DEPTH}"
+            )));
+        }
         let cap_deadline =
             Instant::now() + Duration::from_millis(MAX_READY_TIMEOUT_MS);
         let default_deadline = parent_deadline
@@ -674,11 +764,15 @@ pub fn evaluate_ready_expr<'a>(
                 pattern,
                 timeout_ms,
             } => {
-                let re = Regex::new(pattern).map_err(|e| {
-                    OrchestratorError::InvalidConfig(format!(
-                        "invalid log_match regex `{pattern}`: {e}"
-                    ))
-                })?;
+                let re = regex::RegexBuilder::new(pattern)
+                    .size_limit(1024 * 1024)
+                    .dfa_size_limit(1024 * 1024)
+                    .build()
+                    .map_err(|e| {
+                        OrchestratorError::InvalidConfig(format!(
+                            "invalid log_match regex `{pattern}`: {e}"
+                        ))
+                    })?;
                 let leaf_deadline = (Instant::now()
                     + Duration::from_millis(clamp_timeout_ms(*timeout_ms)))
                 .min(cap_deadline);
@@ -699,7 +793,11 @@ pub fn evaluate_ready_expr<'a>(
                     None => leaf_deadline,
                 };
                 loop {
-                    if safe_file_exists(&target) {
+                    let target_clone = target.clone();
+                    let exists = tokio::task::spawn_blocking(move || safe_file_exists(&target_clone))
+                        .await
+                        .map_err(|e| OrchestratorError::ProbeFailed(format!("safe_file_exists task failed: {e}")))?;
+                    if exists {
                         return Ok(format!("file_exists:{path}"));
                     }
                     let now = Instant::now();
@@ -721,7 +819,7 @@ pub fn evaluate_ready_expr<'a>(
                 let mut set = JoinSet::new();
                 for item in items.clone() {
                     let c = ctx.clone();
-                    set.spawn(async move { evaluate_ready_expr(&item, &c, parent_deadline).await });
+                    set.spawn(async move { evaluate_ready_expr_inner(&item, &c, parent_deadline, depth + 1).await });
                 }
                 let mut reasons = Vec::with_capacity(items.len());
                 while let Some(joined) = set.join_next().await {
@@ -747,26 +845,30 @@ pub fn evaluate_ready_expr<'a>(
                 let mut set = JoinSet::new();
                 for item in items.clone() {
                     let c = ctx.clone();
-                    set.spawn(async move { evaluate_ready_expr(&item, &c, parent_deadline).await });
+                    set.spawn(async move { evaluate_ready_expr_inner(&item, &c, parent_deadline, depth + 1).await });
                 }
-                let mut last_err = None;
+                let mut errors: Vec<String> = Vec::new();
                 while let Some(joined) = set.join_next().await {
                     match joined {
                         Ok(Ok(reason)) => {
                             set.abort_all();
                             return Ok(format!("any_of({reason})"));
                         }
-                        Ok(Err(err)) => last_err = Some(err),
-                        Err(e) => {
-                            last_err = Some(OrchestratorError::ProbeFailed(format!(
-                                "ready_when task panicked: {e}"
-                            )));
-                        }
+                        Ok(Err(err)) => errors.push(err.to_string()),
+                        Err(e) => errors.push(format!("ready_when task panicked: {e}")),
                     }
                 }
-                Err(last_err.unwrap_or_else(|| {
-                    OrchestratorError::ReadyTimeout("ready_when.any_of exhausted".to_string())
-                }))
+                if errors.is_empty() {
+                    Err(OrchestratorError::ReadyTimeout(
+                        "ready_when.any_of exhausted".to_string(),
+                    ))
+                } else {
+                    Err(OrchestratorError::ProbeFailed(format!(
+                        "any_of all failed ({}): {}",
+                        errors.len(),
+                        errors.join("; ")
+                    )))
+                }
             }
         }
     })

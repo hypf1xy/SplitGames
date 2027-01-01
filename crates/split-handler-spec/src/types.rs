@@ -163,11 +163,19 @@ pub enum Protocol {
     Udp,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PortRule {
     pub proto: Protocol,
     pub port: u16,
+    #[serde(default = "default_true")]
+    pub allow_bind: bool,
+    #[serde(default = "default_true")]
+    pub allow_connect: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

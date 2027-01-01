@@ -20,7 +20,8 @@ use landlock::{
 };
 use serde::{Deserialize, Serialize};
 use split_handler_spec::{PortRule, Protocol};
-use std::fs;
+use rustix::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::path::{Component, PathBuf};
 
 /// Strict baseline ABI for `CompatLevel::HardRequirement`.
@@ -105,8 +106,8 @@ impl PortPermission {
         Self {
             proto: rule.proto,
             port: rule.port,
-            allow_bind: true,
-            allow_connect: true,
+            allow_bind: rule.allow_bind,
+            allow_connect: rule.allow_connect,
         }
     }
 
@@ -275,6 +276,17 @@ pub fn apply_landlock_profile(profile: &LandlockProfile) -> Result<LandlockRepor
 
     let handles_net =
         profile.restrict_network && matches!(profile.strategy, LandlockStrategy::BestEffort);
+    // HardRequirement must not silently drop requested port rules when the
+    // ABI/strategy cannot handle network restrictions.
+    if matches!(compat, CompatLevel::HardRequirement)
+        && profile.restrict_network
+        && !profile.port_rules.is_empty()
+        && !handles_net
+    {
+        return Err(SandboxError::Landlock(
+            "HardRequirement cannot enforce requested port_rules without network handling".to_owned(),
+        ));
+    }
     if handles_net {
         ruleset = ruleset
             .handle_access(AccessNet::from_all(target_abi))
@@ -302,31 +314,37 @@ pub fn apply_landlock_profile(profile: &LandlockProfile) -> Result<LandlockRepor
 
     let mut applied_fs_rules = 0usize;
     for rule in &profile.fs_rules {
-        let meta = match fs::metadata(&rule.path) {
-            Ok(m) => m,
+        // Open the descriptor first, then fstat it: no path re-lookup between
+        // the type check and the rule (TOCTOU).
+        let fd = match PathFd::new(&rule.path) {
+            Ok(fd) => fd,
             Err(e) if matches!(profile.strategy, LandlockStrategy::BestEffort) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                let not_found = matches!(
+                    &e,
+                    landlock::PathFdError::OpenCall { source, .. }
+                        if source.kind() == std::io::ErrorKind::NotFound
+                );
+                if not_found {
                     continue;
                 }
                 return Err(SandboxError::Landlock(format!(
-                    "metadata({}) failed: {e}",
-                    rule.path.display()
+                    "PathFd({}) failed: {e}", rule.path.display()
                 )));
             }
             Err(e) => {
                 return Err(SandboxError::Landlock(format!(
-                    "metadata({}) failed: {e}",
-                    rule.path.display()
+                    "PathFd({}) failed: {e}", rule.path.display()
                 )));
             }
         };
+        // SAFETY: `fd.as_fd()` is a live descriptor owned by `fd`.
+        let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+        let is_dir = unsafe { libc::fstat(fd.as_fd().as_raw_fd(), &mut stat) } == 0
+            && (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR;
         let mut rights = rule.access.to_access_fs(target_abi);
-        if !meta.is_dir() {
+        if !is_dir {
             rights &= AccessFs::from_file(target_abi);
         }
-        let fd = PathFd::new(&rule.path).map_err(|e| {
-            SandboxError::Landlock(format!("PathFd({}) failed: {e}", rule.path.display()))
-        })?;
         created = created
             .add_rule(PathBeneath::new(fd, rights))
             .map_err(|e| {

@@ -245,7 +245,7 @@ impl ModIpcMessage {
         self.validate()?;
         let bytes = serde_json::to_string(self)
             .map_err(|e| err_invalid(format!("mod-ipc: encode failed: {e}")))?;
-        if bytes.len() > MAX_LINE_BYTES {
+        if bytes.len() + 1 > MAX_LINE_BYTES {
             return Err(err_invalid("mod-ipc: message exceeds 64 KiB line limit"));
         }
         Ok(format!("{bytes}\n"))
@@ -253,10 +253,10 @@ impl ModIpcMessage {
 
     /// Parses one NDJSON line (trailing `\n`/`\r` tolerated).
     pub fn decode_line(line: &str) -> Result<Self, OrchestratorError> {
-        if line.len() > MAX_LINE_BYTES {
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        if trimmed.len() > MAX_LINE_BYTES {
             return Err(err_invalid("mod-ipc: line exceeds 64 KiB limit"));
         }
-        let trimmed = line.trim_end_matches(['\n', '\r']);
         let msg: Self = serde_json::from_str(trimmed)
             .map_err(|e| err_invalid(format!("mod-ipc: invalid NDJSON: {e}")))?;
         msg.validate()?;
@@ -289,8 +289,11 @@ pub fn bind_mod_ipc_socket(
             "mod-ipc: socket already exists; refusing to replace it",
         ));
     }
+    // Restrict socket creation permissions before bind (no post-bind window).
+    let old_umask = unsafe { libc::umask(0o077) };
     let listener = UnixListener::bind(&path)
         .map_err(|e| OrchestratorError::io("mod-ipc: bind socket", e))?;
+    unsafe { libc::umask(old_umask) };
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| OrchestratorError::io("mod-ipc: chmod 0600 socket", e))?;
     Ok((listener, path))
@@ -304,6 +307,7 @@ pub struct StdUnixTransport {
 
 impl StdUnixTransport {
     pub fn from_stream(stream: UnixStream) -> Self {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
         Self {
             stream: Mutex::new(stream),
         }
@@ -322,7 +326,7 @@ impl StdUnixTransport {
 impl ModIpcTransport for StdUnixTransport {
     fn send(&self, msg: &ModIpcMessage) -> Result<(), OrchestratorError> {
         let line = msg.encode_line()?;
-        let mut stream = self.stream.lock().unwrap();
+        let mut stream = self.stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         stream
             .write_all(line.as_bytes())
             .map_err(|e| OrchestratorError::io("mod-ipc: send", e))?;
@@ -330,7 +334,7 @@ impl ModIpcTransport for StdUnixTransport {
     }
 
     fn recv(&self) -> Result<ModIpcMessage, OrchestratorError> {
-        let mut stream = self.stream.lock().unwrap();
+        let mut stream = self.stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut bytes: Vec<u8> = Vec::new();
         loop {
             let mut buf = [0u8; 1];

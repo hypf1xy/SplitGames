@@ -11,6 +11,9 @@ T.SpinBox {
     hoverEnabled: true
 
     contentItem: TextInput {
+        leftPadding: 30
+        rightPadding: 30
+        clip: true
         text: control.displayText
         font.pixelSize: Theme.fontMd
         color: control.enabled ? Theme.text : Theme.textSubtle
@@ -23,22 +26,23 @@ T.SpinBox {
         inputMethodHints: Qt.ImhFormattedNumbersOnly
     }
     down.indicator: Rectangle {
-        x: 0; height: parent.height; implicitWidth: 30
+        x: 0; height: control.height; implicitWidth: 30
         radius: Theme.radiusMd
-        color: control.down.pressed ? Theme.pressed : (control.down.hovered ? Theme.hover : "transparent")
-        Text { anchors.centerIn: parent; text: "−"; color: control.enabled ? Theme.textMuted : Theme.textSubtle; font.pixelSize: 15 }
+        color: control.value <= control.from ? "transparent" : (control.down.pressed ? Theme.pressed : (control.down.hovered ? Theme.hover : "transparent"))
+        Text { anchors.centerIn: parent; text: "−"; color: control.value <= control.from ? Theme.textSubtle : Theme.textMuted; font.pixelSize: Theme.fontMd }
     }
     up.indicator: Rectangle {
-        x: parent.width - width; height: parent.height; implicitWidth: 30
+        x: control.width - width; height: control.height; implicitWidth: 30
         radius: Theme.radiusMd
-        color: control.up.pressed ? Theme.pressed : (control.up.hovered ? Theme.hover : "transparent")
-        Text { anchors.centerIn: parent; text: "+"; color: control.enabled ? Theme.textMuted : Theme.textSubtle; font.pixelSize: 15 }
+        color: control.value >= control.to ? "transparent" : (control.up.pressed ? Theme.pressed : (control.up.hovered ? Theme.hover : "transparent"))
+        Text { anchors.centerIn: parent; text: "+"; color: control.value >= control.to ? Theme.textSubtle : Theme.textMuted; font.pixelSize: Theme.fontMd }
     }
     background: Rectangle {
+        clip: true
         radius: Theme.radiusMd
         color: control.enabled ? Theme.elevated : Theme.surface
         border.width: control.activeFocus ? 1.5 : 1
         border.color: control.activeFocus ? Theme.accent : (control.hovered ? Theme.borderStrong : Theme.border)
     }
-    SgToolTip { visible: control.tipText.length > 0 && control.hovered && !control.activeFocus; text: control.tipText }
+    SgToolTip { visible: control.tipText.length > 0 && (control.hovered || control.activeFocus); text: control.tipText }
 }

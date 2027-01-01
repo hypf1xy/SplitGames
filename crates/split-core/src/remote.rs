@@ -761,7 +761,7 @@ fn spawn_preview_capture(
             Err(_) => {}
         }
     }
-    let disp = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+    let disp = x11_display()?;
     Command::new("ffmpeg")
         .args([
             "-loglevel",
@@ -783,9 +783,33 @@ fn spawn_preview_capture(
         .spawn()
 }
 
+fn x11_display() -> std::io::Result<String> {
+    match std::env::var("DISPLAY") {
+        Ok(d) if !d.trim().is_empty() => Ok(d),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "x11grab requires DISPLAY (native Wayland sessions have no X11 root window; use PipeWire capture instead)",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod pipewire_tests {
     use super::*;
+
+    #[test]
+    fn x11_display_requires_display_env() {
+        // SAFETY: test-only env manipulation, restored after the check.
+        let prev = std::env::var("DISPLAY").ok();
+        unsafe { std::env::remove_var("DISPLAY") };
+        assert!(x11_display().is_err());
+        unsafe { std::env::set_var("DISPLAY", ":0") };
+        assert_eq!(x11_display().unwrap(), ":0");
+        match prev {
+            Some(v) => unsafe { std::env::set_var("DISPLAY", v) },
+            None => unsafe { std::env::remove_var("DISPLAY") },
+        }
+    }
 
     #[test]
     fn pipewire_target_validation_blocks_pipeline_injection() {

@@ -380,7 +380,6 @@ Item {
                             artKind: slot.artKind
                             selected: lib.backend.selectedSlug === slot.slug
                             padFocused: lib.rootWin.navEnabled && lib.backend.selectedSlug === slot.slug
-                            pal: lib.pal
                             onClicked: (sg) => {
                                 lib.backend.selectGame(sg)
                                 if (lib.narrowMode) lib.drawerOpen = true
@@ -452,6 +451,7 @@ Item {
 
             Loader {
                 anchors.fill: parent
+                active: !lib.narrowMode
                 sourceComponent: inspectorBody
             }
         }
@@ -476,6 +476,7 @@ Item {
 
         Loader {
             anchors.fill: parent
+            active: lib.narrowMode && lib.drawerOpen
             sourceComponent: inspectorBody
         }
     }

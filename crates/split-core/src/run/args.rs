@@ -1,7 +1,14 @@
 use super::*;
 
 pub(super) fn find_exe_case(root: &Path, rel_exe: &str) -> String {
+    // Fail closed: absolute paths, NUL bytes and `..` must never escape `root`.
+    if rel_exe.is_empty() || rel_exe.contains('\0') || rel_exe.starts_with('/') {
+        return String::new();
+    }
     let norm = rel_exe.replace('\\', "/");
+    if norm.split('/').any(|p| p == "..") {
+        return String::new();
+    }
     if root.join(&norm).exists() {
         return norm;
     }
@@ -21,6 +28,10 @@ pub(super) fn find_exe_case(root: &Path, rel_exe: &str) -> String {
         };
         cur.push(&hit);
         out.push(hit);
+    }
+    // Lexical containment: the walked path must stay under `root`.
+    if !cur.starts_with(root) {
+        return String::new();
     }
     if out.is_empty() {
         norm
@@ -97,6 +108,10 @@ pub(super) fn compute_inst_res(
     vertical_2p: bool,
     force_split: bool,
 ) -> (i32, i32, i32, i32, bool) {
+    if mons.is_empty() {
+        return (1280, 720, 1280, 720, false);
+    }
+    let idx = idx.min(mons.len() - 1);
     let (mw, mh) = (mons[0].2, mons[0].3);
     let (hw, hh) = (mw / 2, mh / 2);
     let pmons: Vec<Option<usize>> = cfg
@@ -147,12 +162,12 @@ pub(super) fn compute_inst_res(
         ih = oh;
         stretch = true;
     }
-    if cfg_bool(cfg, "lowres_600p", false) && oh < 600 {
+    if cfg_bool(cfg, "lowres_600p", false) && oh > 0 && oh < 600 {
         ih = 600;
         iw = if cfg_bool(cfg, "stretch_wide", false) && wide {
-            (600.0 * (ow as f64 / 2.0) / oh as f64).round() as i32
+            (600.0 * (ow as f64 / 2.0) / oh as f64).round().clamp(1.0, 16384.0) as i32
         } else {
-            let raw = (600.0 * ow as f64 / oh as f64).round() as i32;
+            let raw = (600.0 * ow as f64 / oh as f64).round().clamp(1.0, 16384.0) as i32;
             if ow >= 1280 { ow.min(raw) } else { raw }
         };
         stretch = true;
@@ -161,9 +176,45 @@ pub(super) fn compute_inst_res(
         && cfg_bool(cfg, "force_16_9", false)
         && !(players == 2 && mons.len() >= 2 && !force_split)
     {
-        iw = cfg_i64(cfg, "render_w", 1280) as i32;
-        ih = cfg_i64(cfg, "render_h", 720) as i32;
+        iw = cfg_i64(cfg, "render_w", 1280).clamp(1, 8192) as i32;
+        ih = cfg_i64(cfg, "render_h", 720).clamp(1, 8192) as i32;
         stretch = true;
     }
     (iw, ih, ow, oh, stretch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_exe_case_rejects_absolute_and_parent_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        assert_eq!(find_exe_case(root, "/etc/passwd"), "");
+        assert_eq!(find_exe_case(root, "../foo.exe"), "");
+        assert_eq!(find_exe_case(root, "a/../../b.exe"), "");
+        assert_eq!(find_exe_case(root, "sub/../foo.exe"), "");
+        assert_eq!(find_exe_case(root, "a\0b.exe"), "");
+        assert_eq!(find_exe_case(root, ""), "");
+        fs::create_dir_all(root.join("Sub")).expect("mkdir");
+        fs::write(root.join("Sub/Game.exe"), b"").expect("write");
+        assert_eq!(find_exe_case(root, "sub/game.exe"), "Sub/Game.exe");
+    }
+
+    #[test]
+    fn compute_inst_res_guards_empty_mons_and_zero_height() {
+        let cfg = Map::new();
+        assert_eq!(compute_inst_res(&cfg, &[], 0, 2, false, false), (1280, 720, 1280, 720, false));
+        let mut cfg2 = Map::new();
+        cfg2.insert("lowres_600p".into(), Value::from(true));
+        let out = compute_inst_res(&cfg2, &[(0, 0, 0, 0)], 0, 1, false, false);
+        assert_eq!(out, (0, 0, 0, 0, false));
+        let mut cfg3 = Map::new();
+        cfg3.insert("force_16_9".into(), Value::from(true));
+        cfg3.insert("render_w".into(), Value::from(999_999_999i64));
+        cfg3.insert("render_h".into(), Value::from(-5i64));
+        let out3 = compute_inst_res(&cfg3, &[(0, 0, 1920, 1080)], 0, 2, false, false);
+        assert_eq!((out3.0, out3.1), (8192, 1));
+    }
 }

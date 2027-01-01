@@ -247,10 +247,16 @@ pub fn build_input_whitelist_args(allowed_nodes: &[PathBuf]) -> Result<Vec<Strin
         if node.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(format!("Refusing traversal in device path: {s}"));
         }
+        // Parent must be exactly /dev/input; suffix must be digits only.
+        if node.parent() != Some(Path::new("/dev/input")) {
+            return Err(format!("Refusing non-direct /dev/input node: {s}"));
+        }
         let Some(fname) = node.file_name().and_then(|f| f.to_str()) else {
             return Err(format!("Invalid device node path: {s}"));
         };
-        if !(fname.starts_with("event") || fname.starts_with("js")) {
+        let suffix_ok = fname.strip_prefix("event").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+            || fname.strip_prefix("js").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+        if !suffix_ok {
             return Err(format!("Unsupported /dev/input node name: {fname}"));
         }
         let owned = s.into_owned();
@@ -299,24 +305,20 @@ pub fn find_sibling_hidraw_nodes(evdev_node: &Path) -> Vec<PathBuf> {
     let Ok(real_dev) = fs::canonicalize(dev_link) else {
         return Vec::new();
     };
+    // Only the device's own `device/hidraw` dir: walking hub ancestors
+    // would leak another controller's hidraw node on shared hubs/dongles.
     let mut out = BTreeSet::new();
-    for ancestor in real_dev.ancestors().take(4) {
-        let hidraw_dir = ancestor.join("hidraw");
-        let Ok(rd) = fs::read_dir(hidraw_dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if let Some(rest) = s.strip_prefix("hidraw")
-                && !rest.is_empty()
-                && rest.bytes().all(|b| b.is_ascii_digit())
-            {
-                out.insert(Path::new("/dev").join(s.as_ref()));
-            }
-        }
-        if !out.is_empty() {
-            break;
+    let Ok(rd) = fs::read_dir(real_dev.join("hidraw")) else {
+        return Vec::new();
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("hidraw")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            out.insert(Path::new("/dev").join(s.as_ref()));
         }
     }
     out.into_iter().collect()
@@ -1276,6 +1278,9 @@ mod tests {
         assert!(build_input_whitelist_args(&[PathBuf::from("/dev/sda")]).is_err());
         assert!(build_input_whitelist_args(&[PathBuf::from("/dev/input/../sda")]).is_err());
         assert!(build_input_whitelist_args(&[PathBuf::from("/dev/input/mice")]).is_err());
+        assert!(build_input_whitelist_args(&[PathBuf::from("/dev/input/eventX")]).is_err());
+        assert!(build_input_whitelist_args(&[PathBuf::from("/dev/input/sub/event1")]).is_err());
+        assert!(build_input_whitelist_args(&[PathBuf::from("/dev/input/event")]).is_err());
     }
 
     #[test]

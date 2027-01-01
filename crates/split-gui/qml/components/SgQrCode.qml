@@ -19,12 +19,17 @@ ColumnLayout {
 
     Layout.fillWidth: true
     spacing: 8
-    visible: matrixJson.length > 0
+    visible: matrixJson.length > 0 && validSize
 
     readonly property var matrix: {
         if (matrixJson.length === 0) return null
-        try { return JSON.parse(matrixJson) } catch (e) { return null }
+        try {
+            const m = JSON.parse(matrixJson)
+            if (!m || !Array.isArray(m.rows) || typeof m.size !== "number" || m.size <= 0) return null
+            return m
+        } catch (e) { return null }
     }
+    readonly property bool validSize: Number.isInteger(renderSize) && renderSize > 0
     readonly property int moduleCount: matrix ? matrix.size : 0
     readonly property int cell: moduleCount > 0 ? Math.max(2, Math.floor(renderSize / moduleCount)) : 0
     readonly property int canvasSize: cell * moduleCount
@@ -48,8 +53,8 @@ ColumnLayout {
         Canvas {
             id: qrCanvas
             anchors.centerIn: parent
-            width: Math.max(1, parent.width - 2)
-            height: Math.max(1, parent.height - 2)
+            width: parent.width
+            height: parent.height
             onWidthChanged: requestPaint()
             onHeightChanged: requestPaint()
             onPaint: {

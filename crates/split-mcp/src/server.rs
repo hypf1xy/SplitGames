@@ -59,7 +59,7 @@ impl SplitMcpServer {
         &self,
         Parameters(input): Parameters<ValidateRecipeInput>,
     ) -> Result<Json<crate::tools::ValidateRecipeOutput>, rmcp::ErrorData> {
-        validate_recipe(&input).map(Json).map_err(Into::into)
+        tokio::task::spawn_blocking(move || validate_recipe(&input)).await.map(|r| r.map(Json).map_err(Into::into)).unwrap_or_else(|_| Err(rmcp::ErrorData::internal_error("spawn_blocking failed", None)))
     }
 
     #[tool(
@@ -71,7 +71,7 @@ impl SplitMcpServer {
         &self,
         Parameters(input): Parameters<PlanAndDiffInput>,
     ) -> Result<Json<crate::tools::PlanAndDiffOutput>, rmcp::ErrorData> {
-        plan_and_diff(&input, &self.backends).map(Json).map_err(Into::into)
+        let backends = self.backends.clone(); tokio::task::spawn_blocking(move || plan_and_diff(&input, &backends)).await.map(|r| r.map(Json).map_err(Into::into)).unwrap_or_else(|_| Err(rmcp::ErrorData::internal_error("spawn_blocking failed", None)))
     }
 
     #[tool(
@@ -83,7 +83,7 @@ impl SplitMcpServer {
         &self,
         Parameters(input): Parameters<DryRunMatrixInput>,
     ) -> Result<Json<crate::tools::DryRunMatrixOutput>, rmcp::ErrorData> {
-        dry_run_matrix(&input, &self.backends).map(Json).map_err(Into::into)
+        let backends = self.backends.clone(); tokio::task::spawn_blocking(move || dry_run_matrix(&input, &backends)).await.map(|r| r.map(Json).map_err(Into::into)).unwrap_or_else(|_| Err(rmcp::ErrorData::internal_error("spawn_blocking failed", None)))
     }
 
     #[tool(
@@ -95,7 +95,7 @@ impl SplitMcpServer {
         &self,
         Parameters(input): Parameters<InspectBinaryInput>,
     ) -> Result<Json<crate::tools::InspectBinaryOutput>, rmcp::ErrorData> {
-        inspect_binary(&input).map(Json).map_err(Into::into)
+        tokio::task::spawn_blocking(move || inspect_binary(&input)).await.map(|r| r.map(Json).map_err(Into::into)).unwrap_or_else(|_| Err(rmcp::ErrorData::internal_error("spawn_blocking failed", None)))
     }
 
     #[tool(
@@ -107,7 +107,7 @@ impl SplitMcpServer {
         &self,
         Parameters(input): Parameters<ProbeGameInput>,
     ) -> Result<Json<crate::tools::ProbeOutput>, rmcp::ErrorData> {
-        probe_game(&input, &self.backends).map(Json).map_err(Into::into)
+        let backends = self.backends.clone(); tokio::task::spawn_blocking(move || probe_game(&input, &backends)).await.map(|r| r.map(Json).map_err(Into::into)).unwrap_or_else(|_| Err(rmcp::ErrorData::internal_error("spawn_blocking failed", None)))
     }
 
     #[tool(
@@ -119,7 +119,7 @@ impl SplitMcpServer {
         &self,
         Parameters(input): Parameters<LaunchHeadlessSmokeInput>,
     ) -> Result<Json<crate::tools::SmokeOutput>, rmcp::ErrorData> {
-        launch_headless_smoke(&input, &self.backends).map(Json).map_err(Into::into)
+        let backends = self.backends.clone(); tokio::task::spawn_blocking(move || launch_headless_smoke(&input, &backends)).await.map(|r| r.map(Json).map_err(Into::into)).unwrap_or_else(|_| Err(rmcp::ErrorData::internal_error("spawn_blocking failed", None)))
     }
 
     #[tool(
@@ -131,7 +131,7 @@ impl SplitMcpServer {
         &self,
         Parameters(input): Parameters<DiffGameUpdateInput>,
     ) -> Result<Json<crate::tools::DiffGameUpdateOutput>, rmcp::ErrorData> {
-        diff_game_update(&input).map(Json).map_err(Into::into)
+        tokio::task::spawn_blocking(move || diff_game_update(&input)).await.map(|r| r.map(Json).map_err(Into::into)).unwrap_or_else(|_| Err(rmcp::ErrorData::internal_error("spawn_blocking failed", None)))
     }
 
     #[tool(
@@ -143,7 +143,7 @@ impl SplitMcpServer {
         &self,
         Parameters(input): Parameters<DiffLogsInput>,
     ) -> Result<Json<crate::tools::DiffLogsOutput>, rmcp::ErrorData> {
-        diff_logs(&input).map(Json).map_err(Into::into)
+        tokio::task::spawn_blocking(move || diff_logs(&input)).await.map(|r| r.map(Json).map_err(Into::into)).unwrap_or_else(|_| Err(rmcp::ErrorData::internal_error("spawn_blocking failed", None)))
     }
 
     #[tool(
@@ -155,6 +155,6 @@ impl SplitMcpServer {
         &self,
         Parameters(input): Parameters<CaptureTileScreenshotInput>,
     ) -> Result<Json<crate::tools::ScreenshotOutput>, rmcp::ErrorData> {
-        capture_tile_screenshot(&input, &self.backends).map(Json).map_err(Into::into)
+        let backends = self.backends.clone(); tokio::task::spawn_blocking(move || capture_tile_screenshot(&input, &backends)).await.map(|r| r.map(Json).map_err(Into::into)).unwrap_or_else(|_| Err(rmcp::ErrorData::internal_error("spawn_blocking failed", None)))
     }
 }

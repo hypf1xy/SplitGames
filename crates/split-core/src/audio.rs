@@ -7,7 +7,9 @@ use crate::sysutil::{ensure_dir_0700, split_run_dir, valid_slug, which};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use nix::fcntl::{Flock, FlockArg, OFlag};
 use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -369,7 +371,24 @@ fn record_module(slug: &str, mid: &str) {
     let sdir = split_run_dir();
     let _ = ensure_dir_0700(&sdir);
     let fp = sdir.join(format!("audio-{slug}.modules"));
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(fp) {
+    let Ok(lock_file) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .custom_flags(OFlag::O_NOFOLLOW.bits())
+        .mode(0o600)
+        .open(&fp)
+    else {
+        return;
+    };
+    let Ok(_guard) = Flock::lock(lock_file, FlockArg::LockExclusive) else {
+        return;
+    };
+    if let Ok(mut f) = OpenOptions::new()
+        .append(true)
+        .custom_flags(OFlag::O_NOFOLLOW.bits())
+        .open(&fp)
+    {
         let _ = writeln!(f, "{mid}");
     }
 }
@@ -410,7 +429,10 @@ pub fn create_split_sink(slug: &str, slot: u32, mode: &str, master: &str) -> Res
         let mst = if master.trim().is_empty() {
             default_sink()
         } else {
-            master.trim().to_string()
+            match validate_sink_target(master) {
+                Ok(v) => v,
+                Err(e) => return Err(e.to_string()),
+            }
         };
         if mst.is_empty() {
             return Ok(String::new());
@@ -497,19 +519,39 @@ pub fn cleanup_sinks(slug: Option<&str>) {
         if !meta.is_file() || meta.file_type().is_symlink() {
             continue;
         }
-        if let Ok(content) = fs::read_to_string(&fp) {
+        let content = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlag::O_NOFOLLOW.bits())
+            .open(&fp)
+            .ok()
+            .and_then(|mut f| {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut f, &mut s).ok().map(|_| s)
+            });
+        let mut all_ok = true;
+        if let Some(content) = content {
             for ln in content.lines() {
                 let mid = ln.trim();
                 if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
-                    let _ = Command::new("pactl")
+                    let ok = Command::new("pactl")
                         .args(["unload-module", mid])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .status();
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !ok {
+                        all_ok = false;
+                    }
                 }
             }
+        } else {
+            all_ok = false;
         }
-        let _ = fs::remove_file(&fp);
+        // Only delete the record when every unload succeeded; retain failed
+        // IDs for a later retry.
+        if all_ok {
+            let _ = fs::remove_file(&fp);
+        }
     }
 }
 

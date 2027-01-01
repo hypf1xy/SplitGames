@@ -20,6 +20,8 @@ schemars.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 sha2.workspace = true
+libc.workspace = true
+tempfile.workspace = true
 split-core.workspace = true
 split-handler-spec = { path = "../split-handler-spec" }
 split-orchestrator = { path = "../split-orchestrator" }

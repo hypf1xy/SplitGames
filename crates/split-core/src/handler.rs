@@ -1346,13 +1346,7 @@ pub fn apply_handler_layered(
                         for x in cmd_arr {
                             rendered.push(render_vars_strict(&val_as_str(x), ctx)?);
                         }
-                        let st = Command::new(&rendered[0])
-                            .args(&rendered[1..])
-                            .status()
-                            .map_err(|e| format!("pre_hook {} failed: {e}", rendered[0]))?;
-                        if !st.success() {
-                            return Err(format!("pre_hook {} exited with {st}", rendered[0]));
-                        }
+                        run_hook_command("pre_hook", &rendered)?;
                     }
                 }
             }
@@ -1445,19 +1439,63 @@ pub fn apply_handler_layered(
                         for x in cmd_arr {
                             rendered.push(render_vars_strict(&val_as_str(x), ctx)?);
                         }
-                        let st = Command::new(&rendered[0])
-                            .args(&rendered[1..])
-                            .status()
-                            .map_err(|e| format!("post_hook {} failed: {e}", rendered[0]))?;
-                        if !st.success() {
-                            return Err(format!("post_hook {} exited with {st}", rendered[0]));
-                        }
+                        run_hook_command("post_hook", &rendered)?;
                     }
                 }
             }
         }
     }
     Ok(written_game_rels)
+}
+
+/// Runs one rendered hook argv fail-closed: absolute regular-file
+/// executable only, no NUL bytes, no `--`-style long-flag injection in
+/// rendered args, a scrubbed environment, and a 10 s timeout.
+fn run_hook_command(kind: &str, rendered: &[String]) -> Result<(), String> {
+    let exe = &rendered[0];
+    let exe_path = Path::new(exe);
+    if !exe_path.is_absolute() || exe.contains('\0') {
+        return Err(format!("{kind} executable must be an absolute path: {exe:?}"));
+    }
+    match fs::metadata(exe_path) {
+        Ok(m) if m.is_file() => {}
+        _ => return Err(format!("{kind} executable is not a regular file: {exe:?}")),
+    }
+    for arg in &rendered[1..] {
+        if arg.contains('\0') || arg.starts_with("--") {
+            return Err(format!("{kind} argument rejected (NUL/long flag): {arg:?}"));
+        }
+    }
+    let mut cmd = Command::new(exe_path);
+    cmd.args(&rendered[1..])
+        .env_clear()
+        .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin")
+        .env("LANG", "C.UTF-8")
+        .env("TERM", "dumb")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("{kind} {exe} failed: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    return Err(format!("{kind} {exe} exited with {st}"));
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{kind} {exe} timed out after 10s"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("{kind} {exe} wait failed: {e}")),
+        }
+    }
 }
 
 fn val_as_str(v: &Value) -> String {
@@ -1890,6 +1928,13 @@ mod tests {
         fs::write(&hp, r#"{"patches": [{"type": "ini", "file": "cfg.ini", "section": "S", "key": "k", "value": "{playrs}"}]}"#).unwrap();
         let e = apply_handler(&hp, &base_root, &ctx, "pre", false).unwrap_err();
         assert!(e.contains("E_TEMPLATE_INVALID") && e.contains("players"), "got: {e}");
+    }
+
+    #[test]
+    fn hook_command_rejects_relative_exe_and_long_flags() {
+        assert!(run_hook_command("pre_hook", &["sh".into(), "-c".into(), "true".into()]).is_err());
+        assert!(run_hook_command("pre_hook", &["/bin/echo".into(), "--evil".into()]).is_err());
+        assert!(run_hook_command("pre_hook", &["/bin/true".into()]).is_ok());
     }
 
     #[test]

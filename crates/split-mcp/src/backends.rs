@@ -8,6 +8,7 @@
 //! smoke backend is explicitly enabled (P3-03 opt-in). `probe_game` is
 //! static-only (no live trace collection, no waiting).
 
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -31,7 +32,7 @@ use split_probe::render_draft_recipe;
 use split_probe::static_inspect::{EngineGuess, inspect_binary_file, scan_layout};
 use split_probe::trace::TraceFacts;
 
-use crate::error::McpError;
+use crate::error::{McpError, read_capped_file};
 use crate::tools::{ProbeOutput, ScreenshotOutput, SmokeOutput};
 
 pub trait PlanBackend: Send + Sync {
@@ -145,14 +146,28 @@ pub struct StaticProbeBackend;
 
 impl ProbeBackend for StaticProbeBackend {
     fn probe(&self, game_dir: &Path, _duration_sec: u32) -> Result<ProbeOutput, McpError> {
-        let profile = scan_layout(game_dir, 4).map_err(|e| McpError::Probe(e.to_string()))?;
-        let exe_rel = profile
-            .draft
-            .executable
-            .strip_prefix(game_dir)
+        // Canonicalize first: lexical strip_prefix is escapable via symlinks.
+        let canon_dir = std::fs::canonicalize(game_dir).map_err(|source| McpError::Io {
+            path: game_dir.to_path_buf(),
+            source,
+        })?;
+        let profile = scan_layout(&canon_dir, 4).map_err(|e| McpError::Probe(e.to_string()))?;
+        let exe_canon = std::fs::canonicalize(&profile.draft.executable).map_err(|source| {
+            McpError::Io {
+                path: profile.draft.executable.clone(),
+                source,
+            }
+        })?;
+        if !exe_canon.starts_with(&canon_dir) {
+            return Err(McpError::Probe(
+                "scanned executable escapes the canonical game directory".to_owned(),
+            ));
+        }
+        let exe_rel = exe_canon
+            .strip_prefix(&canon_dir)
             .map(|p| p.to_string_lossy().into_owned())
             .map_err(|_| McpError::Probe("scanned executable is outside the game directory".to_owned()))?;
-        let static_inspect = inspect_binary_file(&game_dir.join(&exe_rel))
+        let static_inspect = inspect_binary_file(&exe_canon)
             .map_err(|e| McpError::Probe(e.to_string()))?;
         let report = build_report(Some(static_inspect.clone()), TraceFacts::default());
         let slug = if split_core::valid_slug(&profile.draft.id) {
@@ -233,11 +248,14 @@ impl GamescopeSmokeBackend {
 impl SmokeBackend for GamescopeSmokeBackend {
     fn launch(&self, path: &Path, seats: u8, timeout_sec: u32) -> Result<SmokeOutput, McpError> {
         let start = Instant::now();
-        let text = std::fs::read_to_string(path).map_err(|source| McpError::Io {
-            path: path.to_path_buf(),
-            source,
+        let bytes = read_capped_file(&path.to_path_buf(), crate::error::MAX_FILE_BYTES)?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            McpError::Spec(format!("{} is not valid UTF-8", path.display()))
         })?;
         let recipe = split_handler_spec::parse_recipe_toml(&text)
+            .map_err(|e| McpError::Spec(e.to_string()))?;
+        // `launch.exe` must be a safe relative path (no `..`, no absolute).
+        split_handler_spec::validate_safe_rel_path("launch.exe", &recipe.launch.exe)
             .map_err(|e| McpError::Spec(e.to_string()))?;
         let doctor = collect_system_report();
         let opts = PlanOptions {
@@ -250,18 +268,24 @@ impl SmokeBackend for GamescopeSmokeBackend {
             return Err(McpError::Spec("compiled plan has no seats".to_owned()));
         };
         let run_id = Self::run_id(&recipe.meta.slug, seats);
-        let sentinel_path = std::env::temp_dir().join(format!("split-mcp-smoke-{run_id}.sentinel"));
-        // Relative `launch.exe` is resolved against the recipe directory so
-        // the sentinel recorder finds it (bare relative names are PATH lookups).
-        let child_program = if Path::new(&recipe.launch.exe).is_relative() {
-            path.parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(&recipe.launch.exe)
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            recipe.launch.exe.clone()
-        };
+        // Private 0o700 directory for the sentinel: no predictable shared
+        // temp path. `TempDir` cleans it up on drop, including on error.
+        let sentinel_dir = tempfile::Builder::new()
+            .prefix("split-mcp-smoke-")
+            .tempdir()
+            .map_err(|source| McpError::Io {
+                path: PathBuf::from("tempdir"),
+                source,
+            })?;
+        let _ = std::fs::set_permissions(sentinel_dir.path(), fs::Permissions::from_mode(0o700));
+        let sentinel_path = sentinel_dir.path().join(format!("{run_id}.sentinel"));
+        // Relative `launch.exe` (validated above) resolved against recipe dir.
+        let child_program = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(&recipe.launch.exe)
+            .to_string_lossy()
+            .into_owned();
         let cfg = GamescopeLaunchConfig {
             width: seat0.tile_width,
             height: seat0.tile_height,
@@ -306,6 +330,8 @@ impl SmokeBackend for GamescopeSmokeBackend {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(source) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
                     return Err(McpError::Io {
                         path: PathBuf::from(&spec.program),
                         source,
@@ -349,7 +375,7 @@ fn gamescope_in_path() -> bool {
     std::env::var("PATH")
         .ok()
         .map(|p| {
-            p.split(':').any(|dir| {
+            p.split(':').filter(|dir| !dir.is_empty()).any(|dir| {
                 let candidate = Path::new(dir).join("gamescope");
                 std::fs::metadata(&candidate)
                     .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)

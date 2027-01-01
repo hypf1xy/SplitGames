@@ -434,7 +434,7 @@ Window {
         Shortcut {
             sequence: appBackend.scStop
             context: Qt.ApplicationShortcut
-            enabled: !root.capturingShortcut && String(sequence).length > 0
+            enabled: !root.capturingShortcut && !root.sleeping && !root.bpExitOpen && !root.trustQrOpen && String(sequence).length > 0
             onActivated: {
                 if (appBackend.selectedRunning) appBackend.stopSelected(libPage.selDebug)
                 else if (appBackend.anySessionRunning) appBackend.stopAll(libPage.selDebug)
@@ -444,19 +444,19 @@ Window {
         Shortcut {
             sequence: appBackend.scSwap
             context: Qt.ApplicationShortcut
-            enabled: !root.capturingShortcut && String(sequence).length > 0
+            enabled: !root.capturingShortcut && !root.sleeping && !root.bpExitOpen && !root.trustQrOpen && String(sequence).length > 0
             onActivated: appBackend.swapLiveScreens()
         }
         Shortcut {
             sequence: appBackend.scRefresh
             context: Qt.ApplicationShortcut
-            enabled: !root.capturingShortcut && String(sequence).length > 0
+            enabled: !root.capturingShortcut && !root.sleeping && !root.bpExitOpen && !root.trustQrOpen && String(sequence).length > 0
             onActivated: appBackend.refreshAll()
         }
         Shortcut {
             sequence: appBackend.scFullscreen
             context: Qt.ApplicationShortcut
-            enabled: !root.capturingShortcut && String(sequence).length > 0
+            enabled: !root.capturingShortcut && !root.sleeping && !root.bpExitOpen && !root.trustQrOpen && String(sequence).length > 0
             onActivated: root.toggleBigPicture()
         }
     }
@@ -764,15 +764,15 @@ Window {
                 LibraryPage  { id: libPage;      backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
                 EditorPage   { id: editorPage;   backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
                 ManagerPage  { id: mgrPage;      backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
-                PadsPage     { id: padsPage;     backend: appBackend; padModel: sharedPadModel; profileModel: sharedProfileModel; pal: root.pal; rootWin: root }
-                SystemPage   { id: sysPage;      backend: appBackend; pal: root.pal; rootWin: root }
+                PadsPage     { id: padsPage;     backend: appBackend; padModel: sharedPadModel; profileModel: sharedProfileModel; rootWin: root }
+                SystemPage   { id: sysPage;      backend: appBackend; rootWin: root }
                 SettingsPage { id: settingsPage; backend: appBackend; pal: root.pal; rootWin: root }
                 FixesPage    { id: fixesPage;    backend: appBackend; gameModel: sharedGameModel; pal: root.pal; rootWin: root }
             }
         }
 
         // Log Drawer (hidden by default, expands smoothly from bottom bar)
-        LogDrawer { id: logDrawer; Layout.fillWidth: true; backend: appBackend; pal: root.pal }
+        LogDrawer { id: logDrawer; Layout.fillWidth: true; backend: appBackend }
 
         // Minimal 34px Footer Bar (matches reference mockup!)
         Rectangle {

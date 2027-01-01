@@ -141,12 +141,15 @@ impl RegistryEntry {
                 self.slug, self.version
             )));
         }
-        if !self.url.starts_with("https://")
-            || self.url.contains('@')
-            || !self.url.to_ascii_lowercase().ends_with(".sgh")
+        let parsed = url::Url::parse(&self.url).ok();
+        if parsed.is_none()
+            || parsed.as_ref().map(|u| u.scheme() != "https").unwrap_or(true)
+            || parsed.as_ref().map(|u| u.host().is_none()).unwrap_or(true)
+            || parsed.as_ref().map(|u| u.username() != "").unwrap_or(true)
+            || parsed.as_ref().map(|u| !u.path().to_ascii_lowercase().ends_with(".sgh")).unwrap_or(true)
         {
             return Err(TrustError::Schema(format!(
-                "registry entry {:?} url must be an https:// URL without userinfo ending in .sgh: {:?}",
+                "registry entry {:?} url must be a parsed https:// URL without userinfo ending in .sgh: {:?}",
                 self.slug, self.url
             )));
         }
