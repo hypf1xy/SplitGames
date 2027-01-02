@@ -172,15 +172,28 @@ pub fn resolve_tool(name: &str) -> PathBuf {
 }
 
 /// Persistent-record variant: never write a transient AppImage mount
-/// (`/tmp/.mount_*`) path into Lutris/Steam/.desktop records; fall back
-/// to `~/.local/bin` there (the `$APPIMAGE --cli` route is for runtime
-/// invocation, not records).
+/// (`/tmp/.mount_*`) path into Lutris/Steam/.desktop records (the
+/// `$APPIMAGE --cli` route is for runtime invocation, not records).
+/// If `~/.local/bin/<name>` is an executable, record that stable path;
+/// otherwise return the bare `name`, which the launcher resolves via
+/// `PATH` at runtime instead of recording a nonexistent
+/// `~/.local/bin` path that would break persistent records.
 pub fn resolve_persistent_tool(name: &str) -> PathBuf {
-    let p = resolve_tool(name);
-    if p.ancestors().any(|a| a.as_os_str().to_string_lossy().starts_with("/tmp/.mount")) {
-        return home_dir().join(".local/bin").join(name);
+    persistent_tool_fallback(name, &home_dir(), &resolve_tool(name))
+}
+
+fn persistent_tool_fallback(name: &str, home: &Path, resolved: &Path) -> PathBuf {
+    if resolved
+        .ancestors()
+        .any(|a| a.as_os_str().to_string_lossy().starts_with("/tmp/.mount"))
+    {
+        let local = home.join(".local/bin").join(name);
+        if is_executable_file(&local) {
+            return local;
+        }
+        return PathBuf::from(name);
     }
-    p
+    resolved.to_path_buf()
 }
 
 pub(crate) fn realpath_lenient(path: &Path) -> PathBuf {
@@ -685,6 +698,23 @@ mod tests {
         assert!(!valid_slug("a..b"));
         assert!(!valid_slug("a/b"));
         assert!(!valid_slug("a b"));
+    }
+
+    #[test]
+    fn persistent_tool_fallback_never_records_transient_mount() {
+        let home = Path::new("/home/tester");
+        let mount = Path::new("/tmp/.mount_splitgames123/split-run");
+        // No executable in ~/.local/bin: bare name (PATH-resolved), not
+        // a nonexistent ~/.local/bin path.
+        assert_eq!(
+            persistent_tool_fallback("split-run", home, mount),
+            PathBuf::from("split-run")
+        );
+        // Non-AppImage resolution is returned unchanged.
+        assert_eq!(
+            persistent_tool_fallback("split-run", home, Path::new("/usr/local/bin/split-run")),
+            PathBuf::from("/usr/local/bin/split-run")
+        );
     }
 
     #[test]

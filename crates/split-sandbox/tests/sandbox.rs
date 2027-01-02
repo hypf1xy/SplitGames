@@ -263,6 +263,9 @@ fn bwrap_rejects_old_or_setuid_and_masks_sensitive_home_and_hidraw() {
     cfg.command = vec!["/games/mygame/launch".to_owned()];
 
     let plan = build_bwrap_plan(&cfg).expect("bwrap plan");
+    assert!(has_seq(&plan.args, &["--ro-bind", "/", "/"]));
+    assert!(has_seq(&plan.args, &["--dev", "/dev"]));
+    assert!(!has_seq(&plan.args, &["--dev-bind", "/", "/"]));
     assert!(has_seq(&plan.args, &["--ro-bind", "/games/mygame", "/games/mygame"]));
     assert!(has_seq(&plan.args, &["--tmpfs", "/home/tester/.ssh"]));
     assert!(has_seq(&plan.args, &["--tmpfs", "/home/tester/.gnupg"]));

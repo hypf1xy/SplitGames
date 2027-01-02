@@ -3,7 +3,7 @@
 
 use std::mem::DropGuard;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 /// A single idempotent cleanup step executed in LIFO order during `TeardownRollback`.
 pub type RollbackAction = Box<dyn FnOnce() -> Result<(), String> + Send + 'static>;
@@ -29,9 +29,10 @@ struct RollbackInner {
 /// [`DropGuard`]) executes each registered cleanup step **at most once**.
 ///
 /// **Re-entrancy is forbidden:** a step closure must not call `register`
-/// or `rollback` on the same registry. Both hold `exec_lock` for the
-/// whole execution, so a re-entrant call deadlocks. Queue follow-up
-/// steps outside the closure instead.
+/// or `rollback` on the same registry. Both use `exec_lock.try_lock()`,
+/// so a re-entrant call returns an explicit error (recorded for
+/// `register`, returned for `rollback`) instead of deadlocking. Queue
+/// follow-up steps outside the closure instead.
 #[derive(Clone, Default)]
 pub struct RollbackRegistry {
     inner: Arc<RollbackInner>,
@@ -50,12 +51,25 @@ impl RollbackRegistry {
     {
         let label = label.into();
         // Hold exec_lock so a late registration cannot run in parallel with
-        // an in-progress rollback (violating LIFO order).
-        let _exec = self
-            .inner
-            .exec_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // an in-progress rollback (violating LIFO order). try_lock avoids
+        // deadlocking on a re-entrant call from a running step: the
+        // rejected registration is recorded as an explicit error and the
+        // action is dropped (fail closed, never run out of order).
+        let _exec = match self.inner.exec_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.inner
+                    .errors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((
+                        label,
+                        "re-entrant register rejected while rollback is in progress".to_owned(),
+                    ));
+                return;
+            }
+        };
         let mut steps = self
             .inner
             .steps
@@ -78,13 +92,18 @@ impl RollbackRegistry {
     /// Executes all registered steps once in reverse (LIFO) order.
     /// Subsequent invocations return immediately with zero duplicate calls.
     pub fn rollback(&self) -> Vec<(String, String)> {
-        // Serialize concurrent rollbacks: a second caller waits for the
-        // first to finish instead of returning incomplete errors.
-        let _exec = self
-            .inner
-            .exec_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Serialize rollbacks with try_lock: a re-entrant call from a
+        // running step returns an explicit error instead of deadlocking.
+        let _exec = match self.inner.exec_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return vec![(
+                    "reentrant-rollback".to_owned(),
+                    "rollback already in progress; re-entrant call rejected".to_owned(),
+                )];
+            }
+        };
         if self
             .inner
             .executed
@@ -191,6 +210,31 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(reg.executed_labels(), vec!["seat-1", "patch", "overlay"]);
+    }
+
+    #[test]
+    fn reentrant_register_and_rollback_return_explicit_errors_not_deadlock() {
+        let reg = RollbackRegistry::new();
+        let inner = reg.clone();
+        reg.register("outer", move || {
+            // Re-entrant calls from inside a running step must fail
+            // explicitly, not deadlock on exec_lock.
+            let re_err = inner.rollback();
+            assert_eq!(re_err.len(), 1);
+            assert_eq!(re_err[0].0, "reentrant-rollback");
+            inner.register("inner-rejected", || Ok(()));
+            Ok(())
+        });
+        let errs = reg.rollback();
+        assert!(
+            errs.iter().any(|(label, msg)| {
+                label == "inner-rejected"
+                    && msg.contains("re-entrant register rejected")
+            }),
+            "expected recorded re-entrant register rejection, got: {errs:?}"
+        );
+        assert!(reg.is_rolled_back());
+        assert_eq!(reg.executed_labels(), vec!["outer"]);
     }
 
     #[test]

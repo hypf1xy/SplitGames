@@ -216,6 +216,11 @@ Item {
         id: sidDialog; property string profName: ""; title: "SteamID64 — " + profName
         modal: true; anchors.centerIn: parent; implicitWidth: 420; width: Math.min(420, padsPage.width - 40)
         standardButtons: Basic.Dialog.Ok | Basic.Dialog.Cancel
+        Binding {
+            target: sidDialog.standardButton(Basic.Dialog.Ok)
+            property: "enabled"
+            value: sidInput.acceptableInput
+        }
         onAccepted: { if (!sidInput.acceptableInput) { sidErrLbl.text = I18n.tr("Invalid SteamID64.", "Geçersiz SteamID64."); Qt.callLater(function() { sidDialog.open() }); return } const err = padsPage.backend.setProfileSteamId(profName, sidInput.text); if (err && err.length > 0) { sidErrLbl.text = err; Qt.callLater(function() { sidDialog.open() }) } }
         contentItem: ColumnLayout {
             spacing: 8

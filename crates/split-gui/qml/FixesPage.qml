@@ -144,9 +144,11 @@ Item {
             return
         }
         if (res.err || res.ok === false) {
+            fx.clearPendingFix()
             fx.showMsg(I18n.t("common.error"), String(res.err || "apply failed"), false)
             return
         }
+        fx.clearPendingFix()
         fx.refresh()
         const body = res.need_add
             ? I18n.tr("Fix applied. Emulator settings changed — run split-add to update overlay DLLs.", "Düzeltme uygulandı. Emülatör ayarı değiştiği için overlay DLL'lerini güncellemek üzere split-add çalıştırın.")

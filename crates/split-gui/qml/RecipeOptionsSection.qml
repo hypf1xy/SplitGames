@@ -177,10 +177,13 @@ Item {
                 }
             }
 
-            Repeater {
-                visible: !secRoot.compact
-                model: secRoot.optionsModel
-                delegate: SgSettingRow {
+            Loader {
+                active: !secRoot.compact
+                Layout.fillWidth: true
+                sourceComponent: Component {
+                    Repeater {
+                        model: secRoot.optionsModel
+                        delegate: SgSettingRow {
                     id: fullRow
                     required property int index
                     required property string optId
@@ -266,6 +269,8 @@ Item {
                         }
                     }
                 }
+                    }
+            }
             }
         }
 
@@ -295,10 +300,13 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Repeater {
-                visible: secRoot.compact
-                model: secRoot.optionsModel
-                delegate: Rectangle {
+            Loader {
+                active: secRoot.compact
+                Layout.fillWidth: true
+                sourceComponent: Component {
+                    Repeater {
+                        model: secRoot.optionsModel
+                        delegate: Rectangle {
                     id: cmpRow
                     required property int index
                     required property string optId
@@ -425,6 +433,8 @@ Item {
                         }
                     }
                 }
+                    }
+            }
             }
         }
     }

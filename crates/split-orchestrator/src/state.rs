@@ -17,7 +17,10 @@ use crate::error::OrchestratorError;
 ///
 /// ```text
 /// Planned -> Preflight -> OverlayMount -> AtomicPatch -> StaggeredBoot -> ProbeReady
-///         -> SeatBind -> ConnectMesh -> Active <-> DynamicReflow -> Stopping -> Stopped
+///         -> SeatBind -> ConnectMesh -> LobbyHostReady -> LobbyJoining -> LobbyVerified
+///         -> Active <-> DynamicReflow -> Stopping -> Stopped
+///         (ConnectMesh may also go directly to Active; lobby states are
+///          sequential: HostReady -> Joining -> Verified -> Active)
 ///                                          \-> Crashed -> (HotRespawn | RestartPrompt | Failed)
 ///                                          \-> (any error / SIGINT) -> TeardownRollback (idempotent)
 /// ```

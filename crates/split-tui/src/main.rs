@@ -42,9 +42,11 @@ fn active_slugs(paths: &SplitPaths) -> BTreeSet<String> {
     out
 }
 
-/// Runs a command on a background thread with a deadline; kill/wait
-/// failures are reported in the returned message instead of swallowed.
-fn run_command_timeout(mut cmd: Command, timeout_secs: u64) -> String {
+/// Spawns a command on a background thread with a deadline and returns
+/// a receiver for its result; kill/wait failures are reported in the
+/// message instead of swallowed. The caller must poll the receiver
+/// instead of blocking the UI event loop.
+fn run_command_background(mut cmd: Command, timeout_secs: u64) -> std::sync::mpsc::Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
@@ -70,8 +72,27 @@ fn run_command_timeout(mut cmd: Command, timeout_secs: u64) -> String {
         };
         let _ = tx.send(result);
     });
-    rx.recv_timeout(Duration::from_secs(timeout_secs + 2))
+    rx
+}
+
+/// Runs a command on a background thread with a deadline; kill/wait
+/// failures are reported in the returned message instead of swallowed.
+fn run_command_timeout(cmd: Command, timeout_secs: u64) -> String {
+    run_command_background(cmd, timeout_secs)
+        .recv_timeout(Duration::from_secs(timeout_secs + 2))
         .unwrap_or_else(|_| "command thread did not report".to_string())
+}
+
+#[derive(Debug)]
+enum PendingKind {
+    TileSwap,
+    StopAll,
+    StopSelected(String),
+}
+
+struct PendingCommand {
+    rx: std::sync::mpsc::Receiver<String>,
+    kind: PendingKind,
 }
 
 fn bin_path(paths: &SplitPaths, name: &str) -> PathBuf {
@@ -107,6 +128,7 @@ struct App {
     opt_text_buf: String,
     msg: String,
     quit: bool,
+    pending: Option<PendingCommand>,
 }
 
 const DEFAULT_HELP: &str = "j/k sel | 1-4 P | v layout | s split | g gs | n netns | w wm | p swap | o opts | Enter launch | x stop | X all | t tile-swap | r ref | q quit";
@@ -138,6 +160,7 @@ impl App {
             opt_text_buf: String::new(),
             msg: DEFAULT_HELP.to_string(),
             quit: false,
+            pending: None,
         };
         app.sync_from_selected();
         if let Some(w) = warn_msg {
@@ -178,6 +201,56 @@ impl App {
 
     fn selected_slug(&self) -> Option<&str> {
         self.games.get(self.sel).map(|(s, _)| s.as_str())
+    }
+
+    /// Runs `split-tile`/`split-stop` on a background thread so the UI
+    /// event loop is not frozen for up to 10s; the result is drained
+    /// by `poll_pending` in the main loop.
+    fn spawn_background_command(&mut self, cmd: Command, kind: PendingKind) {
+        let msg = match &kind {
+            PendingKind::TileSwap => "Screen swap running…".to_string(),
+            PendingKind::StopAll => "Stopping all…".to_string(),
+            PendingKind::StopSelected(sg) => format!("Stopping {sg}…"),
+        };
+        self.msg = msg;
+        self.pending = Some(PendingCommand {
+            rx: run_command_background(cmd, 10),
+            kind,
+        });
+    }
+
+    fn poll_pending(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(res) => {
+                self.msg = match pending.kind {
+                    PendingKind::TileSwap => {
+                        if res == "rc=0" {
+                            "Screen swap sent.".to_string()
+                        } else {
+                            format!("Screen swap failed ({res}).")
+                        }
+                    }
+                    PendingKind::StopAll => {
+                        if res == "rc=0" {
+                            "Stopped all.".to_string()
+                        } else {
+                            format!("Stop all failed ({res}).")
+                        }
+                    }
+                    PendingKind::StopSelected(sg) => {
+                        if res == "rc=0" {
+                            format!("Stopped {sg}.")
+                        } else {
+                            format!("Stop {sg} failed ({res}).")
+                        }
+                    }
+                };
+            }
+            Err(_) => self.pending = Some(pending),
+        }
     }
 
     fn persist_option(&mut self, id: &str, new_val: String) {
@@ -389,18 +462,18 @@ impl App {
             }
             KeyCode::Char('t') => {
                 let mut tile_cmd = Command::new(bin_path(&self.paths, "split-tile")); tile_cmd.arg("swap");
-                let res = run_command_timeout(tile_cmd, 10);
-                self.msg = if res == "rc=0" { "Screen swap sent.".to_string() } else { format!("Screen swap failed ({res}).") };
+                self.spawn_background_command(tile_cmd, PendingKind::TileSwap);
             }
             KeyCode::Char('X') => {
-                let res = run_command_timeout(Command::new(bin_path(&self.paths, "split-stop")), 10);
-                self.msg = if res == "rc=0" { "Stopped all.".to_string() } else { format!("Stop all failed ({res}).") };
+                self.spawn_background_command(
+                    Command::new(bin_path(&self.paths, "split-stop")),
+                    PendingKind::StopAll,
+                );
             }
             KeyCode::Char('x') if !self.games.is_empty() => {
                 let sg = self.games[self.sel].0.clone();
                 let mut stop_cmd = Command::new(bin_path(&self.paths, "split-stop")); stop_cmd.arg("--"); stop_cmd.arg(&sg);
-                let res = run_command_timeout(stop_cmd, 10);
-                self.msg = if res == "rc=0" { format!("Stopped {sg}.") } else { format!("Stop {sg} failed ({res}).") };
+                self.spawn_background_command(stop_cmd, PendingKind::StopSelected(sg));
             }
             KeyCode::Enter | KeyCode::Char('l') if !self.games.is_empty() => {
                 let sg = self.games[self.sel].0.clone();
@@ -465,6 +538,7 @@ fn main() -> ExitCode {
     let mut app = App::new(paths);
 
     while !app.quit {
+        app.poll_pending();
         let active = active_slugs(&app.paths);
         if terminal
             .draw(|f| {
@@ -709,6 +783,15 @@ mod tests {
             fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
         }
         app.handle_key(KeyCode::Char('X'));
+        // Background stop: drain the pending result instead of blocking.
+        for _ in 0..100 {
+            if app.pending.is_none() {
+                break;
+            }
+            app.poll_pending();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(app.pending.is_none(), "background stop did not finish");
         assert!(app.msg.contains("failed (rc=2)"), "got: {}", app.msg);
     }
 

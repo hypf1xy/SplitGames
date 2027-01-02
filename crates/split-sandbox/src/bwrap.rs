@@ -264,12 +264,19 @@ pub fn build_bwrap_plan(cfg: &BwrapConfig) -> Result<BwrapPlan, SandboxError> {
     let home_s = validate_abs_path(&cfg.home_dir, "home_dir")?;
     let rt_s = validate_abs_path(&cfg.runtime_dir, "runtime_dir")?;
 
+    // Always bind the host root read-only and create a minimal /dev
+    // tmpfs; only explicitly assigned input/hidraw nodes are then
+    // re-bound with --dev-bind below. A writable `--dev-bind / /` would
+    // expose the whole host /dev tree (hotplug /dev/hidraw*, /dev/dri)
+    // to every slot.
     let mut args = vec![
         "--die-with-parent".to_owned(),
         "--new-session".to_owned(),
-        "--dev-bind".to_owned(),
+        "--ro-bind".to_owned(),
         "/".to_owned(),
         "/".to_owned(),
+        "--dev".to_owned(),
+        "/dev".to_owned(),
     ];
 
     if let Some(fd) = cfg.sync_fd {

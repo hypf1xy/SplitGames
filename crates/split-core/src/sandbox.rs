@@ -304,18 +304,19 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
     let validated = validate_slot_config(cfg)?;
     let rt_dir = validated.runtime_dir;
 
+    // Always bind the host root read-only and create a minimal /dev
+    // tmpfs; only explicitly assigned input/hidraw nodes are then
+    // re-bound with --dev-bind below. A writable `--dev-bind / /` would
+    // expose the whole host /dev tree (hotplug /dev/hidraw*, /dev/dri)
+    // to every slot.
     let mut bwrap_args = vec![
         "bwrap".to_owned(),
         "--die-with-parent".to_owned(),
-        // SG-13: bind /dev read-only when no input/hidraw devices are assigned;
-        // writable /dev is only needed for assigned device nodes.
-        if cfg.assigned_input_nodes.is_empty() && cfg.assigned_hidraw_nodes.is_empty() {
-            "--ro-bind".to_owned()
-        } else {
-            "--dev-bind".to_owned()
-        },
+        "--ro-bind".to_owned(),
         "/".to_owned(),
         "/".to_owned(),
+        "--dev".to_owned(),
+        "/dev".to_owned(),
     ];
 
     if let Some(fd) = cfg.sync_fd {
@@ -350,7 +351,8 @@ pub fn build_sandbox_plan(cfg: &SlotSandboxConfig) -> Result<SandboxPlan, Sandbo
             bwrap_args.extend(["--overlay-src".to_owned(), ls]);
         }
         let dest_s = validate_abs_path(&ovl.dest, "overlay.dest")?;
-        if dest_s.starts_with("/tmp") || dest_s.starts_with(&rt_dir) {
+        let dest_p = Path::new(&dest_s);
+        if dest_p.starts_with("/tmp") || dest_p.starts_with(Path::new(&rt_dir)) {
             return Err(SandboxError::InvalidOverlay(
                 "overlay dest must not lie under /tmp or the runtime dir".to_owned(),
             ));
@@ -487,15 +489,23 @@ mod tests {
     }
 
     #[test]
-    fn dev_root_is_readonly_when_no_devices_assigned() {
+    fn dev_root_is_always_readonly_with_minimal_dev() {
         let cfg = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
         let plan = build_sandbox_plan(&cfg).expect("plan");
         assert!(has_seq(&plan.bwrap_args, &["--ro-bind", "/", "/"]));
+        assert!(has_seq(&plan.bwrap_args, &["--dev", "/dev"]));
         assert!(!has_seq(&plan.bwrap_args, &["--dev-bind", "/", "/"]));
+        // Assigned devices stay writable via individual --dev-bind only.
         let mut cfg2 = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
         cfg2.assigned_input_nodes = vec![PathBuf::from("/dev/input/event7")];
         let plan2 = build_sandbox_plan(&cfg2).expect("plan");
-        assert!(has_seq(&plan2.bwrap_args, &["--dev-bind", "/", "/"]));
+        assert!(has_seq(&plan2.bwrap_args, &["--ro-bind", "/", "/"]));
+        assert!(has_seq(&plan2.bwrap_args, &["--dev", "/dev"]));
+        assert!(!has_seq(&plan2.bwrap_args, &["--dev-bind", "/", "/"]));
+        assert!(has_seq(
+            &plan2.bwrap_args,
+            &["--dev-bind", "/dev/input/event7", "/dev/input/event7"]
+        ));
     }
 
     #[test]
@@ -595,6 +605,33 @@ mod tests {
             build_sandbox_plan(&bad_hid),
             Err(SandboxError::ForbiddenDevice(_))
         ));
+    }
+
+    #[test]
+    fn overlay_dest_uses_path_components_not_string_prefix() {
+        // /tmp/foo and <rt_dir>/bar are under the tmpfs mounts; /tmpfs-... is
+        // a distinct top-level directory and must be accepted.
+        for dest in ["/tmp/foo", "/run/user/1000/bar"] {
+            let mut cfg = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
+            cfg.overlay = Some(BwrapOverlaySpec {
+                lowers: vec![PathBuf::from("/opt/game")],
+                upper_rw: None,
+                work_dir: None,
+                dest: PathBuf::from(dest),
+            });
+            assert!(
+                matches!(build_sandbox_plan(&cfg), Err(SandboxError::InvalidOverlay(_))),
+                "dest {dest} must be rejected"
+            );
+        }
+        let mut ok = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
+        ok.overlay = Some(BwrapOverlaySpec {
+            lowers: vec![PathBuf::from("/opt/game")],
+            upper_rw: None,
+            work_dir: None,
+            dest: PathBuf::from("/tmpfs-game/data"),
+        });
+        assert!(build_sandbox_plan(&ok).is_ok(), "/tmpfs-game/data must be accepted");
     }
 
     #[test]

@@ -91,6 +91,28 @@ fn kill_sig(pid: i32, sig: Signal) {
     let _ = kill(Pid::from_raw(pid), sig);
 }
 
+enum PidfdOpenOutcome {
+    Opened(crate::ns::pidfd::PidFD),
+    Enosys,
+    Unavailable,
+}
+
+fn try_pidfd_open(pid: i32) -> PidfdOpenOutcome {
+    match crate::ns::pidfd::PidFD::open(pid as u32) {
+        Ok(pfd) => PidfdOpenOutcome::Opened(pfd),
+        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => PidfdOpenOutcome::Enosys,
+        Err(_) => PidfdOpenOutcome::Unavailable,
+    }
+}
+
+fn rustix_signal(sig: Signal) -> Option<rustix::process::Signal> {
+    match sig {
+        Signal::SIGTERM => Some(rustix::process::Signal::TERM),
+        Signal::SIGKILL => Some(rustix::process::Signal::KILL),
+        _ => None,
+    }
+}
+
 fn kill_sig_checked(pid: i32, expected_start: Option<u64>, sig: Signal) {
     // PID-reuse guard: only signal if the process still has the starttime
     // captured when it was matched. Without a starttime, fail closed
@@ -98,10 +120,31 @@ fn kill_sig_checked(pid: i32, expected_start: Option<u64>, sig: Signal) {
     let Some(expected) = expected_start else {
         return;
     };
-    if proc_starttime(pid) != Some(expected) {
-        return;
+    match try_pidfd_open(pid) {
+        PidfdOpenOutcome::Opened(pfd) => {
+            // Re-verify starttime while the pidfd pins the process
+            // identity, then signal through the fd so a reused PID
+            // cannot be signalled after the check.
+            if proc_starttime(pid) != Some(expected) {
+                return;
+            }
+            let Some(rsig) = rustix_signal(sig) else {
+                return;
+            };
+            match pfd.send_signal(rsig) {
+                Ok(()) => return,
+                Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {}
+                Err(_) => return,
+            }
+        }
+        PidfdOpenOutcome::Enosys => {}
+        PidfdOpenOutcome::Unavailable => return,
     }
-    kill_sig(pid, sig);
+    // Safe fallback (kernel without pidfd support): re-verify starttime
+    // immediately before the plain kill().
+    if proc_starttime(pid) == Some(expected) {
+        kill_sig(pid, sig);
+    }
 }
 
 fn find_pids(
@@ -929,6 +972,29 @@ mod stop_hardening_tests {
         assert!(read_bounded_no_symlink(&link, 16).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kill_sig_checked_rejects_wrong_expected_start() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as i32;
+        let start = proc_starttime(pid).expect("child starttime");
+        // Wrong expected_start must not signal the live child.
+        kill_sig_checked(pid, Some(start + 1), Signal::SIGTERM);
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "child must survive a mismatched starttime check"
+        );
+        // Correct starttime signals through pidfd (or fallback) and the
+        // child exits.
+        kill_sig_checked(pid, Some(start), Signal::SIGTERM);
+        let status = child.wait().expect("wait");
+        assert!(!status.success(), "child should exit after SIGTERM");
     }
 
     #[test]
