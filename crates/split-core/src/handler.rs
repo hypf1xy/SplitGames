@@ -1162,6 +1162,17 @@ pub fn apply_handler_layered(
             return Err("Handler JSON root must be an object.".to_string());
         };
         check_allowed_keys(&h, TOP_LEVEL_KEYS, "handler root")?;
+        // Trusted roots for interpreter script hooks: the handler's own
+        // directory and the game base root (canonicalized).
+        let mut script_roots: Vec<PathBuf> = Vec::new();
+        if let Some(parent) = handler_path.parent()
+            && let Ok(canon) = fs::canonicalize(parent)
+        {
+            script_roots.push(canon);
+        }
+        if let Some(base_real) = &base_real_opt {
+            script_roots.push(base_real.clone());
+        }
 
         if phase == "pre" {
             if let Some(items_v) = h.get("copy_files") {
@@ -1346,7 +1357,7 @@ pub fn apply_handler_layered(
                         for x in cmd_arr {
                             rendered.push(render_vars_strict(&val_as_str(x), ctx)?);
                         }
-                        run_hook_command("pre_hook", &rendered)?;
+                        run_hook_command("pre_hook", &rendered, &script_roots)?;
                     }
                 }
             }
@@ -1439,7 +1450,7 @@ pub fn apply_handler_layered(
                         for x in cmd_arr {
                             rendered.push(render_vars_strict(&val_as_str(x), ctx)?);
                         }
-                        run_hook_command("post_hook", &rendered)?;
+                        run_hook_command("post_hook", &rendered, &script_roots)?;
                     }
                 }
             }
@@ -1451,7 +1462,7 @@ pub fn apply_handler_layered(
 /// Runs one rendered hook argv fail-closed: absolute regular-file
 /// executable only, no NUL bytes, no `--`-style long-flag injection in
 /// rendered args, a scrubbed environment, and a 10 s timeout.
-fn run_hook_command(kind: &str, rendered: &[String]) -> Result<(), String> {
+fn run_hook_command(kind: &str, rendered: &[String], script_roots: &[PathBuf]) -> Result<(), String> {
     let Some(exe) = rendered.first() else {
         return Err(format!("{kind} hook argv is empty"));
     };
@@ -1475,9 +1486,30 @@ fn run_hook_command(kind: &str, rendered: &[String]) -> Result<(), String> {
     if matches!(
         base.as_str(),
         "sh" | "bash" | "dash" | "zsh" | "env" | "awk" | "xargs" | "find" | "perl" | "ruby"
-    ) || base.starts_with("python")
-    {
+    ) {
         return Err(format!("{kind} executable is a denied interpreter/shell: {exe:?}"));
+    }
+    // Python hooks are allowed only as a .py script file under a trusted
+    // root (handler dir or game base root) — never inline (`-c`, `-m`,
+    // stdin) or from arbitrary paths.
+    if base.starts_with("python") {
+        let script = rendered.get(1).filter(|s| s.to_ascii_lowercase().ends_with(".py"));
+        let script_canon = script
+            .and_then(|s| {
+                let p = Path::new(s);
+                if p.is_absolute() {
+                    fs::canonicalize(p).ok()
+                } else {
+                    // Relative script paths resolve against the handler dir.
+                    script_roots.first().and_then(|root| fs::canonicalize(root.join(p)).ok())
+                }
+            })
+            .filter(|p| p.is_file() && script_roots.iter().any(|root| p.starts_with(root)));
+        if script_canon.is_none() {
+            return Err(format!(
+                "{kind} python hook requires a .py script under handler/game root: {exe:?}"
+            ));
+        }
     }
     // Restrict executables to canonical system directories, verified on the
     // opened fd (O_NOFOLLOW + fstat) instead of a TOCTOU metadata check.
@@ -2015,11 +2047,42 @@ mod tests {
 
     #[test]
     fn hook_command_rejects_relative_exe_and_long_flags() {
-        assert!(run_hook_command("pre_hook", &["sh".into(), "-c".into(), "true".into()]).is_err());
-        assert!(run_hook_command("pre_hook", &["/bin/echo".into(), "--evil".into()]).is_err());
-        assert!(run_hook_command("pre_hook", &["/bin/echo".into(), "-x".into()]).is_err());
-        assert!(run_hook_command("pre_hook", &["/tmp/true".into()]).is_err());
-        assert!(run_hook_command("pre_hook", &["/bin/true".into()]).is_ok());
+        assert!(run_hook_command("pre_hook", &["sh".into(), "-c".into(), "true".into()], &[]).is_err());
+        assert!(run_hook_command("pre_hook", &["/bin/echo".into(), "--evil".into()], &[]).is_err());
+        assert!(run_hook_command("pre_hook", &["/bin/echo".into(), "-x".into()], &[]).is_err());
+        assert!(run_hook_command("pre_hook", &["/tmp/true".into()], &[]).is_err());
+        assert!(run_hook_command("pre_hook", &["/bin/true".into()], &[]).is_ok());
+    }
+
+    #[test]
+    fn hook_command_python_script_only_under_trusted_root() {
+        if !Path::new("/usr/bin/python3").is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("td");
+        let script = dir.path().join("hook.py");
+        fs::write(&script, "pass\n").unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            run_hook_command(
+                "pre_hook",
+                &["/usr/bin/python3".into(), script.to_string_lossy().into_owned()],
+                std::slice::from_ref(&root),
+            )
+            .is_ok(),
+            "python .py script under trusted root must run"
+        );
+        // Inline code, non-.py, and outside-root scripts are denied.
+        assert!(run_hook_command("pre_hook", &["/usr/bin/python3".into(), "-c".into(), "pass".into()], &[]).is_err());
+        assert!(run_hook_command("pre_hook", &["/usr/bin/python3".into(), "/tmp/hook.txt".into()], std::slice::from_ref(&root)).is_err());
+        let outside = tempfile::tempdir().expect("td2");
+        let outside_script = outside.path().join("hook.py");
+        fs::write(&outside_script, "pass\n").unwrap();
+        assert!(run_hook_command(
+            "pre_hook",
+            &["/usr/bin/python3".into(), outside_script.to_string_lossy().into_owned()],
+            &[root],
+        ).is_err());
     }
 
     #[test]
@@ -2034,7 +2097,7 @@ mod tests {
         let link = dir.path().join("true-link");
         std::os::unix::fs::symlink(target, &link).expect("symlink");
         assert!(
-            run_hook_command("pre_hook", &[link.to_string_lossy().into_owned()]).is_ok(),
+            run_hook_command("pre_hook", &[link.to_string_lossy().into_owned()], &[]).is_ok(),
             "symlink to a system binary must canonicalize and run"
         );
         // A symlink whose canonical target is outside system dirs must fail.
@@ -2042,7 +2105,7 @@ mod tests {
         let bad_target = dir.path().join("bad-target");
         fs::write(&bad_target, "").expect("write bad target");
         std::os::unix::fs::symlink(&bad_target, &bad).expect("symlink bad");
-        assert!(run_hook_command("pre_hook", &[bad.to_string_lossy().into_owned()]).is_err());
+        assert!(run_hook_command("pre_hook", &[bad.to_string_lossy().into_owned()], &[]).is_err());
     }
 
     #[test]
