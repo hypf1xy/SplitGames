@@ -19,7 +19,7 @@ T.CheckBox {
         radius: 5
         color: control.checked ? Theme.accent : (control.hovered ? Theme.hover : Theme.elevated)
         border.width: control.visualFocus ? 2 : 1
-        border.color: control.visualFocus ? Theme.accent : (control.checked ? Theme.accent : Theme.borderStrong)
+        border.color: (control.checked && control.visualFocus) ? Theme.text : (control.visualFocus ? Theme.accent : (control.checked ? Theme.accent : Theme.borderStrong))
         Behavior on color { ColorAnimation { duration: Theme.animFast } }
         SgIcon {
             anchors.centerIn: parent

@@ -193,7 +193,7 @@ flowchart LR
 
 ## Workspace layout
 
-The Cargo workspace contains 10 crates. The first 6 ship the installed binaries and core library; the other 4 are newer modules wired into `split-core`, `split-cli`, and `split-gui` or prepared for upcoming work.
+The Cargo workspace contains 18 crates. The first 6 ship the installed binaries and core library; the other 12 are newer modules wired into `split-core`, `split-cli`, and `split-gui` or prepared for upcoming work.
 
 | Crate | Output | Role |
 | :--- | :--- | :--- |

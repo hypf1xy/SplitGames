@@ -108,7 +108,7 @@ impl NetworkMode {
             } => {
                 if socket_path.as_os_str().is_empty()
                     || !socket_path.is_absolute()
-                    || socket_path.as_os_str().len() > 107
+                    || socket_path.as_os_str().len() > crate::MAX_SUN_PATH
                     || socket_path
                         .components()
                         .any(|c| matches!(c, std::path::Component::ParentDir))

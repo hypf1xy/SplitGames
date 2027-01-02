@@ -1966,6 +1966,10 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             );
             return 1;
         }
+        // Stale env from a previous run must not be reused.
+        let _ = fs::remove_file(&env_fp);
+        // DropGuard cleans up on every return below; explicit removes
+        // on failure paths make that guarantee visible, not implicit.
         let _env_fp_guard = std::mem::DropGuard::new(env_fp.clone(), |p| {
             let _ = fs::remove_file(p);
         });
@@ -1975,6 +1979,7 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
             p
         } else {
             eprintln!("[split-wrap] ERROR: sudo binary not found");
+            let _ = fs::remove_file(&env_fp);
             return 127;
         };
         let netexec_bin = [
@@ -2001,6 +2006,7 @@ fn run_inner(slot: u32, cmd_in: &[String], inst: &Map<String, Value>) -> i32 {
         }
         let err = c.exec();
         eprintln!("[split-wrap] ERROR: exec sudo split-netexec failed: {err}");
+        let _ = fs::remove_file(&env_fp);
         return 127;
     }
 

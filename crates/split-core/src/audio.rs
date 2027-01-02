@@ -482,6 +482,29 @@ pub fn create_split_sink(slug: &str, slot: u32, mode: &str, master: &str) -> Res
     Ok(String::new())
 }
 
+/// True only if `pactl list modules` shows `mid` with a SplitGames
+/// sink_name/description; a recycled ID owned by another app must not
+/// be unloaded.
+pub fn module_is_ours(list_output: &str, mid: &str) -> bool {
+    let mut in_block = false;
+    for line in list_output.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Module #") {
+            in_block = rest.split_whitespace().next() == Some(mid);
+            continue;
+        }
+        if in_block
+            && (t.contains("sink_name=split_") || t.contains("device.description=SplitGames_"))
+        {
+            return true;
+        }
+        if in_block && t.starts_with("Module #") {
+            in_block = false;
+        }
+    }
+    false
+}
+
 pub fn cleanup_sinks(slug: Option<&str>) {
     if let Some(s) = slug
         && !valid_slug(s)
@@ -519,38 +542,63 @@ pub fn cleanup_sinks(slug: Option<&str>) {
         if !meta.is_file() || meta.file_type().is_symlink() {
             continue;
         }
-        let content = OpenOptions::new()
+        // Hold the same exclusive flock as record_module() while reading
+        // and rewriting, so a concurrent record cannot be lost.
+        let Ok(mut file) = OpenOptions::new()
             .read(true)
+            .write(true)
             .custom_flags(OFlag::O_NOFOLLOW.bits())
             .open(&fp)
+        else {
+            continue;
+        };
+        let Ok(clone) = file.try_clone() else { continue };
+        let Ok(_guard) = Flock::lock(clone, FlockArg::LockExclusive) else {
+            continue;
+        };
+        let mut content = String::new();
+        if std::io::Read::read_to_string(&mut file, &mut content).is_err() {
+            continue;
+        }
+        let mut failed: Vec<String> = Vec::new();
+        let module_list = Command::new("pactl")
+            .args(["list", "modules"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
             .ok()
-            .and_then(|mut f| {
-                let mut s = String::new();
-                std::io::Read::read_to_string(&mut f, &mut s).ok().map(|_| s)
-            });
-        let mut all_ok = true;
-        if let Some(content) = content {
-            for ln in content.lines() {
-                let mid = ln.trim();
-                if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
-                    let ok = Command::new("pactl")
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        for ln in content.lines() {
+            let mid = ln.trim();
+            if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
+                let owned = module_list
+                    .as_ref()
+                    .map(|list| module_is_ours(list, mid))
+                    .unwrap_or(false);
+                let ok = owned
+                    && Command::new("pactl")
                         .args(["unload-module", mid])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status()
                         .is_ok_and(|s| s.success());
-                    if !ok {
-                        all_ok = false;
-                    }
+                if !ok {
+                    failed.push(mid.to_owned());
                 }
             }
-        } else {
-            all_ok = false;
         }
-        // Only delete the record when every unload succeeded; retain failed
-        // IDs for a later retry.
-        if all_ok {
+        if failed.is_empty() {
+            drop(file);
             let _ = fs::remove_file(&fp);
+        } else {
+            // Rewrite atomically under the lock: only failed IDs remain.
+            use std::io::Seek;
+            let _ = file.seek(std::io::SeekFrom::Start(0));
+            let _ = file.set_len(0);
+            for mid in &failed {
+                let _ = writeln!(file, "{mid}");
+            }
         }
     }
 }
@@ -597,6 +645,15 @@ pub fn cli_main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_is_ours_matches_only_splitgames_modules() {
+        let list = "Module #3\n    Argument: module-null-sink sink_name=split_demo_p1\nModule #4\n    Argument: module-remap-sink sink_name=other\n";
+        assert!(module_is_ours(list, "3"));
+        assert!(!module_is_ours(list, "4"));
+        assert!(!module_is_ours(list, "99"));
+        assert!(!module_is_ours("", "3"));
+    }
 
     #[test]
     fn pipewire_version_check_flags_cve_2026_133004() {

@@ -93,7 +93,12 @@ impl OrchestratorError {
             Self::ReadyTimeout(_) => Some("Increase the readiness timeout or check the child log.".into()),
             Self::SeatCrashed { .. } => Some("Check the seat log and restart the session.".into()),
             Self::InvalidTransition { .. } => Some("Do not force state transitions; restart the session.".into()),
-            _ => None,
+            Self::ProbeFailed(msg) => Some(format!("Re-probe readiness and check the child log: {msg}")),
+            Self::Overlay(msg) => Some(format!("Check overlay mount permissions and free space: {msg}")),
+            Self::Mesh(msg) => Some(format!("Check netns/relay setup and firewall rules: {msg}")),
+            Self::InvalidConfig(msg) => Some(format!("Fix the recipe/config: {msg}")),
+            Self::Io { context, .. } => Some(format!("Check I/O during {context} (permissions, disk space).")),
+            Self::Interrupted { signal } => Some(format!("Session was interrupted by {signal}; restart cleanly.")),
         };
         CliErrorEnvelope {
             schema: CliErrorEnvelope::SCHEMA.to_string(),

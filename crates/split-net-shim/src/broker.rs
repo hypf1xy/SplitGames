@@ -173,7 +173,12 @@ fn handle_client(
     peers: PeerMap,
     stop: Arc<AtomicBool>,
     cfg: BrokerConfig,
+    unregistered: Arc<AtomicUsize>,
 ) {
+    // Count this worker as unregistered until it registers a slot, so the
+    // accept loop can cap unregistered connections separately.
+    unregistered.fetch_add(1, Ordering::Relaxed);
+    let mut counted_unregistered = true;
     if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(80))) {
         eprintln!("[split-net-shim] set_read_timeout failed: {e}");
         return;
@@ -249,6 +254,8 @@ fn handle_client(
                         if conflict {
                             break;
                         }
+                        unregistered.fetch_sub(1, Ordering::Relaxed);
+                        counted_unregistered = false;
                         // Always close the previous registration (even for the
                         // same slot_id) so two writers never share one fd.
                         if let Some((old_id, old_writer, old_closed)) =
@@ -288,6 +295,9 @@ fn handle_client(
         }
     }
 
+    if counted_unregistered {
+        unregistered.fetch_sub(1, Ordering::Relaxed);
+    }
     if let Some((slot_id, my_writer, my_closed)) = registered {
         my_closed.store(true, Ordering::Release);
         if let Ok(mut guard) = peers.lock()
@@ -429,7 +439,10 @@ impl UserspaceRelayBroker {
     }
 
     fn spawn_with_config(socket_path: &Path, cfg: BrokerConfig) -> Result<Self, BrokerError> {
-        if socket_path.as_os_str().is_empty() || !socket_path.is_absolute() {
+        if socket_path.as_os_str().is_empty()
+            || !socket_path.is_absolute()
+            || socket_path.as_os_str().len() > crate::MAX_SUN_PATH
+        {
             return Err(BrokerError::InvalidSocketPath(
                 socket_path.display().to_string(),
             ));
@@ -499,6 +512,8 @@ impl UserspaceRelayBroker {
         let peers: PeerMap = Arc::new(Mutex::new(HashMap::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let unregistered = Arc::new(AtomicUsize::new(0));
+        let unregistered_bg = Arc::clone(&unregistered);
 
         let accept_thread = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -517,6 +532,13 @@ impl UserspaceRelayBroker {
                             drop(stream);
                             continue;
                         }
+                        // Reserve capacity for registered slots: at most 8
+                        // concurrently unregistered workers.
+                        if unregistered_bg.load(Ordering::Relaxed) >= 8 {
+                            eprintln!("[split-net-shim] unregistered cap (8) reached, dropping connection");
+                            drop(stream);
+                            continue;
+                        }
                         let peer_pidfd = match acquire_peer_pidfd(&stream) {
                             Ok(fd) => fd,
                             Err(e) => {
@@ -529,8 +551,9 @@ impl UserspaceRelayBroker {
                         };
                         let p = Arc::clone(&peers);
                         let s = Arc::clone(&stop_bg);
+                        let u = Arc::clone(&unregistered_bg);
                         workers.push(thread::spawn(move || {
-                            handle_client(stream, peer_pidfd, p, s, cfg)
+                            handle_client(stream, peer_pidfd, p, s, cfg, u)
                         }));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

@@ -244,6 +244,11 @@ impl splitgames::handler::host_fs_and_patch::Host for HostState {
             Err(m) => return Ok(Err(HostError::InvalidArgument(m))),
         };
         let matches = find_aob(&bytes, &pat);
+        if matches.is_empty() {
+            return Ok(Err(HostError::InvalidArgument(
+                "no AOB match; refusing raw-offset write".into(),
+            )));
+        }
         if matches.len() as u32 != expected {
             return Ok(Err(HostError::InvalidArgument(format!(
                 "expected {expected} AOB matches, found {}",
@@ -293,20 +298,31 @@ fn validate_wait_seat(seat: u8) -> Result<(), HostError> {
 }
 
 fn sleep_async(dur: Duration) -> impl std::future::Future<Output = ()> + Send {
-    let spawned = std::sync::Mutex::new(false);
+    // Completion flag + stored waker: a bare Pending return would deadlock
+    // after the sleeping thread wakes the executor if no flag records done.
+    let done = Arc::new(AtomicBool::new(false));
+    let waker_slot = Arc::new(std::sync::Mutex::new(None::<std::task::Waker>));
+    let started = Arc::new(AtomicBool::new(false));
+    let done_c = Arc::clone(&done);
+    let waker_c = Arc::clone(&waker_slot);
     futures::future::poll_fn(move |cx| {
-        if dur.is_zero() {
+        if dur.is_zero() || done.load(Ordering::Acquire) {
             return futures::task::Poll::Ready(());
         }
-        let mut guard = spawned.lock().unwrap_or_else(|e| e.into_inner());
-        if !*guard {
-            *guard = true;
-            let waker = cx.waker().clone();
+        if !started.swap(true, Ordering::AcqRel) {
+            let d = Arc::clone(&done_c);
+            let w = Arc::clone(&waker_c);
             thread::spawn(move || {
                 thread::sleep(dur);
-                waker.wake_by_ref();
+                d.store(true, Ordering::Release);
+                if let Ok(guard) = w.lock()
+                    && let Some(wk) = guard.as_ref()
+                {
+                    wk.wake_by_ref();
+                }
             });
         }
+        *waker_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
         futures::task::Poll::Pending
     })
 }
@@ -322,11 +338,10 @@ impl splitgames::handler::host_events::HostWithStore<HostState> for HostState {
             if let Err(e) = validate_wait_seat(seat) {
                 return Ok(Err(e));
             }
-            // No window-probe backend is wired into this host; fail honestly
-            // instead of sleeping until timeout and reporting a fake timeout.
-            Ok(Err(HostError::InvalidArgument(
-                "window probe backend not configured".into(),
-            )))
+            // No window-probe backend is wired into this host: deny the
+            // capability instead of sleeping until timeout and reporting a
+            // fake timeout.
+            Ok(Err(HostError::PolicyDenied(CapabilityKind::WindowIpc)))
         }
     }
     fn wait_port(accessor: &Accessor<HostState, HostState>, seat: u8, protocol: String, port: u16, timeout_ms: u32) -> impl std::future::Future<Output = wasmtime::Result<Result<(), HostError>>> + Send {
@@ -365,11 +380,9 @@ impl splitgames::handler::host_events::HostWithStore<HostState> for HostState {
                 return Ok(Err(e));
             }
             let _ = timeout_ms.min(MAX_WAIT_MS);
-            // No log backend is wired into this host; fail honestly instead
-            // of sleeping until timeout and reporting a fake timeout.
-            Ok(Err(HostError::InvalidArgument(
-                "log backend not configured".into(),
-            )))
+            // No log backend is wired into this host: deny the capability
+            // instead of sleeping until timeout and reporting a fake timeout.
+            Ok(Err(HostError::PolicyDenied(CapabilityKind::WindowIpc)))
         }
     }
 }
@@ -387,12 +400,11 @@ impl splitgames::handler::host_net::Host for HostState {
 
 // --- host-ui ---
 impl splitgames::handler::host_ui::Host for HostState {
-    fn prompt_user(&mut self, _key: String, _label: String, default_val: String) -> wasmtime::Result<Result<String, HostError>> {
-        if !self.policy.allow_ui_prompt {
-            self.audit.push("policy-denied ui-prompt".into());
-            return Ok(Err(HostError::PolicyDenied(CapabilityKind::UiPrompt)));
-        }
-        Ok(Ok(default_val))
+    fn prompt_user(&mut self, _key: String, _label: String, _default_val: String) -> wasmtime::Result<Result<String, HostError>> {
+        // No UI adapter is wired into this host: never silently return
+        // the default as if the user answered.
+        self.audit.push("policy-denied ui-prompt".into());
+        Ok(Err(HostError::PolicyDenied(CapabilityKind::UiPrompt)))
     }
 }
 
@@ -619,6 +631,21 @@ pub struct HostOptions {
     pub fuel_override: Option<u64>,
 }
 
+/// Panic-safe epoch-thread cleanup: Drop stops the thread and joins it
+/// even when `run_hook` unwinds.
+struct EpochGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+impl Drop for EpochGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn run_epoch_thread(engine: &Engine, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     let engine = engine.clone();
     thread::spawn(move || {
@@ -690,10 +717,13 @@ pub fn run_hook(opts: HostOptions) -> Result<HookResult, WasmHostError> {
         .map_err(|e| WasmHostError::Trap(format!("instantiate: {e}")))?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let epoch_thread = run_epoch_thread(&engine, Arc::clone(&stop));
+    let epoch_guard = EpochGuard {
+        stop: Arc::clone(&stop),
+        handle: Some(run_epoch_thread(&engine, Arc::clone(&stop))),
+    };
 
-    // Inner closure: every `?` inside the match returns to here, so the
-    // epoch thread is always stopped and joined below (SG-12).
+    // EpochGuard's Drop stops and joins the thread on every exit path,
+    // including panic/unwind (SG-12).
     let result: Result<HookResult, WasmHostError> = (|| -> Result<HookResult, WasmHostError> {
         match opts.hook {
         HookKind::BeforeLaunch => handler
@@ -754,8 +784,7 @@ pub fn run_hook(opts: HostOptions) -> Result<HookResult, WasmHostError> {
         }
     })();
 
-    stop.store(true, Ordering::Relaxed);
-    let _ = epoch_thread.join();
+    drop(epoch_guard);
     // Audit captured from the store data.
     let mut result = result;
     if let Ok(r) = &mut result {
@@ -767,6 +796,14 @@ pub fn run_hook(opts: HostOptions) -> Result<HookResult, WasmHostError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_async_completes_after_duration() {
+        let start = Instant::now();
+        futures::executor::block_on(sleep_async(Duration::from_millis(20)));
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        futures::executor::block_on(sleep_async(Duration::ZERO));
+    }
 
     #[test]
     fn ini_patch_matches_exact_key_only() {

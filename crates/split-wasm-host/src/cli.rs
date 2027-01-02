@@ -61,7 +61,8 @@ pub fn cli_main(args: &[String]) -> i32 {
     let mut seat: u8 = 1;
     let mut fuel: Option<u64> = None;
     let mut json = false;
-    let mut self_sandbox = false;
+    // Release default: OS sandbox is mandatory (fail-closed on prep failure).
+    let mut self_sandbox = true;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {

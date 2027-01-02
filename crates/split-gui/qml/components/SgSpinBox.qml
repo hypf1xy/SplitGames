@@ -41,8 +41,8 @@ T.SpinBox {
         clip: true
         radius: Theme.radiusMd
         color: control.enabled ? Theme.elevated : Theme.surface
-        border.width: control.activeFocus ? 1.5 : 1
-        border.color: control.activeFocus ? Theme.accent : (control.hovered ? Theme.borderStrong : Theme.border)
+        border.width: control.visualFocus ? 1.5 : 1
+        border.color: control.visualFocus ? Theme.accent : (control.hovered ? Theme.borderStrong : Theme.border)
     }
-    SgToolTip { visible: control.tipText.length > 0 && (control.hovered || control.activeFocus); text: control.tipText }
+    SgToolTip { visible: control.tipText.length > 0 && (control.hovered || control.visualFocus); text: control.tipText }
 }

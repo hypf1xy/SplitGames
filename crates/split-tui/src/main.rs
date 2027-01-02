@@ -42,6 +42,38 @@ fn active_slugs(paths: &SplitPaths) -> BTreeSet<String> {
     out
 }
 
+/// Runs a command on a background thread with a deadline; kill/wait
+/// failures are reported in the returned message instead of swallowed.
+fn run_command_timeout(mut cmd: Command, timeout_secs: u64) -> String {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let result = match cmd.spawn() {
+            Ok(mut child) => loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break format!("rc={}", status.code().unwrap_or(1)),
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        if let Err(e) = child.kill() {
+                            break format!("timeout kill failed: {e}");
+                        }
+                        match child.wait() {
+                            Ok(s) => break format!("timeout rc={}", s.code().unwrap_or(1)),
+                            Err(e) => break format!("timeout wait failed: {e}"),
+                        }
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(e) => break format!("error: {e}"),
+                }
+            },
+            Err(e) => format!("error: {e}"),
+        };
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(Duration::from_secs(timeout_secs + 2))
+        .unwrap_or_else(|_| "command thread did not report".to_string())
+}
+
 fn bin_path(paths: &SplitPaths, name: &str) -> PathBuf {
     let p = paths.bin_dir().join(name);
     if p.is_file() {
@@ -83,9 +115,11 @@ const OPTS_HELP: &str = "j/k opt | Space/Enter toggle/edit | Left/Right -/+ | d 
 impl App {
     fn new(paths: SplitPaths) -> Self {
         let (games, load_warns) = load_all_games_with_warnings(&paths);
-        for w in &load_warns {
-            eprintln!("[split-tui] WARN: {w}");
-        }
+        let warn_msg = if load_warns.is_empty() {
+            None
+        } else {
+            Some(format!("Warnings: {}", load_warns.join("; ")))
+        };
         let mut app = Self {
             paths,
             games,
@@ -106,6 +140,9 @@ impl App {
             quit: false,
         };
         app.sync_from_selected();
+        if let Some(w) = warn_msg {
+            app.msg = w;
+        }
         app
     }
 
@@ -351,41 +388,19 @@ impl App {
                 self.msg = "Refreshed.".to_string();
             }
             KeyCode::Char('t') => {
-                self.msg = match Command::new(bin_path(&self.paths, "split-tile"))
-                    .arg("swap")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                {
-                    Ok(s) if s.success() => "Screen swap sent.".to_string(),
-                    Ok(s) => format!("Screen swap failed (rc={}).", s.code().unwrap_or(1)),
-                    Err(e) => format!("Screen swap error: {e}"),
-                };
+                let mut tile_cmd = Command::new(bin_path(&self.paths, "split-tile")); tile_cmd.arg("swap");
+                let res = run_command_timeout(tile_cmd, 10);
+                self.msg = if res == "rc=0" { "Screen swap sent.".to_string() } else { format!("Screen swap failed ({res}).") };
             }
             KeyCode::Char('X') => {
-                self.msg = match Command::new(bin_path(&self.paths, "split-stop"))
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                {
-                    Ok(s) if s.success() => "Stopped all.".to_string(),
-                    Ok(s) => format!("Stop all failed (rc={}).", s.code().unwrap_or(1)),
-                    Err(e) => format!("Stop all error: {e}"),
-                };
+                let res = run_command_timeout(Command::new(bin_path(&self.paths, "split-stop")), 10);
+                self.msg = if res == "rc=0" { "Stopped all.".to_string() } else { format!("Stop all failed ({res}).") };
             }
             KeyCode::Char('x') if !self.games.is_empty() => {
                 let sg = self.games[self.sel].0.clone();
-                self.msg = match Command::new(bin_path(&self.paths, "split-stop"))
-                    .arg("--")
-                    .arg(&sg)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                {
-                    Ok(s) if s.success() => format!("Stopped {sg}."),
-                    Ok(s) => format!("Stop {sg} failed (rc={}).", s.code().unwrap_or(1)),
-                    Err(e) => format!("Stop {sg} error: {e}"),
-                };
+                let mut stop_cmd = Command::new(bin_path(&self.paths, "split-stop")); stop_cmd.arg("--"); stop_cmd.arg(&sg);
+                let res = run_command_timeout(stop_cmd, 10);
+                self.msg = if res == "rc=0" { format!("Stopped {sg}.") } else { format!("Stop {sg} failed ({res}).") };
             }
             KeyCode::Enter | KeyCode::Char('l') if !self.games.is_empty() => {
                 let sg = self.games[self.sel].0.clone();
@@ -414,40 +429,12 @@ impl App {
                 if WMS[self.wm_i] != "auto" {
                     cmd.args(["--wm", WMS[self.wm_i]]);
                 }
-                // Spawn + poll with a 10s deadline instead of blocking
-                // `output()` unbounded on the UI thread.
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                match cmd.spawn() {
-                    Ok(mut child) => {
-                        loop {
-                            match child.try_wait() {
-                                Ok(Some(status)) if status.success() => {
-                                    self.msg = format!("Launched {sg} (rc=0)");
-                                    break;
-                                }
-                                Ok(Some(status)) => {
-                                    self.msg = format!("Failed (rc={})", status.code().unwrap_or(1));
-                                    break;
-                                }
-                                Ok(None) if std::time::Instant::now() >= deadline => {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
-                                    self.msg = format!("Launch timed out after 10s: {sg}");
-                                    break;
-                                }
-                                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                                Err(e) => {
-                                    self.msg = format!("Launch error: {e}");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        self.msg = format!("Launch error: {e}");
-                    }
-                }
+                let res = run_command_timeout(cmd, 10);
+                self.msg = if res == "rc=0" {
+                    format!("Launched {sg} (rc=0)")
+                } else {
+                    format!("Launch failed ({res})")
+                };
             }
             _ => {}
         }

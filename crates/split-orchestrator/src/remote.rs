@@ -203,7 +203,7 @@ pub fn build_remote_gamescope_command(
     child_args: &[String],
     version: Option<GamescopeVersion>,
     sentinel_path: Option<std::path::PathBuf>,
-) -> GamescopeCommandSpec {
+) -> Result<GamescopeCommandSpec, String> {
     let cfg = GamescopeLaunchConfig {
         width: tile.width,
         height: tile.height,
@@ -348,7 +348,7 @@ mod tests {
             &["1966720".to_string()],
             Some(GamescopeVersion::new(3, 17, 0)),
             Some(std::path::PathBuf::from("/tmp/sentinel-test")),
-        );
+        ).expect("remote gamescope spec");
         assert!(cmd.args.windows(2).any(|w| w == ["--backend", "headless"]));
         assert!(cmd.uses_exit_code_sentinel);
         assert_eq!(cmd.program, "gamescope");

@@ -93,8 +93,12 @@ fn kill_sig(pid: i32, sig: Signal) {
 
 fn kill_sig_checked(pid: i32, expected_start: Option<u64>, sig: Signal) {
     // PID-reuse guard: only signal if the process still has the starttime
-    // captured when it was matched.
-    if expected_start.is_some() && proc_starttime(pid) != expected_start {
+    // captured when it was matched. Without a starttime, fail closed
+    // (no explicit force path) instead of signalling an unverified PID.
+    let Some(expected) = expected_start else {
+        return;
+    };
+    if proc_starttime(pid) != Some(expected) {
         return;
     }
     kill_sig(pid, sig);
@@ -176,8 +180,10 @@ fn find_pids(
                 continue;
             }
         }
+        // Path-only cmdline matches are not enough (an editor opening a
+        // file under the tmp prefix would be killed); require session env.
         let joined = parts.join(" ");
-        if mnt_prefixes.iter().any(|pref| joined.contains(pref.as_str())) {
+        if split_sess == Some("1") && mnt_prefixes.iter().any(|pref| joined.contains(pref.as_str())) {
             targets.push((pid, proc_starttime(pid)));
             continue;
         }
@@ -312,8 +318,8 @@ fn safe_prune_tmp_dir(dir: &Path, active_mounts: &HashSet<String>) {
         }
         if has_mount_at_or_under(&dp, active_mounts) {
             safe_prune_tmp_dir(&dp, active_mounts);
-        } else {
-            let _ = fs::remove_dir_all(&dp);
+        } else if let Err(e) = fs::remove_dir_all(&dp) {
+            eprintln!("[split-stop] WARN: failed to prune {}: {e}", dp.display());
         }
     }
 }
@@ -355,19 +361,14 @@ fn belongs_to_slug(fp: &Path, target_slug: &str) -> bool {
         == Some(target_slug)
 }
 
-/// Acquires the per-slug (or global `all`) stop lock. Returns `None` on
-/// failure; `Some(guard)` on success (global stop always takes a lock).
-fn acquire_stop_lock(slug: Option<&str>, quiet: bool) -> Option<Flock<std::fs::File>> {
-    let sdir = split_run_dir();
-    if let Err(e) = ensure_dir_0700(&sdir) {
-        if !quiet {
-            println!("ERROR: Cannot prepare runtime directory {}: {e}", sdir.display());
-        }
-        return None;
-    }
-    let name = slug.map(|s| s.to_string()).unwrap_or_else(|| "all".to_string());
+struct StopLockGuards {
+    _all: Option<Flock<std::fs::File>>,
+    _slug: Option<Flock<std::fs::File>>,
+}
+
+fn lock_one(sdir: &Path, name: &str, arg: FlockArg, quiet: bool) -> Option<Flock<std::fs::File>> {
     let lock_fp = sdir.join(format!("{name}.lock"));
-    let Ok(lock_file) = OpenOptions::new()
+    let Ok(mut cur_file) = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
@@ -381,9 +382,8 @@ fn acquire_stop_lock(slug: Option<&str>, quiet: bool) -> Option<Flock<std::fs::F
         }
         return None;
     };
-    let mut cur_file = lock_file;
     for attempt in 0..20 {
-        match Flock::lock(cur_file, FlockArg::LockExclusiveNonblock) {
+        match Flock::lock(cur_file, arg) {
             Ok(g) => return Some(g),
             Err((f, _)) => {
                 if attempt == 19 {
@@ -398,6 +398,30 @@ fn acquire_stop_lock(slug: Option<&str>, quiet: bool) -> Option<Flock<std::fs::F
         }
     }
     None
+}
+
+/// Reader/writer hierarchy: global stop takes `all.lock` exclusively;
+/// per-slug stop takes `all.lock` shared + `<slug>.lock` exclusive, so a
+/// global and a per-slug stop cannot run concurrently.
+fn acquire_stop_lock(slug: Option<&str>, quiet: bool) -> Option<StopLockGuards> {
+    let sdir = split_run_dir();
+    if let Err(e) = ensure_dir_0700(&sdir) {
+        if !quiet {
+            println!("ERROR: Cannot prepare runtime directory {}: {e}", sdir.display());
+        }
+        return None;
+    }
+    match slug {
+        Some(s) => {
+            let all = lock_one(&sdir, "all", FlockArg::LockSharedNonblock, quiet)?;
+            let slug_lock = lock_one(&sdir, s, FlockArg::LockExclusiveNonblock, quiet)?;
+            Some(StopLockGuards { _all: Some(all), _slug: Some(slug_lock) })
+        }
+        None => Some(StopLockGuards {
+            _all: Some(lock_one(&sdir, "all", FlockArg::LockExclusiveNonblock, quiet)?),
+            _slug: None,
+        }),
+    }
 }
 
 pub fn stop_game(slug: Option<&str>, quiet: bool) -> i32 {

@@ -254,7 +254,8 @@ impl ModIpcMessage {
     /// Parses one NDJSON line (trailing `\n`/`\r` tolerated).
     pub fn decode_line(line: &str) -> Result<Self, OrchestratorError> {
         let trimmed = line.trim_end_matches(['\n', '\r']);
-        if trimmed.len() > MAX_LINE_BYTES {
+        // Same accounting as encode_line: payload + trailing `\n` must fit.
+        if trimmed.len() + 1 > MAX_LINE_BYTES {
             return Err(err_invalid("mod-ipc: line exceeds 64 KiB limit"));
         }
         let msg: Self = serde_json::from_str(trimmed)
@@ -310,12 +311,16 @@ pub struct StdUnixTransport {
 }
 
 impl StdUnixTransport {
-    pub fn from_stream(stream: UnixStream) -> Self {
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-        Self {
+    pub fn from_stream(stream: UnixStream) -> Result<Self, OrchestratorError> {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .map_err(|e| OrchestratorError::io("mod-ipc: set_read_timeout", e))?;
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .map_err(|e| OrchestratorError::io("mod-ipc: set_write_timeout", e))?;
+        Ok(Self {
             stream: Mutex::new(stream),
-        }
+        })
     }
 
     /// Accepts the next connection on `listener`.
@@ -324,7 +329,7 @@ impl StdUnixTransport {
             .accept()
             .map(|(s, _)| s)
             .map_err(|e| OrchestratorError::io("mod-ipc: accept", e))?;
-        Ok(Self::from_stream(stream))
+        Self::from_stream(stream)
     }
 }
 
@@ -353,7 +358,7 @@ impl ModIpcTransport for StdUnixTransport {
                 break;
             }
             bytes.push(buf[0]);
-            if bytes.len() > MAX_LINE_BYTES {
+            if bytes.len() + 1 > MAX_LINE_BYTES {
                 return Err(err_invalid("mod-ipc: line exceeds 64 KiB limit"));
             }
         }
@@ -455,7 +460,7 @@ mod tests {
 
         let client = UnixStream::connect(&path).unwrap();
         let server = StdUnixTransport::accept_one(&listener).unwrap();
-        let client_t = StdUnixTransport::from_stream(client);
+        let client_t = StdUnixTransport::from_stream(client).unwrap();
         client_t
             .send(&ModIpcMessage::Hello {
                 v: IPC_PROTOCOL_VERSION,

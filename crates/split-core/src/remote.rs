@@ -3,7 +3,7 @@
 
 use crate::atomic::unix_timestamp;
 use crate::register::shlex_quote;
-use crate::sysutil::{home_dir, run_with_timeout, valid_slug, which, write_atomic};
+use crate::sysutil::{home_dir, resolve_persistent_tool, run_with_timeout, valid_slug, which, write_atomic};
 use nix::sys::signal::{SigHandler, Signal, signal};
 use serde_json::{Map, Value};
 use std::fs::{self, File};
@@ -54,12 +54,7 @@ fn check_gamescope_headless() -> bool {
 }
 
 fn audio_bin_path() -> PathBuf {
-    let lp = home_dir().join(".local/bin/split-audio");
-    if lp.is_file() {
-        lp
-    } else {
-        PathBuf::from("split-audio")
-    }
+    resolve_persistent_tool("split-audio")
 }
 
 fn make_sunshine_stream_app(
@@ -69,7 +64,7 @@ fn make_sunshine_stream_app(
     width: u32,
     height: u32,
 ) -> Value {
-    let run_bin = home_dir().join(".local/bin/split-run");
+    let run_bin = resolve_persistent_tool("split-run");
     let aud_bin = audio_bin_path();
     let run_q = shlex_quote(&run_bin.to_string_lossy());
     let aud_q = shlex_quote(&aud_bin.to_string_lossy());
@@ -93,9 +88,8 @@ fn make_sunshine_stream_app(
 }
 
 fn make_remote_app_entry(slug: &str, slot: u8, width: u32, height: u32) -> Value {
-    let home = home_dir();
-    let run_q = shlex_quote(&home.join(".local/bin/split-run").to_string_lossy());
-    let aud_q = shlex_quote(&home.join(".local/bin/split-audio").to_string_lossy());
+    let run_q = shlex_quote(&resolve_persistent_tool("split-run").to_string_lossy());
+    let aud_q = shlex_quote(&resolve_persistent_tool("split-audio").to_string_lossy());
     let slug_q = shlex_quote(slug);
     let sink = sink_name_for(slug, slot);
     let sink_q = shlex_quote(&sink);
@@ -348,7 +342,12 @@ fn run_mjpeg(bind: &str, port: u16, fps: u32, allow_lan: bool) -> i32 {
         let _ = signal(Signal::SIGINT, SigHandler::Handler(on_sigterm));
     }
     let fps_c = fps.clamp(1, 60);
-    println!("[split-remote] Preview URL: http://{bind}:{port}/?token={tok}");
+    let url_host = if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{bind}]")
+    } else {
+        bind.to_owned()
+    };
+    println!("[split-remote] Preview URL: http://{url_host}:{port}/?token={tok}");
     let _ = io::stdout().flush();
 
     let tok_arc = Arc::new(tok);

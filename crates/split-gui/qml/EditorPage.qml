@@ -65,8 +65,8 @@ Item {
             edRoot.text = fp
             ed.applyScanResult(backend.scanGameDir(fp))
         } else if (kind === "export_recipe") {
-            rootWin.openGuiLog()
             if (!fp || !fp.startsWith("/") || fp.indexOf("\0") >= 0) { ed.showMsg(I18n.t("common.error"), I18n.tr("Invalid export path.", "Geçersiz dışa aktarım yolu.")); return }
+            rootWin.openGuiLog()
             backend.runToolAction("Export recipe: " + ed.slug, ["split-recipe", "--export", ed.slug, fp])
         }
     }
@@ -261,7 +261,13 @@ Item {
     function saveCurrent() {
         if (!slug) return
         let payload = ""; if (jsonDirty) payload = jsonEdit.text; else { const d = collectDict(true); if (!d) return; payload = JSON.stringify(d) }
-        if (!jsonDirty && (cbRwRoot.checked || cbHooks.checked)) { pendingSavePayload = payload; saveConfirmDlg.open(); return }
+        // Raw-JSON edits must not bypass the rw/hooks confirmation: inspect
+        // the parsed payload as well as the form checkboxes.
+        let jsonSensitive = false
+        if (jsonDirty) {
+            try { const parsed = JSON.parse(payload); jsonSensitive = parsed.rw_gameroot === true || parsed.allow_handler_hooks === true } catch (e) { jsonSensitive = false }
+        }
+        if (jsonSensitive || cbRwRoot.checked || cbHooks.checked) { pendingSavePayload = payload; saveConfirmDlg.open(); return }
         doSave(payload)
     }
     function applyScanResult(rawJson) {

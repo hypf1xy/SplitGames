@@ -334,6 +334,7 @@ pub struct DiffGameUpdateOutput {
     pub build_changed: bool,
     pub aob_mismatches: Vec<AobMismatch>,
     pub missing_paths: Vec<String>,
+    pub errors: Vec<String>,
     pub suggested_patch: Option<String>,
 }
 
@@ -359,6 +360,7 @@ pub fn diff_game_update(input: &DiffGameUpdateInput) -> Result<DiffGameUpdateOut
         .map_err(|e| McpError::Spec(e.to_string()))?;
     let game_dir = PathBuf::from(&input.game_dir);
     let mut missing_paths: BTreeSet<String> = BTreeSet::new();
+    let mut errors: Vec<String> = Vec::new();
     let mut aob_mismatches: Vec<AobMismatch> = Vec::new();
     let mut build_changed = false;
 
@@ -381,8 +383,12 @@ pub fn diff_game_update(input: &DiffGameUpdateInput) -> Result<DiffGameUpdateOut
                 detail: "executable exceeds 64 MiB inspect cap".to_owned(),
             });
         }
-        Err(_) => {
-            missing_paths.insert(recipe.launch.exe.clone());
+        Err(e) => {
+            if matches!(e, McpError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::NotFound) {
+                missing_paths.insert(recipe.launch.exe.clone());
+            } else {
+                errors.push(format!("{}: {e}", recipe.launch.exe));
+            }
             build_changed = true;
         }
     }
@@ -414,12 +420,20 @@ pub fn diff_game_update(input: &DiffGameUpdateInput) -> Result<DiffGameUpdateOut
                     detail: "patch target exceeds 64 MiB inspect cap".to_owned(),
                 });
             }
-            Err(_) => {
-                missing_paths.insert(patch.file.clone());
-                aob_mismatches.push(AobMismatch {
-                    file: patch.file.clone(),
-                    detail: "patch target file missing or unreadable".to_owned(),
-                });
+            Err(e) => {
+                if matches!(e, McpError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::NotFound) {
+                    missing_paths.insert(patch.file.clone());
+                    aob_mismatches.push(AobMismatch {
+                        file: patch.file.clone(),
+                        detail: "patch target file missing".to_owned(),
+                    });
+                } else {
+                    errors.push(format!("{}: {e}", patch.file));
+                    aob_mismatches.push(AobMismatch {
+                        file: patch.file.clone(),
+                        detail: e.to_string(),
+                    });
+                }
             }
         }
     }
@@ -433,6 +447,7 @@ pub fn diff_game_update(input: &DiffGameUpdateInput) -> Result<DiffGameUpdateOut
         build_changed,
         aob_mismatches,
         missing_paths: missing_paths.into_iter().collect(),
+        errors,
         suggested_patch,
     })
 }
@@ -537,12 +552,16 @@ pub struct ScreenshotOutput {
 
 pub fn capture_tile_screenshot(input: &CaptureTileScreenshotInput, backends: &Backends) -> Result<ScreenshotOutput, McpError> {
     if input.run_id.trim().is_empty()
+        || input.run_id.len() > 64
+        || input.run_id.starts_with(['.', '-'])
         || input.run_id.contains('/')
+        || input.run_id.contains('\\')
         || input.run_id.contains("..")
         || input.run_id.contains('\0')
+        || !input.run_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(McpError::InvalidInput(
-            "run_id must be a non-empty single path component without `/` or `..`".to_owned(),
+            "run_id must be a 1..=64 char single component [A-Za-z0-9._-] without `/`, `\\` or `..`".to_owned(),
         ));
     }
     if input.seat > 3 {

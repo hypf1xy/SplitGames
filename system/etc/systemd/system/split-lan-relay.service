@@ -8,6 +8,11 @@ PartOf=split-net.service
 Type=notify
 RuntimeDirectory=split-lan-relay
 RuntimeDirectoryMode=0755
+# Status socket is chowned to the `splitgames` group (0660) by the
+# binary when that group exists; without it the socket stays root-only.
+# Create the group and add the user with:
+#   sudo getent group splitgames || sudo groupadd splitgames
+#   sudo usermod -a -G splitgames "$USER"
 ExecStart=/usr/local/sbin/split-lan-relay
 Restart=on-failure
 RestartSec=2

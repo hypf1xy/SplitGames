@@ -73,7 +73,7 @@ pub fn parse_bwrap_info_pid(json_str: &str) -> Result<u32, PastaSyncError> {
     let raw_pid = pid_val
         .as_u64()
         .ok_or_else(|| PastaSyncError::InvalidChildPid(pid_val.to_string()))?;
-    if raw_pid < 2 || raw_pid > u64::from(u32::MAX) {
+    if raw_pid < 2 || raw_pid > i64::from(i32::MAX) as u64 {
         return Err(PastaSyncError::InvalidChildPid(raw_pid.to_string()));
     }
     Ok(raw_pid as u32)

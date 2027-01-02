@@ -172,6 +172,20 @@ pub fn verify_registry_entry(
             contents.report.payload_sha256, entry.payload_sha256
         )));
     }
+    // Manifest identity must match the registry entry (slug + version),
+    // otherwise a correctly-hashed archive for a different game passes.
+    let recipe = contents.recipe.as_ref().ok_or_else(|| {
+        TrustError::SignatureInvalid("archive has no recipe.toml identity".to_string())
+    })?;
+    if recipe.meta.slug != entry.slug || recipe.meta.version.to_string() != entry.version {
+        return Err(TrustError::SignatureInvalid(format!(
+            "manifest identity {} {} != registry entry {} {}",
+            recipe.meta.slug,
+            recipe.meta.version,
+            entry.slug,
+            entry.version
+        )));
+    }
     let bundle_bytes = contents
         .files
         .get(SIGSTORE_BUNDLE_FILE)

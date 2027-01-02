@@ -55,8 +55,7 @@ pub fn resolve_alias(
                 let candidate = out.join(part);
                 if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
                     return Err(AliasError::PolicyDenied(format!(
-                        "symlink component rejected: {}",
-                        candidate.display()
+                        "symlink component rejected in alias {alias}"
                     )));
                 }
                 out.push(part);
@@ -73,8 +72,7 @@ pub fn resolve_alias(
     // Final component must not itself be a symlink.
     if fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(AliasError::PolicyDenied(format!(
-            "symlink target rejected: {}",
-            out.display()
+            "symlink target rejected in alias {alias}"
         )));
     }
     Ok(out)
@@ -84,13 +82,10 @@ pub fn resolve_alias(
 pub fn reject_symlink(path: &Path) -> Result<(), AliasError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            Err(AliasError::PolicyDenied(format!(
-                "symlink target rejected: {}",
-                path.display()
-            )))
+            Err(AliasError::PolicyDenied("symlink target rejected".to_string()))
         }
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(AliasError::Io(format!("lstat {}: {e}", path.display()))),
+        Err(e) => Err(AliasError::Io(format!("lstat failed: {e}"))),
     }
 }

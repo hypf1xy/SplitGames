@@ -136,10 +136,13 @@ pub fn cli_main(args: &[String]) -> i32 {
         }
     }
 
-    // In-process stop (no subprocess fork)
+    // In-process stop (no subprocess fork). Abort removal on stop
+    // failure: deleting a prefix while it may still be launching/running
+    // would corrupt the live session.
     let stop_rc = stop::cli_main(std::slice::from_ref(&slug));
     if stop_rc != 0 {
-        eprintln!("[split-remove] WARN: stop returned exit code {stop_rc} for {slug}");
+        println!("[split-remove] ERROR: stop returned exit code {stop_rc} for {slug}; removal aborted.");
+        return 1;
     }
 
     let still_mnt = active_mounts_under(&tmp_slug);
@@ -170,6 +173,10 @@ pub fn cli_main(args: &[String]) -> i32 {
         && let Ok(con) = Connection::open(&db_path)
     {
         let _ = con.busy_timeout(Duration::from_secs(10));
+        if !con.execute("BEGIN", params![]).is_ok() {
+            // BEGIN failure: abort the whole Lutris section (no deletes).
+            return 1;
+        }
         let mut rows = Vec::new();
         if let Ok(mut stmt) = con.prepare("SELECT id, configpath FROM games WHERE slug = ?1")
             && let Ok(iter) = stmt.query_map(params![lslug], |r| {
@@ -180,7 +187,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                 rows.push(r);
             }
         }
-        let begin_ok = con.execute("BEGIN", params![]).is_ok();
+        let begin_ok = true;
         if !begin_ok {
             // BEGIN failure: abort the whole Lutris section (no deletes).
         } else {

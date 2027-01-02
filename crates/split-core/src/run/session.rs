@@ -116,6 +116,11 @@ pub(crate) fn tracked_userns_ids(sdir: &Path, slug: &str) -> Vec<(u64, u64)> {
 }
 
 pub(crate) fn tracked_userns_ids_for(sdir: &Path, slug: Option<&str>) -> Vec<(u64, u64)> {
+    if let Some(s) = slug
+        && !valid_slug(s)
+    {
+        return Vec::new();
+    }
     let prefix = match slug {
         Some(s) => format!("userns-{s}-"),
         None => "userns-".to_string(),
@@ -146,9 +151,18 @@ pub(crate) fn tracked_userns_ids_for(sdir: &Path, slug: Option<&str>) -> Vec<(u6
             Ok(m) if !m.file_type().is_symlink() && m.is_file() && m.len() <= 8192 => {}
             _ => continue,
         }
-        let Ok(raw) = fs::read_to_string(entry.path()) else {
+        // O_NOFOLLOW fd read: a swapped symlink must not be followed.
+        let Ok(mut f) = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(entry.path())
+        else {
             continue;
         };
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut f, &mut raw).is_err() {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
             continue;
         };

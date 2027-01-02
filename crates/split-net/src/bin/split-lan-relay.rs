@@ -425,8 +425,9 @@ fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
     addr.sun_path[bytes.len()] = 0;
     let addr_len = (offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
 
-    // Restrict socket creation permissions before bind/listen (no post-bind
-    // window where a group/world-writable socket is exposed).
+    // Set umask BEFORE bind() (socket permissions are applied at bind time)
+    // and restore it only AFTER bind() succeeds, so there is no window
+    // where a group/world-writable socket is exposed.
     let old_umask = unsafe { libc::umask(0o077) };
     let raw_fd = unsafe {
         libc::socket(
@@ -435,27 +436,49 @@ fn open_status_listener(path: &Path) -> Result<OwnedFd, String> {
             0,
         )
     };
-    unsafe { libc::umask(old_umask) };
     if raw_fd < 0 {
+        unsafe { libc::umask(old_umask) };
         return Err(format!("AF_UNIX socket hatasi: {}", io::Error::last_os_error()));
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
-    if unsafe {
+    let bind_ok = unsafe {
         libc::bind(
             fd.as_raw_fd(),
             (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
             addr_len,
         )
-    } != 0
-    {
+    } == 0;
+    unsafe { libc::umask(old_umask) };
+    if !bind_ok {
         return Err(format!("AF_UNIX bind({}) hatasi: {}", path.display(), io::Error::last_os_error()));
     }
 
-    // The service runs as root with no dedicated group configured, so
-    // 0o660 would only help root-group members. Keep the stats socket
-    // root-only (0o600) via fchmod on the bound fd, before listen().
-    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o600) } != 0 {
+    // If a `splitgames` group exists, chown the bound socket to it and
+    // open it 0660 so members can read status; otherwise stay root-only
+    // (0o600) via fchmod on the bound fd, before listen().
+    let group_gid = unsafe {
+        let name = std::ffi::CString::new("splitgames").unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+        let grp = libc::getgrnam(name.as_ptr());
+        if grp.is_null() {
+            None
+        } else {
+            Some((*grp).gr_gid)
+        }
+    };
+    let mode = match group_gid {
+        Some(gid) => {
+            if unsafe { libc::fchown(fd.as_raw_fd(), (-1i32) as libc::uid_t, gid as libc::gid_t) } != 0 {
+                return Err(format!(
+                    "AF_UNIX fchown({}) hatasi: {}",
+                    path.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+            0o660
+        }
+        None => 0o600,
+    };
+    if unsafe { libc::fchmod(fd.as_raw_fd(), mode) } != 0 {
         return Err(format!(
             "AF_UNIX fchmod({}) hatasi: {}",
             path.display(),

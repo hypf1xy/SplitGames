@@ -1,6 +1,7 @@
 use crate::atomic::atomic_write_bytes;
 use crate::layout::MonitorRect;
 use crate::paths::SplitPaths;
+use crate::sysutil::resolve_tool;
 use crate::validate::{valid_slug, valid_steamid64, validate_profiles};
 use nix::unistd::{AccessFlags, access};
 use regex::Regex;
@@ -550,7 +551,8 @@ pub fn get_component_status(paths: &SplitPaths) -> ComponentStatus {
 }
 
 pub fn get_pads(paths: &SplitPaths) -> Vec<Value> {
-    let wb = paths.bin_dir().join("split-wrap");
+    let _ = paths;
+    let wb = resolve_tool("split-wrap");
     if !wb.is_file() {
         return Vec::new();
     }
@@ -1186,8 +1188,9 @@ pub fn read_log_tail(path: &Path, max_bytes: u64) -> String {
 }
 
 pub fn build_launch_cmd(paths: &SplitPaths, args: &LaunchArgs) -> Vec<String> {
+    let _ = paths;
     let mut cmd = vec![
-        paths.bin_dir().join("split-run").to_string_lossy().into_owned(),
+        resolve_tool("split-run").to_string_lossy().into_owned(),
         args.slug.clone(),
         "--players".to_string(),
         args.players.to_string(),
@@ -1250,7 +1253,8 @@ pub fn build_launch_cmd(paths: &SplitPaths, args: &LaunchArgs) -> Vec<String> {
 }
 
 pub fn list_audio_sinks(paths: &SplitPaths) -> Vec<AudioSink> {
-    let ab = paths.bin_dir().join("split-audio");
+    let _ = paths;
+    let ab = resolve_tool("split-audio");
     if !ab.is_file() {
         return Vec::new();
     }
@@ -1379,7 +1383,8 @@ pub fn list_handlers(paths: &SplitPaths) -> Vec<HandlerEntry> {
 }
 
 pub fn list_overlay_plugins(paths: &SplitPaths, slug: &str) -> Vec<Value> {
-    let mp = paths.bin_dir().join("split-modpack");
+    let _ = paths;
+    let mp = resolve_tool("split-modpack");
     if !valid_slug(slug) || !mp.is_file() {
         return Vec::new();
     }

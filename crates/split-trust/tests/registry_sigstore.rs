@@ -136,6 +136,18 @@ fn registry_entry_gate_rejects_missing_bundle_file() {
 }
 
 #[test]
+fn registry_entry_gate_rejects_manifest_identity_mismatch() {
+    let policy = parse_trust_policy(POLICY.as_bytes()).expect("valid policy");
+    let (archive, payload, _archive_sha256) = pack_with_bundle(bundle_json());
+    let mut wrong_slug = entry_for(&archive, &payload, &bundle_json());
+    wrong_slug.slug = "other-game".to_string();
+    assert!(verify_registry_entry(&archive, &wrong_slug, &policy, None).is_err());
+    let mut wrong_version = entry_for(&archive, &payload, &bundle_json());
+    wrong_version.version = "9.9.9".to_string();
+    assert!(verify_registry_entry(&archive, &wrong_version, &policy, None).is_err());
+}
+
+#[test]
 fn entry_lookup_round_trip_preserves_gate_inputs() {
     let index_json = serde_json::json!({
         "schema": "splitgames.registry/v1",

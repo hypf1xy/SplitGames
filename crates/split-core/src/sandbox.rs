@@ -25,6 +25,22 @@ pub const SYSTEM_DBUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 pub const SYSTEMD_PRIVATE_SOCKET: &str = "/run/systemd/private";
 pub const UINPUT_DEV: &str = "/dev/uinput";
 
+/// Blocked runtime entries, keyed on the first path component as a *string*
+/// prefix (Path::starts_with only matches whole components, so
+/// `gpg-agent.ssh` / `wayland-0` would slip past a component check).
+pub fn is_blocked_runtime_entry(rel: &Path) -> bool {
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        return true;
+    };
+    matches!(first, "bus" | "systemd" | "at-spi" | "gnupg" | "keyring" | "p11-kit" | "gcr")
+        || first.starts_with("gpg-agent")
+        || first.starts_with("ssh-agent")
+        || first.starts_with("wayland")
+        || first.starts_with("hyprland")
+        || first.starts_with("niri")
+        || first.starts_with("sway")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BwrapOverlaySpec {
     pub lowers: Vec<PathBuf>,
@@ -180,19 +196,7 @@ pub(crate) fn validate_slot_config(cfg: &SlotSandboxConfig) -> Result<ValidatedS
         let rel = sock
             .strip_prefix(&cfg.runtime_dir)
             .map_err(|_| SandboxError::ForbiddenRuntimeSocket(sock_s.clone()))?;
-        let first = rel.components().next().and_then(|c| c.as_os_str().to_str());
-        let is_compositor = matches!(
-            first,
-            Some("hyprland") | Some("niri") | Some("sway")
-        ) || first.is_some_and(|f| f.starts_with("wayland"));
-        if rel.as_os_str().is_empty()
-            || rel == Path::new("bus")
-            || rel.starts_with("systemd")
-            || rel.starts_with("at-spi")
-            || rel.starts_with("gnupg")
-            || rel.starts_with("gpg-agent")
-            || is_compositor
-        {
+        if rel.as_os_str().is_empty() || is_blocked_runtime_entry(rel) {
             return Err(SandboxError::ForbiddenRuntimeSocket(sock_s));
         }
         if seen_rt_socks.insert(sock_s.clone()) {
@@ -254,11 +258,7 @@ pub(crate) fn validate_slot_config(cfg: &SlotSandboxConfig) -> Result<ValidatedS
     let mut maybe_ro_bind_pv = |path: &Path, field: &'static str| -> Result<String, SandboxError> {
         let s = validate_pv_ro_path(path, field)?;
         if let Ok(rel) = path.strip_prefix(&cfg.runtime_dir)
-            && (rel == Path::new("bus")
-                || rel.starts_with("systemd")
-                || rel.starts_with("at-spi")
-                || rel.starts_with("gnupg")
-                || rel.starts_with("gpg-agent"))
+            && is_blocked_runtime_entry(rel)
         {
             return Err(SandboxError::ForbiddenRuntimeSocket(s));
         }
@@ -542,6 +542,14 @@ mod tests {
             "/run/user/1000/bus",
             "/run/user/1000/systemd/private",
             "/run/dbus/system_bus_socket",
+            "/run/user/1000/gpg-agent.ssh",
+            "/run/user/1000/gpg-agent.extra",
+            "/run/user/1000/wayland-0",
+            "/run/user/1000/wayland-1",
+            "/run/user/1000/hyprland",
+            "/run/user/1000/niri.sock",
+            "/run/user/1000/ssh-agent.sock",
+            "/run/user/1000/keyring",
         ] {
             let mut cfg = SlotSandboxConfig::new(1, PathBuf::from("/run/user/1000"));
             cfg.allowed_runtime_sockets = vec![PathBuf::from(forbidden)];
@@ -550,6 +558,15 @@ mod tests {
                 Err(SandboxError::ForbiddenRuntimeSocket(_))
             ));
         }
+    }
+
+    #[test]
+    fn blocked_runtime_entry_uses_string_prefix_on_first_component() {
+        for blocked in ["gpg-agent.ssh", "gpg-agent.extra", "wayland-0", "hyprland", "niri.sock", "ssh-agent.sock", "bus", "keyring"] {
+            assert!(is_blocked_runtime_entry(Path::new(blocked)), "{blocked}");
+        }
+        assert!(!is_blocked_runtime_entry(Path::new("pipewire-0")));
+        assert!(!is_blocked_runtime_entry(Path::new("pulse/native")));
     }
 
     #[test]

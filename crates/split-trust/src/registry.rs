@@ -146,6 +146,7 @@ impl RegistryEntry {
             || parsed.as_ref().map(|u| u.scheme() != "https").unwrap_or(true)
             || parsed.as_ref().map(|u| u.host().is_none()).unwrap_or(true)
             || parsed.as_ref().map(|u| u.username() != "").unwrap_or(true)
+            || parsed.as_ref().map(|u| u.password().is_some()).unwrap_or(true)
             || parsed.as_ref().map(|u| !u.path().to_ascii_lowercase().ends_with(".sgh")).unwrap_or(true)
         {
             return Err(TrustError::Schema(format!(

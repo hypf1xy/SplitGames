@@ -1465,6 +1465,20 @@ fn run_hook_command(kind: &str, rendered: &[String]) -> Result<(), String> {
     // verify the canonical final component on the opened fd.
     let exe_path = fs::canonicalize(exe_path)
         .map_err(|e| format!("{kind} executable canonicalize failed: {e}"))?;
+    // Per-binary deny list: system dirs alone do not make interpreters /
+    // shell wrappers safe default hook executables.
+    let base = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(
+        base.as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "env" | "awk" | "xargs" | "find" | "perl" | "ruby"
+    ) || base.starts_with("python")
+    {
+        return Err(format!("{kind} executable is a denied interpreter/shell: {exe:?}"));
+    }
     // Restrict executables to canonical system directories, verified on the
     // opened fd (O_NOFOLLOW + fstat) instead of a TOCTOU metadata check.
     let parent_ok = matches!(
@@ -1534,6 +1548,47 @@ fn val_as_str(v: &Value) -> String {
     }
 }
 
+/// Extracts a handler zip into a same-filesystem staging dir, then
+/// atomically renames it onto the destination (preserving the old tree
+/// in a backup until the rename succeeds).
+fn import_zip_atomic(zip_path: &Path, dst: &Path) -> Result<(), String> {
+    let parent = dst.parent().ok_or("handler destination has no parent")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let staging = tempfile::Builder::new()
+        .prefix(".handler-stage-")
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
+    safe_extract_zip(zip_path, staging.path())?;
+    let staging_path = staging.path().to_path_buf();
+    let had_old = dst.exists();
+    let backup = if had_old {
+        let mut b = None;
+        for n in 0..100 {
+            let candidate = parent.join(format!(".handler-backup-{}-{n}", std::process::id()));
+            if !candidate.exists() {
+                b = Some(candidate);
+                break;
+            }
+        }
+        let b = b.ok_or("no free handler backup path")?;
+        fs::rename(dst, &b).map_err(|e| e.to_string())?;
+        Some(b)
+    } else {
+        None
+    };
+    if let Err(e) = fs::rename(&staging_path, dst) {
+        if let Some(b) = &backup {
+            let _ = fs::remove_dir_all(dst);
+            let _ = fs::rename(b, dst);
+        }
+        return Err(e.to_string());
+    }
+    if let Some(b) = &backup {
+        let _ = fs::remove_dir_all(b);
+    }
+    Ok(())
+}
+
 pub fn cli_main(args: &[String]) -> i32 {
     if let Some(code) = crate::handler_plan::cli_subcommand(args) {
         return code;
@@ -1551,7 +1606,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             return 1;
         }
         let dst = base_dir().join("handlers").join(slug);
-        return match safe_extract_zip(Path::new(&args[1]), &dst) {
+        return match import_zip_atomic(Path::new(&args[1]), &dst) {
             Ok(()) => {
                 println!("[split-handler] Extracted handler safely -> {}", dst.display());
                 0

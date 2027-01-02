@@ -25,7 +25,7 @@ ColumnLayout {
         if (matrixJson.length === 0) return null
         try {
             const m = JSON.parse(matrixJson)
-            if (!m || !Array.isArray(m.rows) || typeof m.size !== "number" || m.size <= 0) return null
+            if (!m || !Array.isArray(m.rows) || !Number.isFinite(m.size) || m.size <= 0 || m.rows.length !== m.size) return null
             return m
         } catch (e) { return null }
     }
@@ -41,6 +41,7 @@ ColumnLayout {
     }
 
     Rectangle {
+        clip: true
         Layout.alignment: Qt.AlignHCenter
         Layout.preferredWidth: qrRoot.canvasSize
         Layout.preferredHeight: qrRoot.canvasSize
@@ -51,6 +52,7 @@ ColumnLayout {
         visible: qrRoot.canvasSize > 0
 
         Canvas {
+            clip: true
             id: qrCanvas
             anchors.centerIn: parent
             width: parent.width

@@ -914,7 +914,7 @@ fn gamescope_3_17_0_watchdog_sentinel_and_expose_wayland() {
             child_args: vec!["game.exe".to_string()],
         },
         Some(ver),
-    );
+    ).expect("wayland spec");
     assert!(wayland_spec.expose_wayland_enabled);
     assert!(wayland_spec.args.contains(&"--expose-wayland".to_string()));
     assert!(wayland_spec.args.windows(2).any(|w| w == ["-R", "7"]));
@@ -939,7 +939,7 @@ fn gamescope_3_17_0_watchdog_sentinel_and_expose_wayland() {
             child_args: vec!["--arg".to_string()],
         },
         Some(ver),
-    );
+    ).expect("headless spec");
     assert!(headless_spec.uses_exit_code_sentinel);
     assert!(!headless_spec.expose_wayland_enabled);
     assert_eq!(
@@ -1048,9 +1048,9 @@ impl PeerDiscovery for FakePeerDiscovery {
     fn discovered_peers<'a>(
         &'a self,
         host_seat: u8,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, OrchestratorError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<std::collections::BTreeSet<u8>, OrchestratorError>> + Send + 'a>> {
         self.calls.lock().unwrap().push(host_seat);
-        let peers: Vec<u8> = (host_seat + 1..=host_seat + self.count).collect();
+        let peers: std::collections::BTreeSet<u8> = (host_seat + 1..=host_seat + self.count).collect();
         Box::pin(async move { Ok(peers) })
     }
 }

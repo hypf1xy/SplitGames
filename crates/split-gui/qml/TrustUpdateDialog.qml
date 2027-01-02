@@ -32,7 +32,8 @@ Basic.Dialog {
     modal: true
     anchors.centerIn: parent
     implicitWidth: 460
-    width: Math.min(460, parent.width - 40)
+    width: parent ? Math.min(460, parent.width - 40) : 460
+    onOpened: approveError = ""
     standardButtons: Basic.Dialog.NoButton
     title: I18n.t("trust.update_title")
 
@@ -67,7 +68,7 @@ Basic.Dialog {
         Rectangle {
             visible: dlg.dCount > 0
             Layout.fillWidth: true
-            Layout.preferredHeight: Math.min(200, dlg.dCount * 26)
+            Layout.preferredHeight: Math.min(200, dlg.dCount * 26 + 16)
             radius: Theme.radiusMd
             color: Theme.bg
             border.width: 1

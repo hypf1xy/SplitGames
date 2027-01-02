@@ -234,11 +234,21 @@ pub(super) fn resolve_proton(cfg: &Map<String, Value>) -> Option<PathBuf> {
     } else {
         PathBuf::new()
     };
+    const SYSTEM_PROTON_ROOTS: &[&str] = &[
+        "/usr/share/steam/compatibilitytools.d",
+        "/usr/share/steam",
+        "/usr/lib/steam",
+    ];
     let candidate = if !proton_exp.as_os_str().is_empty() && proton_exp.is_absolute() {
-        // Absolute / `~` paths must canonicalize and stay under the home dir.
+        // Absolute / `~` paths must canonicalize and stay under the home dir
+        // or an explicit system Proton root (e.g. Steam's compatibilitytools.d).
         let home_canon = home_dir().canonicalize().unwrap_or_else(|_| home_dir());
+        let allowed = std::iter::once(home_canon)
+            .chain(SYSTEM_PROTON_ROOTS.iter().map(|r| {
+                Path::new(r).canonicalize().unwrap_or_else(|_| PathBuf::from(r))
+            }));
         match proton_exp.canonicalize() {
-            Ok(canon) if canon.starts_with(&home_canon) => canon,
+            Ok(canon) if allowed.into_iter().any(|root| canon.starts_with(&root)) => canon,
             _ => PathBuf::new(),
         }
     } else if !proton_name.is_empty()
@@ -263,20 +273,25 @@ pub(super) fn resolve_proton(cfg: &Map<String, Value>) -> Option<PathBuf> {
         wine_root.join("Proton-CachyOS Latest-x86_64_v3"),
         wine_root.join("GDK-Proton11-17"),
     ];
-    if let Ok(rd) = fs::read_dir(&wine_root) {
-        let mut extras: Vec<PathBuf> = rd
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.to_ascii_lowercase().contains("proton") {
-                    Some(e.path())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        extras.sort();
-        cands.extend(extras);
+    for root in [wine_root.clone()]
+        .into_iter()
+        .chain(SYSTEM_PROTON_ROOTS.iter().map(PathBuf::from))
+    {
+        if let Ok(rd) = fs::read_dir(&root) {
+            let mut extras: Vec<PathBuf> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.to_ascii_lowercase().contains("proton") {
+                        Some(e.path())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            extras.sort();
+            cands.extend(extras);
+        }
     }
     cands.into_iter().find(|d| valid_proton_dir(d))
 }

@@ -1250,13 +1250,11 @@ impl qobject::SplitApp {
     }
 
     pub fn swap_live_screens(self: Pin<&mut Self>) {
-        let Some(paths) = self.rust().paths.clone() else {
+        let Some(_paths) = self.rust().paths.clone() else {
             return;
         };
         let cmd = vec![
-            paths
-                .bin_dir()
-                .join("split-tile")
+            split_core::sysutil::resolve_tool("split-tile")
                 .to_string_lossy()
                 .into_owned(),
             "swap".into(),
@@ -1272,7 +1270,7 @@ impl qobject::SplitApp {
     }
 
     pub fn stop_selected(self: Pin<&mut Self>, debug_env: bool) {
-        let Some(paths) = self.rust().paths.clone() else {
+        let Some(_paths) = self.rust().paths.clone() else {
             return;
         };
         let sg = self.selected_slug().to_string();
@@ -1280,9 +1278,7 @@ impl qobject::SplitApp {
             return;
         }
         let cmd = vec![
-            paths
-                .bin_dir()
-                .join("split-stop")
+            split_core::sysutil::resolve_tool("split-stop")
                 .to_string_lossy()
                 .into_owned(),
             sg.clone(),
@@ -1303,13 +1299,11 @@ impl qobject::SplitApp {
     }
 
     pub fn stop_all(self: Pin<&mut Self>, debug_env: bool) {
-        let Some(paths) = self.rust().paths.clone() else {
+        let Some(_paths) = self.rust().paths.clone() else {
             return;
         };
         let cmd = vec![
-            paths
-                .bin_dir()
-                .join("split-stop")
+            split_core::sysutil::resolve_tool("split-stop")
                 .to_string_lossy()
                 .into_owned(),
         ];
@@ -1329,12 +1323,12 @@ impl qobject::SplitApp {
     }
 
     pub fn run_tool_action(self: Pin<&mut Self>, label: &QString, args: &QStringList) {
-        let Some(paths) = self.rust().paths.clone() else {
+        let Some(_paths) = self.rust().paths.clone() else {
             return;
         };
         let parts: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let Some(first) = parts.first() else { return };
-        let mut cmd = vec![paths.bin_dir().join(first).to_string_lossy().into_owned()];
+        let mut cmd = vec![split_core::sysutil::resolve_tool(first).to_string_lossy().into_owned()];
         cmd.extend(parts.into_iter().skip(1));
         spawn_cli(
             self.qt_thread(),
@@ -1352,15 +1346,13 @@ impl qobject::SplitApp {
         if len < 2 || row < 0 || !(0..len).contains(&dst) {
             return;
         }
-        let Some(paths) = self.rust().paths.clone() else {
+        let Some(_paths) = self.rust().paths.clone() else {
             return;
         };
         let mut order: Vec<i32> = (0..len).collect();
         order.swap(row as usize, dst as usize);
         let cmd = vec![
-            paths
-                .bin_dir()
-                .join("split-wrap")
+            split_core::sysutil::resolve_tool("split-wrap")
                 .to_string_lossy()
                 .into_owned(),
             "--set-order".into(),
@@ -1384,13 +1376,11 @@ impl qobject::SplitApp {
         if self.rust().pads.len() < 2 {
             return;
         }
-        let Some(paths) = self.rust().paths.clone() else {
+        let Some(_paths) = self.rust().paths.clone() else {
             return;
         };
         let cmd = vec![
-            paths
-                .bin_dir()
-                .join("split-wrap")
+            split_core::sysutil::resolve_tool("split-wrap")
                 .to_string_lossy()
                 .into_owned(),
             "--swap-order".into(),
@@ -1406,13 +1396,11 @@ impl qobject::SplitApp {
     }
 
     pub fn reset_pad_order(self: Pin<&mut Self>) {
-        let Some(paths) = self.rust().paths.clone() else {
+        let Some(_paths) = self.rust().paths.clone() else {
             return;
         };
         let cmd = vec![
-            paths
-                .bin_dir()
-                .join("split-wrap")
+            split_core::sysutil::resolve_tool("split-wrap")
                 .to_string_lossy()
                 .into_owned(),
             "--reset-order".into(),
@@ -1577,11 +1565,9 @@ impl qobject::SplitApp {
             };
             if let Some(os) = done {
                 self.as_mut().set_assign_mode(false);
-                if let Some(paths) = self.rust().paths.clone() {
+                if let Some(_paths) = self.rust().paths.clone() {
                     let cmd = vec![
-                        paths
-                            .bin_dir()
-                            .join("split-wrap")
+                        split_core::sysutil::resolve_tool("split-wrap")
                             .to_string_lossy()
                             .into_owned(),
                         "--set-order".into(),
@@ -2209,10 +2195,10 @@ impl qobject::SplitApp {
 
     pub fn load_emu_cfg_json(&self, slug: &QString) -> QString {
         let sg = slug.to_string();
-        let Some(paths) = &self.rust().paths else {
+        let Some(_paths) = &self.rust().paths else {
             return QString::from("{}");
         };
-        let ec = paths.bin_dir().join("split-emu-cfg");
+        let ec = split_core::sysutil::resolve_tool("split-emu-cfg");
         if sg.is_empty() || !split_core::validate::valid_slug(&sg) || !ec.is_file() {
             return QString::from("{}");
         }
@@ -2242,10 +2228,10 @@ impl qobject::SplitApp {
         if !valid_slug(&sg) {
             return QString::from("Invalid game slug.");
         }
-        let Some(paths) = &self.rust().paths else {
+        let Some(_paths) = &self.rust().paths else {
             return QString::from("Paths unavailable.");
         };
-        let ec = paths.bin_dir().join("split-emu-cfg");
+        let ec = split_core::sysutil::resolve_tool("split-emu-cfg");
         if !ec.is_file() {
             return QString::from("split-emu-cfg not found.");
         }
@@ -3285,17 +3271,63 @@ fn remove_old_wallpapers(dir: &Path, keep: Option<&Path>) {
         return;
     };
     let dir_fd = std::os::fd::AsRawFd::as_raw_fd(&dir_file);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let p = e.path();
-        if is_wallpaper_name(&name)
-            && keep != Some(p.as_path())
-            && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
-            && let Ok(cstr) = std::ffi::CString::new(name.as_bytes())
-        {
+    // Enumerate via the opened dirfd (getdents64) instead of re-opening
+    // the path with fs::read_dir (TOCTOU window if dir was swapped).
+    let mut names: Vec<String> = Vec::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        // SAFETY: dir_fd is a live fd; buf is a valid writable buffer.
+        let n = unsafe {
+            nix::libc::syscall(
+                nix::libc::SYS_getdents64,
+                dir_fd,
+                buf.as_mut_ptr().cast::<nix::libc::c_void>(),
+                buf.len(),
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off + 19 <= n as usize {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen == 0 {
+                break;
+            }
+            let name_start = off + 19;
+            let name_end = (off + reclen).min(n as usize);
+            let name_bytes = &buf[name_start..name_end];
+            let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+            let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+            off += reclen;
+        }
+    }
+    for name in names {
+        if !is_wallpaper_name(&name) || dir.join(&name) == keep.map(|p| p.to_path_buf()).unwrap_or_default() {
+            continue;
+        }
+        // SAFETY: dir_fd is live; name is a valid entry name.
+        let Some(cstr) = std::ffi::CString::new(name.as_bytes()).ok() else {
+            continue;
+        };
+        let fd = unsafe {
+            nix::libc::openat(
+                dir_fd,
+                cstr.as_ptr(),
+                nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            continue;
+        }
+        let mut st = unsafe { std::mem::zeroed::<nix::libc::stat>() };
+        let is_file = unsafe { nix::libc::fstat(fd, &mut st) } == 0
+            && (st.st_mode & nix::libc::S_IFMT) == nix::libc::S_IFREG;
+        unsafe { nix::libc::close(fd) };
+        if is_file {
             // SAFETY: dir_fd is a live dirfd; cstr is valid.
             let _ = unsafe { nix::libc::unlinkat(dir_fd, cstr.as_ptr(), 0) };
         }
@@ -3303,6 +3335,8 @@ fn remove_old_wallpapers(dir: &Path, keep: Option<&Path>) {
 }
 
 fn is_openable_path(paths: &SplitPaths, games: &[(String, GameConfig)], canon: &Path) -> bool {
+    // Allowlist-root only: an extension alone must never open arbitrary
+    // files outside split_root / a known game root.
     if let Ok(root) = fs::canonicalize(paths.split_root()) && canon.starts_with(&root) {
         return true;
     }
@@ -3314,8 +3348,7 @@ fn is_openable_path(paths: &SplitPaths, games: &[(String, GameConfig)], canon: &
             return true;
         }
     }
-    let ext = canon.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
-    matches!(ext.as_deref(), Some("json" | "ini" | "txt" | "log" | "png" | "jpg" | "jpeg" | "webp" | "svg"))
+    false
 }
 
 pub fn set_app_icon() {
@@ -4240,6 +4273,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn is_openable_path_requires_allowlist_root_not_extension() {
+        let td = TestDir::new();
+        let paths = SplitPaths::from_roots(td.path(), td.path(), td.path(), td.path());
+        let inside = paths.split_root().join("wall.png");
+        fs::create_dir_all(paths.split_root()).unwrap();
+        fs::write(&inside, b"x").unwrap();
+        let canon = fs::canonicalize(&inside).unwrap();
+        assert!(is_openable_path(&paths, &[], &canon));
+        let outside = td.path().join("random.txt");
+        fs::write(&outside, b"x").unwrap();
+        assert!(!is_openable_path(&paths, &[], &fs::canonicalize(&outside).unwrap()));
     }
 
     #[test]

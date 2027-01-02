@@ -23,6 +23,22 @@ pub const SYSTEM_DBUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 pub const SYSTEMD_PRIVATE_SOCKET: &str = "/run/systemd/private";
 pub const UINPUT_DEV: &str = "/dev/uinput";
 
+/// Blocked runtime entries, keyed on the first path component as a *string*
+/// prefix (Path::starts_with only matches whole components, so
+/// `gpg-agent.ssh` / `wayland-0` would slip past a component check).
+pub fn is_blocked_runtime_entry(rel: &Path) -> bool {
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        return true;
+    };
+    matches!(first, "bus" | "systemd" | "at-spi" | "gnupg" | "keyring" | "p11-kit" | "gcr")
+        || first.starts_with("gpg-agent")
+        || first.starts_with("ssh-agent")
+        || first.starts_with("wayland")
+        || first.starts_with("hyprland")
+        || first.starts_with("niri")
+        || first.starts_with("sway")
+}
+
 /// Sensitive paths under `$HOME` masked inside the sandbox by default.
 pub const SENSITIVE_HOME_REL_PATHS: &[(&str, bool)] = &[
     (".ssh", true),
@@ -171,6 +187,23 @@ pub fn probe_bwrap(bin: &Path) -> Option<BwrapProbe> {
     if !meta.is_file() {
         return None;
     }
+    // Parent must be root-owned and not group/world-writable, so a
+    // non-root attacker cannot swap the probed binary before use.
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Linux O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC (no nix dep in this crate).
+        let Ok(dir_file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x200000 | 0x100000 | 0x800000)
+            .open(parent)
+        else {
+            return None;
+        };
+        let dmeta = dir_file.metadata().ok()?;
+        if dmeta.uid() != 0 || (dmeta.mode() & 0o022) != 0 || !dmeta.is_dir() {
+            return None;
+        }
+    }
     let is_setuid = Some((meta.permissions().mode() & 0o4000) != 0);
     let out = Command::new(&canon)
         .arg("--version")
@@ -305,8 +338,10 @@ pub fn build_bwrap_plan(cfg: &BwrapConfig) -> Result<BwrapPlan, SandboxError> {
                 if let Some(ref game_ro) = cfg.game_dir_ro
                     && {
                         let g = normalize_for_overlap_check(game_ro);
-                        normalize_for_overlap_check(up).starts_with(&g)
-                            || normalize_for_overlap_check(wk).starts_with(&g)
+                        let up_n = normalize_for_overlap_check(up);
+                        let wk_n = normalize_for_overlap_check(wk);
+                        up_n.starts_with(&g) || g.starts_with(&up_n)
+                            || wk_n.starts_with(&g) || g.starts_with(&wk_n)
                     }
                 {
                     return Err(SandboxError::CapabilityDenied(
@@ -347,13 +382,7 @@ pub fn build_bwrap_plan(cfg: &BwrapConfig) -> Result<BwrapPlan, SandboxError> {
         let rel = sock.strip_prefix(&cfg.runtime_dir).map_err(|_| {
             SandboxError::CapabilityDenied(format!("runtime socket outside runtime_dir: {sock_s}"))
         })?;
-        if rel.as_os_str().is_empty()
-            || rel == Path::new("bus")
-            || rel.starts_with("systemd")
-            || rel.starts_with("at-spi")
-            || rel.starts_with("gnupg")
-            || rel.starts_with("gpg-agent")
-        {
+        if rel.as_os_str().is_empty() || is_blocked_runtime_entry(rel) {
             return Err(SandboxError::CapabilityDenied(format!(
                 "forbidden host runtime socket requested: {sock_s}"
             )));

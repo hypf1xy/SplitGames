@@ -27,6 +27,11 @@ struct RollbackInner {
 ///
 /// Calling [`rollback`](Self::rollback) multiple times (manually, on SIGINT, or via
 /// [`DropGuard`]) executes each registered cleanup step **at most once**.
+///
+/// **Re-entrancy is forbidden:** a step closure must not call `register`
+/// or `rollback` on the same registry. Both hold `exec_lock` for the
+/// whole execution, so a re-entrant call deadlocks. Queue follow-up
+/// steps outside the closure instead.
 #[derive(Clone, Default)]
 pub struct RollbackRegistry {
     inner: Arc<RollbackInner>,
@@ -107,8 +112,16 @@ impl RollbackRegistry {
 
     fn run_single(&self, step: NamedStep) {
         let label = step.label;
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (step.action)()))
-            .map_err(|_| "rollback step panicked".to_string());
+        // catch_unwind on a Result-returning closure yields
+        // Result<Result<(), String>, _>: flatten explicitly so normal
+        // Err(e) values are recorded, not swallowed.
+        let res: Result<(), String> = match std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| (step.action)()),
+        ) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("rollback step panicked".to_string()),
+        };
         self.inner
             .executed_labels
             .lock()
@@ -194,6 +207,14 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst));
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].0, "panics");
+    }
+
+    #[test]
+    fn error_returning_step_is_recorded_not_swallowed() {
+        let reg = RollbackRegistry::new();
+        reg.register("boom-step", || -> Result<(), String> { Err("boom".into()) });
+        let errs = reg.rollback();
+        assert_eq!(errs, vec![("boom-step".to_owned(), "boom".to_owned())]);
     }
 
     #[test]

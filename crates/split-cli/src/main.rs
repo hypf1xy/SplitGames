@@ -17,6 +17,24 @@ fn print_usage() {
     );
 }
 
+/// Plain-string early-exit helper: in `--json` mode every failure emits a
+/// `splitgames.cli-error/v1` envelope instead of `eprintln!`.
+fn cli_error_json(json_mode: bool, code: i32, msg: &str) -> i32 {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "splitgames.cli-error/v1",
+                "code": code,
+                "message": msg,
+            })
+        );
+    } else {
+        eprintln!("ERROR: {msg}");
+    }
+    code
+}
+
 /// Reports a `split_trust::TrustError` using §6.11 exit codes (10/30/31)
 /// and, in `--json` mode, a single `splitgames.cli-error/v1` envelope on stdout.
 fn verify_registry_fail(e: split_trust::TrustError, json_mode: bool, stage: &str) -> i32 {
@@ -39,11 +57,9 @@ fn verify_registry_fail(e: split_trust::TrustError, json_mode: bool, stage: &str
 /// and a `trust-policy.json` (offline Sigstore Bundle v0.3, fail-closed).
 /// Downloads and installs nothing; `--trust-policy` is mandatory.
 fn verify_registry_cli(args: &[String]) -> i32 {
+    let json_pre = args.iter().any(|a| a == "--json");
     if args.len() < 4 {
-        eprintln!(
-            "Usage: splitgames verify-registry <index.json> <slug> <version> <file.sgh> --trust-policy <trust-policy.json> [--trusted-root <trusted-root.json>] [--json]"
-        );
-        return 1;
+        return cli_error_json(json_pre, 1, "Usage: splitgames verify-registry <index.json> <slug> <version> <file.sgh> --trust-policy <trust-policy.json> [--trusted-root <trusted-root.json>] [--json]");
     }
     let mut trust_policy_path: Option<String> = None;
     let mut trusted_root_path: Option<String> = None;
@@ -52,8 +68,7 @@ fn verify_registry_cli(args: &[String]) -> i32 {
     let mut i = 4;
     while i < args.len() {
         if seen_flags.contains(&args[i].as_str()) {
-            eprintln!("ERROR: Duplicate flag: {}", args[i]);
-            return 1;
+            return cli_error_json(json_mode, 1, &format!("Duplicate flag: {}", args[i]));
         }
         seen_flags.push(args[i].as_str());
         match args[i].as_str() {
@@ -70,14 +85,12 @@ fn verify_registry_cli(args: &[String]) -> i32 {
                 i += 1;
             }
             _ => {
-                eprintln!("ERROR: Unknown argument: {}", args[i]);
-                return 1;
+                return cli_error_json(json_mode, 1, &format!("Unknown argument: {}", args[i]));
             }
         }
     }
     let Some(trust_policy_path) = trust_policy_path else {
-        eprintln!("ERROR: --trust-policy <trust-policy.json> is required (fail-closed).");
-        return 1;
+        return cli_error_json(json_mode, 1, "--trust-policy <trust-policy.json> is required (fail-closed).");
     };
     let read_file = |path: &str| -> Option<Vec<u8>> {
         use std::io::Read;
@@ -91,19 +104,19 @@ fn verify_registry_cli(args: &[String]) -> i32 {
         {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("ERROR: read {path}: {e}");
+                cli_error_json(json_mode, 1, &format!("read {path}: {e}"));
                 return None;
             }
         };
         let meta = match file.metadata() {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("ERROR: read {path}: {e}");
+                cli_error_json(json_mode, 1, &format!("read {path}: {e}"));
                 return None;
             }
         };
         if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
-            eprintln!("ERROR: {path} is not a regular file under 64 MiB");
+            cli_error_json(json_mode, 1, &format!("{path} is not a regular file under 64 MiB"));
             return None;
         }
         let mut bytes = Vec::new();
@@ -112,11 +125,11 @@ fn verify_registry_cli(args: &[String]) -> i32 {
             .read_to_end(&mut bytes)
             .is_err()
         {
-            eprintln!("ERROR: read {path}");
+            cli_error_json(json_mode, 1, &format!("read {path}"));
             return None;
         }
         if bytes.len() > 64 * 1024 * 1024 {
-            eprintln!("ERROR: {path} exceeds 64 MiB");
+            cli_error_json(json_mode, 1, &format!("{path} exceeds 64 MiB"));
             return None;
         }
         Some(bytes)
@@ -136,8 +149,7 @@ fn verify_registry_cli(args: &[String]) -> i32 {
         Err(e) => return verify_registry_fail(e, json_mode, "parse_index"),
     };
     let Some(entry) = index.lookup(&args[1], &args[2]) else {
-        eprintln!("ERROR: no registry entry for {}@{}", args[1], args[2]);
-        return 1;
+        return cli_error_json(json_mode, 1, &format!("no registry entry for {}@{}", args[1], args[2]));
     };
     let policy = match split_trust::parse_trust_policy(&policy_bytes) {
         Ok(v) => v,

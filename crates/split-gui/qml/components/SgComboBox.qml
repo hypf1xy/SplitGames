@@ -85,7 +85,7 @@ T.ComboBox {
         border.color: (control.visualFocus || control.popup.visible) ? Theme.accent : (control.hovered ? Theme.borderStrong : Theme.border)
     }
     popup: T.Popup {
-        y: (Window.window && control.mapToGlobal(0, control.height).y + 4 + implicitHeight > Window.window.height) ? -implicitHeight - 4 : control.height + 4
+        y: (Window.window && control.mapToGlobal(0, control.height).y + 4 + implicitHeight > Window.window.y + Window.window.height) ? -implicitHeight - 4 : control.height + 4
         width: control.width
         implicitHeight: Math.min(contentItem.implicitHeight + 8, 280)
         padding: 4

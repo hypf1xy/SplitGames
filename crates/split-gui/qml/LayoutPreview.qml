@@ -36,7 +36,7 @@ Item {
         try {
             const p = JSON.parse(slotsJson || "[]")
             if (!Array.isArray(p)) return []
-            return p.filter(s => s && typeof s.x === "number" && typeof s.y === "number" && typeof s.w === "number" && typeof s.h === "number" && typeof s.slot === "number")
+            return p.filter(s => s && Number.isFinite(s.x) && Number.isFinite(s.y) && Number.isFinite(s.w) && Number.isFinite(s.h) && Number.isInteger(s.slot))
         } catch (e) {
             return []
         }
@@ -75,7 +75,7 @@ Item {
                 return
             }
 
-            if (!slots[0] || typeof slots[0].x !== "number" || typeof slots[0].y !== "number" || typeof slots[0].w !== "number" || typeof slots[0].h !== "number") return
+            if (!slots[0] || !Number.isFinite(slots[0].x) || !Number.isFinite(slots[0].y) || !Number.isFinite(slots[0].w) || !Number.isFinite(slots[0].h)) { ctx.restore(); return }
             let minX = slots[0].x, minY = slots[0].y
             let maxX = slots[0].x + slots[0].w, maxY = slots[0].y + slots[0].h
             for (let i = 1; i < slots.length; i++) {

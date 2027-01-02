@@ -18,7 +18,7 @@ description: "Root privilege boundary, cBPF filter, and systemd hardening rules 
 - Open `/proc/self/ns/net` without `O_NOFOLLOW` (kernel magic link); open `/run/netns/split-p*` with `O_NOFOLLOW` and verify regular file owned by `uid 0`.
 - Preserve the 17-instruction classic BPF filter (`SO_ATTACH_FILTER` + `SO_LOCK_FILTER` warning on failure) and keep its parity test green.
 - Drop IPv4 fragments (`0x3fff`), source echoes from `127.0.0.11..14`, and destination `NOISE_PORTS` (`53,67,68,123,137,138,1900,5353,5355`).
-- Status socket (`/run/split-lan-relay/status.sock`): `RuntimeDirectory=split-lan-relay`, refuse non-socket/symlink, `chmod 0660` (runs under `UMask=0077`).
+- Status socket (`/run/split-lan-relay/status.sock`): `RuntimeDirectory=split-lan-relay`, refuse non-socket/symlink, `fchmod 0660` after `fchown` to the `splitgames` group when it exists, otherwise root-only `0600` (runs under `UMask=0077`).
 - Preserve `Type=notify` (`READY=1`, `STATUS=active (N/4 slots)`, `STOPPING=1`).
 
 ## System scripts & hardening

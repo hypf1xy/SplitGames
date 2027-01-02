@@ -178,6 +178,7 @@ Item {
             }
 
             Repeater {
+                visible: !secRoot.compact
                 model: secRoot.optionsModel
                 delegate: SgSettingRow {
                     id: fullRow
@@ -295,6 +296,7 @@ Item {
             spacing: 8
 
             Repeater {
+                visible: secRoot.compact
                 model: secRoot.optionsModel
                 delegate: Rectangle {
                     id: cmpRow

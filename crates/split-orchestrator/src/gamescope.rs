@@ -135,7 +135,7 @@ impl GamescopeCommandSpec {
 pub fn build_gamescope_command(
     cfg: &GamescopeLaunchConfig,
     version: Option<GamescopeVersion>,
-) -> GamescopeCommandSpec {
+) -> Result<GamescopeCommandSpec, String> {
     let mut args = Vec::new();
     let mut env = BTreeMap::new();
     let mut warnings = Vec::new();
@@ -192,11 +192,31 @@ pub fn build_gamescope_command(
     let mut extra_idx = 0;
     while extra_idx < cfg.extra_args.len() {
         let arg = &cfg.extra_args[extra_idx];
-        let takes_value = matches!(arg.as_str(), "-R" | "-W" | "-H" | "-w" | "-h" | "-r" | "--backend");
-        if arg == "--" || takes_value || arg.starts_with("--backend=") || arg == "--expose-wayland" || arg.starts_with("--ready-fd") {
+        // Exact flags, attached short forms (-W1920, -R3), and long
+        // equivalents (--output-width, --nested-width, --ready-fd, ...).
+        let attached_short = arg.len() > 2
+            && matches!(arg.as_str().get(0..2), Some("-W") | Some("-H") | Some("-w") | Some("-h") | Some("-r") | Some("-R"));
+        let long_takes_value = matches!(
+            arg.as_str(),
+            "--backend" | "--output-width" | "--output-height" | "--nested-width" | "--nested-height" | "--refresh-hz" | "--ready-fd"
+        );
+        let takes_value = matches!(arg.as_str(), "-R" | "-W" | "-H" | "-w" | "-h" | "-r") || long_takes_value;
+        let disallowed = arg == "--"
+            || attached_short
+            || takes_value
+            || arg.starts_with("--backend=")
+            || arg.starts_with("--output-width=")
+            || arg.starts_with("--output-height=")
+            || arg.starts_with("--nested-width=")
+            || arg.starts_with("--nested-height=")
+            || arg.starts_with("--refresh-hz=")
+            || arg.starts_with("--ready-fd=")
+            || arg == "--expose-wayland";
+        if disallowed {
             warnings.push(format!("extra_args disallowed flag dropped: {arg}"));
-            // Skip the following value token for flags that take one.
-            extra_idx += if takes_value && extra_idx + 1 < cfg.extra_args.len() { 2 } else { 1 };
+            // Skip the following value token for flags that take one
+            // (attached/= forms already carry the value).
+            extra_idx += if takes_value && !attached_short && !arg.contains('=') && extra_idx + 1 < cfg.extra_args.len() { 2 } else { 1 };
         } else {
             args.push(arg.clone());
             extra_idx += 1;
@@ -211,8 +231,7 @@ pub fn build_gamescope_command(
         match cfg.sentinel_path.clone() {
             Some(p) => Some(p),
             None => {
-                warnings.push("exit-code sentinel requested but sentinel_path is None; sentinel skipped".to_string());
-                None
+                return Err("exit-code sentinel required but sentinel_path is None".to_owned());
             }
         }
     } else {
@@ -236,7 +255,7 @@ pub fn build_gamescope_command(
     args.push(cfg.child_program.clone());
     args.extend(cfg.child_args.iter().cloned());
 
-    GamescopeCommandSpec {
+    Ok(GamescopeCommandSpec {
         program: "gamescope".to_string(),
         args,
         env,
@@ -245,7 +264,7 @@ pub fn build_gamescope_command(
         uses_exit_code_sentinel: sentinel_path.is_some(),
         sentinel_path,
         ready_fd: cfg.ready_fd,
-    }
+    })
 }
 
 /// Effective exit status derived after applying `exit_code_sentinel` (#2540) and segfault-139 guard.
@@ -356,12 +375,44 @@ mod tests {
             child_program: "child".into(),
             child_args: Vec::new(),
         };
-        let spec = build_gamescope_command(&cfg, None);
+        let spec = build_gamescope_command(&cfg, None).expect("spec");
         assert_eq!(spec.args.iter().filter(|a| *a == "-W").count(), 1);
         assert!(!spec.args.contains(&"9999".to_string()));
         assert!(!spec.args.contains(&"--expose-wayland".to_string()));
         assert!(!spec.args.contains(&"--backend=wayland".to_string()));
         assert!(spec.args.contains(&"--safe".to_string()));
         assert!(spec.warnings.iter().any(|w| w.contains("disallowed")));
+    }
+
+    #[test]
+    fn sentinel_required_without_path_is_error_and_attached_flags_dropped() {
+        let cfg = GamescopeLaunchConfig {
+            width: 1920,
+            height: 1080,
+            nested_width: None,
+            nested_height: None,
+            refresh_hz: None,
+            backend: GamescopeBackend::Headless,
+            expose_wayland: false,
+            ready_fd: None,
+            exit_code_sentinel: true,
+            sentinel_path: None,
+            umu_nested: false,
+            hang_timeout_ms: None,
+            extra_args: vec![],
+            child_program: "child".into(),
+            child_args: Vec::new(),
+        };
+        assert!(build_gamescope_command(&cfg, None).is_err());
+        let cfg2 = GamescopeLaunchConfig {
+            sentinel_path: Some(std::path::PathBuf::from("/tmp/sentinel-test")),
+            extra_args: vec!["-W9999".into(), "-R3".into(), "--nested-width".into(), "999".into(), "--output-width=800".into(), "--safe".into()],
+            ..cfg
+        };
+        let spec = build_gamescope_command(&cfg2, None).expect("spec");
+        assert!(!spec.args.contains(&"9999".to_string()));
+        assert!(!spec.args.contains(&"999".to_string()));
+        assert!(!spec.args.contains(&"800".to_string()));
+        assert!(spec.args.contains(&"--safe".to_string()));
     }
 }

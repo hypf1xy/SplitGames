@@ -280,7 +280,6 @@ pub fn apply_landlock_profile(profile: &LandlockProfile) -> Result<LandlockRepor
     // ABI/strategy cannot handle network restrictions.
     if matches!(compat, CompatLevel::HardRequirement)
         && profile.restrict_network
-        && !profile.port_rules.is_empty()
         && !handles_net
     {
         return Err(SandboxError::Landlock(
@@ -396,4 +395,22 @@ pub fn apply_landlock_profile(profile: &LandlockProfile) -> Result<LandlockRepor
         tcp_rules_requested,
         udp_rules_requested,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hard_requirement_restrict_network_without_ports_fails_closed() {
+        let profile = LandlockProfile {
+            strategy: LandlockStrategy::HardRequirement,
+            fs_rules: Vec::new(),
+            restrict_network: true,
+            port_rules: Vec::new(),
+            scope_signal: false,
+            scope_abstract_unix_socket: false,
+        };
+        assert!(apply_landlock_profile(&profile).is_err());
+    }
 }

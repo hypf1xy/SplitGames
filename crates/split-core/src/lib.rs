@@ -25,7 +25,7 @@ mod sha256;
 pub mod status;
 pub mod steam_shortcut;
 pub mod stop;
-mod sysutil;
+pub mod sysutil;
 pub mod tile;
 pub mod trust_card;
 pub mod upgrade;

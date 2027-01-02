@@ -161,6 +161,14 @@ fn parse_dep_opts(args: &[String], allow_pos_file: bool) -> Result<BTreeMap<Stri
     while i < args.len() {
         let a = args[i].as_str();
         if let Some(rest) = a.strip_prefix("--") {
+            if rest == "insecure" {
+                if opts.contains_key("insecure") {
+                    return Err("Duplicate flag: --insecure".into());
+                }
+                opts.insert("insecure".to_string(), "1".to_string());
+                i += 1;
+                continue;
+            }
             let (k, v) = if let Some((kk, vv)) = rest.split_once('=') {
                 i += 1;
                 (kk, vv.to_string())
@@ -174,6 +182,14 @@ fn parse_dep_opts(args: &[String], allow_pos_file: bool) -> Result<BTreeMap<Stri
                 i += 2;
                 (rest, val.clone())
             };
+            if k == "insecure" {
+                if opts.contains_key(k) {
+                    return Err(format!("Duplicate flag: --{k}"));
+                }
+                opts.insert(k.to_string(), "1".to_string());
+                i += 1;
+                continue;
+            }
             if !matches!(k, "url" | "dest" | "sha256" | "file" | "repo") {
                 return Err(format!("Unknown flag: --{k}"));
             }
@@ -215,7 +231,7 @@ fn is_zip_url(url: &str) -> bool {
 pub fn cli_main(args: &[String]) -> i32 {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "Usage: split-deps --check | --install-archive --url https://... --dest goldberg|bepinex_x64|bepinex_x86|tools [--sha256 HEX] | --install-file <path> --dest <kind> [--sha256 HEX] | --build-input-compositor --repo https://..."
+            "Usage: split-deps --check | --install-archive --url https://... --dest goldberg|bepinex_x64|bepinex_x86|tools --sha256 HEX [--insecure] | --install-file <path> --dest <kind> [--sha256 HEX] | --build-input-compositor --repo https://..."
         );
         return 0;
     }
@@ -237,6 +253,12 @@ pub fn cli_main(args: &[String]) -> i32 {
             let dest = opts.get("dest").map(String::as_str).unwrap_or("");
             if !url.to_lowercase().starts_with("https://") || dest.is_empty() {
                 eprintln!("ERROR: https:// --url and --dest required.");
+                return 1;
+            }
+            if opts.get("sha256").map(String::as_str).unwrap_or("").trim().is_empty()
+                && opts.get("insecure").map(String::as_str).unwrap_or("") != "1"
+            {
+                eprintln!("ERROR: --install-archive requires --sha256 (or explicit --insecure).");
                 return 1;
             }
             let bytes = match fetch_https(url, "SplitGames-Deps/1.0", 60, MAX_DEP_BYTES) {
@@ -315,6 +337,8 @@ mod tests {
         assert!(parse_dep_opts(&s(&["--install-archive", "--url", "https://x/a.zip", "--sha256", "--dest", "tools"]), false).is_err());
         assert!(parse_dep_opts(&s(&["--install-archive", "--bogus", "1"]), false).is_err());
         assert!(parse_dep_opts(&s(&["--install-file", "/tmp/a.zip", "--dest", "bepinex_x64"]), true).is_ok());
+        assert!(parse_dep_opts(&s(&["--install-archive", "--url", "https://x/a.zip", "--dest", "tools", "--insecure"]), false).is_ok());
+        assert!(parse_dep_opts(&s(&["--install-archive", "--url", "https://x/a.zip", "--dest", "tools", "--insecure", "--insecure"]), false).is_err());
         assert!(is_zip_url("https://example.com/BepInEx.zip?download=1#top"));
         assert!(!is_zip_url("https://example.com/archive.tar.gz?file=a.zip"));
     }

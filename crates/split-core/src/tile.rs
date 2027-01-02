@@ -84,10 +84,12 @@ pub fn validate_window_id(window_id: &str) -> Result<&str, BackendError> {
 }
 
 fn parse_window_pid(window_id: &str) -> Option<i32> {
-    let raw = window_id
+    // Only an explicit `pid:` prefix means PID (bare numerics are addresses,
+    // matching hyprland_selector).
+    window_id
         .strip_prefix("pid:")
-        .unwrap_or(window_id);
-    raw.parse::<i32>().ok().filter(|&pid| pid > 0)
+        .and_then(|raw| raw.parse::<i32>().ok())
+        .filter(|&pid| pid > 0)
 }
 
 fn hyprland_selector(wid: &str) -> String {

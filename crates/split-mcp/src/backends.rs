@@ -314,7 +314,7 @@ impl SmokeBackend for GamescopeSmokeBackend {
             child_program,
             child_args: seat0.launch_args.clone(),
         };
-        let mut spec = build_gamescope_command(&cfg, None);
+        let mut spec = build_gamescope_command(&cfg, None).map_err(McpError::Spec)?;
         spec.program = self.program.clone();
         let Some(sentinel_path) = spec.sentinel_path.clone() else {
             return Err(McpError::Spec(

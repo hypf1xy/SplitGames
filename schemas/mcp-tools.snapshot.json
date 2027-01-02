@@ -113,6 +113,12 @@
         "build_changed": {
           "type": "boolean"
         },
+        "errors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "missing_paths": {
           "items": {
             "type": "string"
@@ -130,6 +136,7 @@
         "build_changed",
         "aob_mismatches",
         "missing_paths",
+        "errors",
         "suggested_patch"
       ],
       "type": "object"

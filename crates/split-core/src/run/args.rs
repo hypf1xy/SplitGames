@@ -1,12 +1,13 @@
 use super::*;
 
 pub(super) fn find_exe_case(root: &Path, rel_exe: &str) -> String {
-    // Fail closed: absolute paths, NUL bytes and `..` must never escape `root`.
-    if rel_exe.is_empty() || rel_exe.contains('\0') || rel_exe.starts_with('/') {
+    // Normalize `\` -> `/` BEFORE any prefix/`..` check, so `\\etc\\passwd`
+    // cannot slip past a raw `/` check and become `//etc/passwd` after.
+    if rel_exe.is_empty() || rel_exe.contains('\0') {
         return String::new();
     }
     let norm = rel_exe.replace('\\', "/");
-    if norm.split('/').any(|p| p == "..") {
+    if norm.starts_with('/') || norm.split('/').any(|p| p == "..") {
         return String::new();
     }
     if root.join(&norm).exists() {
@@ -197,6 +198,9 @@ mod tests {
         assert_eq!(find_exe_case(root, "sub/../foo.exe"), "");
         assert_eq!(find_exe_case(root, "a\0b.exe"), "");
         assert_eq!(find_exe_case(root, ""), "");
+        assert_eq!(find_exe_case(root, "\\etc\\passwd"), "");
+        assert_eq!(find_exe_case(root, "\\foo\\bar.exe"), "");
+        assert_eq!(find_exe_case(root, "a\\..\\..\\b.exe"), "");
         fs::create_dir_all(root.join("Sub")).expect("mkdir");
         fs::write(root.join("Sub/Game.exe"), b"").expect("write");
         assert_eq!(find_exe_case(root, "sub/game.exe"), "Sub/Game.exe");

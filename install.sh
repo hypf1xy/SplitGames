@@ -123,6 +123,9 @@ command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/
 
 if [ "$WITH_NET" -eq 1 ]; then
   echo "[install.sh] Installing split-net root helpers to /usr/local/sbin (via sudo)..."
+  # Status socket group: create `splitgames` so split-lan-relay can
+  # chown its status socket to 0660 for group members.
+  sudo getent group splitgames >/dev/null || sudo groupadd splitgames
   sudo install -o root -g root -m 0755 "$SRC_BIN/split-netexec" /usr/local/sbin/split-netexec
   sudo install -o root -g root -m 0755 "$SRC_BIN/split-lan-relay" /usr/local/sbin/split-lan-relay
   for script in split-net-setup split-net-diag; do
@@ -132,6 +135,8 @@ if [ "$WITH_NET" -eq 1 ]; then
   done
   echo "[install.sh] Done. Restart split-lan-relay.service if it is currently active:"
   echo "  sudo systemctl restart split-lan-relay.service"
+  echo "[install.sh] Add yourself to the splitgames group for status socket access (then re-login):"
+  echo "  sudo usermod -a -G splitgames \"$USER\""
 else
   echo "[install.sh] Skipped root helpers. To install/update /usr/local/sbin/split-{netexec,lan-relay,net-setup,net-diag}, re-run with --with-net."
   for helper in split-netexec split-lan-relay; do

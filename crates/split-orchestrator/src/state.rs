@@ -73,7 +73,9 @@ impl SessionState {
     }
 
     /// Validates whether a transition `self -> next` is legal in the orchestrator DAG.
-    /// `TeardownRollback` is reachable from any state (idempotent error/SIGINT path).
+    /// `TeardownRollback` is reachable from any non-terminal state (idempotent
+    /// error/SIGINT path); terminal states (Stopped/Failed/TeardownRollback)
+    /// cannot re-enter it.
     pub const fn can_transition_to(self, next: Self) -> bool {
         if matches!(next, Self::TeardownRollback) {
             // Terminal states cannot re-enter teardown.
@@ -253,6 +255,20 @@ impl SessionEventLog {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
+            // Reject symlinked existing ancestors before creating anything.
+            for ancestor in parent.ancestors() {
+                if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
+                    continue;
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(ancestor)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(OrchestratorError::CapabilityDenied(format!(
+                        "session-events parent component is unsafe: {}",
+                        ancestor.display()
+                    )));
+                }
+            }
             let existed = std::fs::symlink_metadata(parent).is_ok();
             std::fs::create_dir_all(parent)
                 .map_err(|e| OrchestratorError::io("create session-events parent dir", e))?;
@@ -343,7 +359,7 @@ impl SessionEventLog {
         Ok(ev)
     }
 
-    pub fn record(&self, event: &SessionEvent) -> Result<(), OrchestratorError> {
+    pub(crate) fn record(&self, event: &SessionEvent) -> Result<(), OrchestratorError> {
         let mut line = serde_json::to_string(event)
             .map_err(|e| OrchestratorError::InvalidConfig(format!("serialize event: {e}")))?;
         line.push('\n');
@@ -358,6 +374,13 @@ impl SessionEventLog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(file) = writer_guard.as_mut() {
+            // Rotate in place past 1 MiB so the append-only log cannot grow
+            // unbounded; the 0600 fd (not a path) is truncated.
+            if file.metadata().map(|m| m.len() >= 1_048_576).unwrap_or(false) {
+                use std::io::Seek;
+                let _ = file.seek(std::io::SeekFrom::Start(0));
+                let _ = file.set_len(0);
+            }
             file.write_all(line.as_bytes())
                 .map_err(|e| OrchestratorError::io("write session-events.jsonl", e))?;
             file.flush()
@@ -442,5 +465,26 @@ mod tests {
         assert_eq!(parsed["reason"], "window_mapped");
         assert!(parsed["error"].is_null());
         assert!(parsed["ts_ms"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn event_log_rotates_past_1_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session-events.jsonl");
+        let log = SessionEventLog::open("sess-rot", &path).unwrap();
+        for _ in 0..20000 {
+            let ev = SessionEvent::now(
+                "sess-rot",
+                None,
+                SessionState::SeatBind,
+                SessionState::SeatBind,
+                "rotate",
+                None,
+                None,
+            );
+            log.record(&ev).unwrap();
+        }
+        let meta = std::fs::metadata(&path).unwrap();
+        assert!(meta.len() < 1_048_576 + 1024, "log should rotate: {}", meta.len());
     }
 }

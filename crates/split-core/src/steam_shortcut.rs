@@ -2,7 +2,7 @@
 
 use crate::atomic::unix_timestamp;
 use crate::register::shlex_quote;
-use crate::sysutil::{base_dir, home_dir, valid_slug, write_atomic};
+use crate::sysutil::{base_dir, home_dir, resolve_persistent_tool, valid_slug, write_atomic};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
@@ -402,7 +402,7 @@ pub fn cli_main(args: &[String]) -> i32 {
     };
     let gname = cfg.get("name").and_then(Value::as_str).unwrap_or(slug);
     let title = format!("{gname} (Split-Screen)");
-    let run_bin = home.join(".local/bin/split-run");
+    let run_bin = resolve_persistent_tool("split-run");
     let targets = match vdf_ovr {
         Some(p) => vec![p],
         None => find_shortcut_files(&home),

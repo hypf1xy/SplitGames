@@ -65,7 +65,9 @@ Item {
     }
 
     function collect() {
-        const numOrNull = (v) => { const n = Number(String(v || "")); return Number.isFinite(n) ? n : null }
+        const numOrNull = (v) => { const s = String(v ?? "").trim(); if (s === "") return null; const n = Number(s); return Number.isFinite(n) ? n : null }
+        const sharpness = numOrNull(tfSharpness.text)
+        const scale = numOrNull(tfScale.text)
         const weight = (v) => { const n = parseInt(v, 10) || 0; return n > 0 ? n : null }
         const tool = cbFrameGen.currentText
         return {
@@ -73,8 +75,8 @@ Item {
             cgroups_cpu_weight: weight(spCpu.value),
             cgroups_io_weight: weight(spIo.value),
             default_upscaler: cbUpscaler.currentText,
-            sharpness: numOrNull(tfSharpness.text),
-            render_scale_default: numOrNull(tfScale.text),
+            sharpness: (sharpness !== null && sharpness >= 0 && sharpness <= 20) ? sharpness : null,
+            render_scale_default: (scale !== null && scale >= 1 && scale <= 4) ? scale : null,
             prefer_vk_device: tfDevice.text.trim() || null,
             allow_frame_gen: swAllow.checked,
             frame_gen_tool: tool,

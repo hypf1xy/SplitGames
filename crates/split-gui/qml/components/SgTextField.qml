@@ -4,6 +4,7 @@ import io.splitgames.ui
 
 T.TextField {
     id: control
+    clip: true
     property string tipText: ""
     implicitWidth: 200
     implicitHeight: 34

@@ -149,7 +149,7 @@ pub(crate) fn is_executable_file(p: &Path) -> bool {
 }
 
 /// Lookup order: `$SPLIT_BIN_DIR`, sibling of `current_exe()`, `~/.local/bin`, then `PATH`.
-pub(crate) fn resolve_tool(name: &str) -> PathBuf {
+pub fn resolve_tool(name: &str) -> PathBuf {
     if let Some(bd) = std::env::var_os("SPLIT_BIN_DIR").filter(|s| !s.is_empty()) {
         let cand = PathBuf::from(bd).join(name);
         if is_executable_file(&cand) {
@@ -169,6 +169,18 @@ pub(crate) fn resolve_tool(name: &str) -> PathBuf {
         return local;
     }
     which(name).unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Persistent-record variant: never write a transient AppImage mount
+/// (`/tmp/.mount_*`) path into Lutris/Steam/.desktop records; fall back
+/// to `~/.local/bin` there (the `$APPIMAGE --cli` route is for runtime
+/// invocation, not records).
+pub fn resolve_persistent_tool(name: &str) -> PathBuf {
+    let p = resolve_tool(name);
+    if p.ancestors().any(|a| a.as_os_str().to_string_lossy().starts_with("/tmp/.mount")) {
+        return home_dir().join(".local/bin").join(name);
+    }
+    p
 }
 
 pub(crate) fn realpath_lenient(path: &Path) -> PathBuf {
@@ -248,15 +260,20 @@ pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<O
     let out_pipe = child.stdout.take()?;
     let err_pipe = child.stderr.take()?;
     const MAX_CMD_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
-    let t_out = thread::spawn(move || {
+    // Reader threads report via channels; the caller never joins them
+    // unboundedly. A grandchild holding the pipe open must not hang us:
+    // on timeout we kill and return without waiting for the pipes.
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
         let mut v = Vec::new();
         let _ = out_pipe.take(MAX_CMD_OUTPUT_BYTES + 1).read_to_end(&mut v);
-        v
+        let _ = out_tx.send(v);
     });
-    let t_err = thread::spawn(move || {
+    thread::spawn(move || {
         let mut v = Vec::new();
         let _ = err_pipe.take(MAX_CMD_OUTPUT_BYTES + 1).read_to_end(&mut v);
-        v
+        let _ = err_tx.send(v);
     });
     let start = Instant::now();
     let status = loop {
@@ -266,14 +283,12 @@ pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<O
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = t_out.join();
-                let _ = t_err.join();
                 return None;
             }
         }
     };
-    let stdout = t_out.join().unwrap_or_default();
-    let stderr = t_err.join().unwrap_or_default();
+    let stdout = out_rx.recv_timeout(Duration::from_secs(2)).ok()?;
+    let stderr = err_rx.recv_timeout(Duration::from_secs(2)).ok()?;
     if stdout.len() as u64 > MAX_CMD_OUTPUT_BYTES || stderr.len() as u64 > MAX_CMD_OUTPUT_BYTES {
         return None;
     }
@@ -743,6 +758,16 @@ mod sysutil_hardening_tests {
     fn unescapes_proc_mounts_octal_sequences() {
         assert_eq!(unescape_proc_mount_path("/tmp/my\\040dir\\012line\\134slash\\011tab"), "/tmp/my dir\nline\\slash\ttab");
         assert_eq!(unescape_proc_mount_path("/tmp/\\134040keep"), "/tmp/\\040keep");
+    }
+
+    #[test]
+    fn run_with_timeout_returns_none_quickly_for_sleeping_child() {
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 10");
+        let out = run_with_timeout(&mut cmd, Duration::from_millis(150));
+        assert!(out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(3), "timeout must be bounded");
     }
 
     #[test]

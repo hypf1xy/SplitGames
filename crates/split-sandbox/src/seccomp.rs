@@ -244,6 +244,7 @@ pub fn build_seccomp_filter(
         libc::SYS_io_uring_setup,
         libc::SYS_keyctl,
         libc::SYS_add_key,
+        libc::SYS_clone3,
     ];
     for &nr in extra_allowed_syscalls {
         if nr < 0 || DANGEROUS_EXTRA.contains(&nr) {
@@ -302,4 +303,20 @@ pub fn apply_seccomp_filter(program: &BpfProgram) -> Result<(), SandboxError> {
 pub fn apply_seccomp_filter_all_threads(program: &BpfProgram) -> Result<(), SandboxError> {
     seccompiler::apply_filter_all_threads(program)
         .map_err(|e| SandboxError::Seccomp(format!("apply_filter_all_threads failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone3_is_dangerous_extra() {
+        let arch = current_target_arch().expect("arch");
+        assert!(build_seccomp_filter(
+            SeccompProfileKind::GameLauncher,
+            arch,
+            &[libc::SYS_clone3],
+        )
+        .is_err());
+    }
 }

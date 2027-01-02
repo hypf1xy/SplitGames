@@ -62,17 +62,34 @@ pub trait LobbyJoiner: Send + Sync {
 }
 
 /// Returns verified peer seat IDs discovered by the host seat (e.g. UDP
-/// discovery). Must not include `host_seat` and must be duplicate-free.
+/// discovery). `BTreeSet` guarantees duplicate-free, sorted results and
+/// excludes `host_seat` (implementations must filter it out).
 pub trait PeerDiscovery: Send + Sync {
     fn discovered_peers<'a>(
         &'a self,
         host_seat: u8,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, OrchestratorError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<std::collections::BTreeSet<u8>, OrchestratorError>> + Send + 'a>>;
+}
+
+/// A joining seat must differ from the host seat.
+pub fn validate_join_seat(seat: u8, host_seat: u8) -> Result<(), OrchestratorError> {
+    if seat == host_seat {
+        return Err(OrchestratorError::InvalidConfig(format!(
+            "seat {seat} cannot join its own lobby (host_seat {host_seat})"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_seat_must_differ_from_host() {
+        assert!(validate_join_seat(2, 1).is_ok());
+        assert!(validate_join_seat(1, 1).is_err());
+    }
 
     #[test]
     fn lobby_state_allows_expected_edges_and_rejects_skips() {

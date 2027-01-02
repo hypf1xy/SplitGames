@@ -697,6 +697,7 @@ impl Orchestrator {
         for (rs, _) in booted {
             let _ = rs.handle.stop().await;
         }
+        set.abort_all();
         while let Some(joined) = set.join_next().await {
             if let Ok(Ok(pair)) = joined {
                 let _ = pair.0.handle.stop().await;
@@ -710,6 +711,9 @@ impl Orchestrator {
         &self,
         mut set: JoinSet<Result<(RunningSeat, String), OrchestratorError>>,
     ) {
+        // Abort first so a hung boot task cannot block drain indefinitely,
+        // then drain the aborted tasks and stop any that completed.
+        set.abort_all();
         while let Some(joined) = set.join_next().await {
             if let Ok(Ok(pair)) = joined {
                 let _ = pair.0.handle.stop().await;
@@ -1102,6 +1106,7 @@ impl Orchestrator {
             inner.seats.keys().copied().collect()
         };
         for seat in active_seats.iter().copied().filter(|s| *s != lobby.host_seat) {
+            crate::lobby::validate_join_seat(seat, lobby.host_seat)?;
             let res = tokio::time::timeout(
                 join_timeout,
                 joiner.join_seat(seat, lobby.host_seat, lobby.join_method),
@@ -1172,14 +1177,9 @@ impl Orchestrator {
                 return Err(err);
             }
         };
+        // BTreeSet is already sorted and duplicate-free.
         let discovered_ok = discovered.len() as u8 == expected
-            && discovered.iter().all(|s| *s != lobby.host_seat && active_seats.contains(s))
-            && {
-                let mut sorted = discovered.clone();
-                sorted.sort_unstable();
-                sorted.dedup();
-                sorted.len() == discovered.len()
-            };
+            && discovered.iter().all(|s| *s != lobby.host_seat && active_seats.contains(s));
         if !discovered_ok {
             let err = OrchestratorError::ProbeFailed(format!(
                 "peers_discovered mismatch: expected {expected}, discovered {discovered:?}"
@@ -1703,6 +1703,11 @@ impl Orchestrator {
 
         for rs in drained.into_iter().rev() {
             let seat = rs.spec.seat;
+            if rs.spec.is_remote
+                && let Some(capture) = &self.capture_backend
+            {
+                let _ = capture.stop_capture(seat);
+            }
             let _ = self.mesh.disconnect_seat(seat).await;
             let _ = self.compositor.release_seat(seat).await;
             let _ = rs.handle.stop().await;
@@ -1747,6 +1752,11 @@ impl Orchestrator {
         };
         for rs in drained.into_iter().rev() {
             let seat = rs.spec.seat;
+            if rs.spec.is_remote
+                && let Some(capture) = &self.capture_backend
+            {
+                let _ = capture.stop_capture(seat);
+            }
             let _ = self.mesh.disconnect_seat(seat).await;
             let _ = self.compositor.release_seat(seat).await;
             let _ = rs.handle.stop().await;

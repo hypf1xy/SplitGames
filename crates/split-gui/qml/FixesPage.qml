@@ -113,8 +113,16 @@ Item {
         fx.matches = Array.isArray(res.matches) ? res.matches : []
         fx.catalogCount = parseInt(res.catalog_count ?? 0) || 0
     }
+    function clearPendingFix() {
+        fx.pendingFixId = ""
+        fx.pendingVariantId = ""
+        fx.pendingFixSlug = ""
+        fx.pendingFixLabel = ""
+    }
     function doApply(fixId, variantId, confirmed) {
+        if (!fx.backend) return
         // Confirmed applies use the slug captured when the dialog opened.
+        // Unconfirmed applies must never read a stale pending slug.
         const targetSlug = (confirmed && fx.pendingFixSlug) ? fx.pendingFixSlug : fx.slug
         if (!targetSlug) {
             fx.showMsg(I18n.t("common.warning"), I18n.tr("Select a game first.", "Önce bir oyun seçin."), false)
@@ -157,7 +165,7 @@ Item {
             confirmDlg.open()
             return
         }
-        fx.doApply(fid, vid, true)
+        fx.doApply(fid, vid, false)
     }
     function importPath(fp) {
         if (!fp) return
@@ -595,6 +603,8 @@ Item {
         width: Math.min(420, fx.width - 40)
         standardButtons: Basic.Dialog.Yes | Basic.Dialog.No
         onAccepted: fx.doApply(fx.pendingFixId, fx.pendingVariantId, true)
+        onRejected: fx.clearPendingFix()
+        onClosed: fx.clearPendingFix()
         contentItem: Text {
             text: I18n.tr("This match has low confidence or came from the general catalog. Apply '", "Bu eşleşme düşük güvenli veya genel katalogdan seçildi. Uygulansın mı: '")
                 + fx.pendingFixLabel + "' -> " + fx.slug + "?"

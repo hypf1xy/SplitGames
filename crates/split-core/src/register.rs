@@ -1,7 +1,7 @@
 //! Lutris pga.db upsert, YAML, XDG .desktop entry, and desktop shortcut registration.
 
 use crate::atomic::unix_timestamp;
-use crate::sysutil::{base_dir, home_dir, valid_slug, which, write_atomic};
+use crate::sysutil::{base_dir, home_dir, resolve_persistent_tool, valid_slug, which, write_atomic};
 use regex::Regex;
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -121,10 +121,14 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
         .replace(['\r', '\n', '\0'], " ");
 
     let db_path = home.join(".local/share/lutris/pga.db");
-    if !db_path.is_file() {
-        return Err(format!("Lutris database not found: {}", db_path.display()));
-    }
-    let games_dir = home.join(".local/share/lutris/games");
+    let run_bin = resolve_persistent_tool("split-run");
+    let tile_bin = resolve_persistent_tool("split-tile");
+    let q_slug = shlex_quote(slug);
+    let mut yml_path: Option<PathBuf> = None;
+    let mut lutris_ready = false;
+    if db_path.is_file() {
+        lutris_ready = true;
+        let games_dir = home.join(".local/share/lutris/games");
     fs::create_dir_all(&games_dir).map_err(|e| e.to_string())?;
 
     let con = Connection::open(&db_path).map_err(|e| format!("Lutris DB error: {e}"))?;
@@ -139,7 +143,7 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
         )
         .ok();
 
-    let (gid, cfgname) = if let Some((id, cp, old_name)) = existing {
+    let (_gid, cfgname) = if let Some((id, cp, old_name)) = existing {
         if old_name != title {
             con.execute(
                 "UPDATE games SET name = ?1 WHERE id = ?2",
@@ -160,16 +164,16 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
         (id, cp)
     };
 
-    let run_bin = home.join(".local/bin/split-run");
-    let tile_bin = home.join(".local/bin/split-tile");
-    let q_slug = shlex_quote(slug);
-
     let run_exe_yaml = yaml_single_quote(&run_bin.display().to_string());
-    let yml_path = games_dir.join(format!("{cfgname}.yml"));
+    let yml_path_inner = games_dir.join(format!("{cfgname}.yml"));
     let yml = format!(
         "game:\n  args: {q_slug} --wait\n  exe: {run_exe_yaml}\nsystem:\n  disable_runtime: true\n  gamemode: false\n  mangohud: false\n"
     );
-    write_atomic(&yml_path, yml.as_bytes(), 0o644).map_err(|e| e.to_string())?;
+    write_atomic(&yml_path_inner, yml.as_bytes(), 0o644).map_err(|e| e.to_string())?;
+        yml_path = Some(yml_path_inner);
+    } else {
+        eprintln!("[split-register] WARN: Lutris database not found at {}; desktop entry still created.", db_path.display());
+    }
 
     let apps_dir = home.join(".local/share/applications");
     fs::create_dir_all(&apps_dir).map_err(|e| e.to_string())?;
@@ -240,11 +244,15 @@ pub fn register_game(slug: &str, no_desktop: bool) -> Result<(), String> {
             .stderr(Stdio::null())
             .status();
     }
-    println!(
-        "[split-register] Lutris ID={gid} ({}) + {} ready.",
-        yml_path.display(),
-        desk_path.display()
-    );
+    if lutris_ready {
+        println!(
+            "[split-register] Lutris entry ({}) + {} ready.",
+            yml_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            desk_path.display()
+        );
+    } else {
+        println!("[split-register] Desktop entry {} ready (Lutris skipped).", desk_path.display());
+    }
 
     if !no_desktop {
         let xdg_out = Command::new("xdg-user-dir")

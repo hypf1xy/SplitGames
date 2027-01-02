@@ -50,7 +50,8 @@ jobs:
           cargo test --locked -p split-gui
       - name: Build release binaries
         run: |
-          cargo build --release --locked -p split-cli -p split-backdrop -p split-tui -p split-net -p split-gui
+          cargo build --release --locked -p split-cli -p split-backdrop -p split-tui -p split-net -p split-gui -p split-mcp
+          cargo build --release --locked -p split-wasm-host --features wasm-hooks
       - name: Package tarball and AppImage
         run: |
           CARGO_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -73,6 +74,8 @@ jobs:
           install -m 0755 target/release/split-tui "${STAGE}/bin/split-tui"
           install -m 0755 target/release/split-netexec "${STAGE}/bin/split-netexec"
           install -m 0755 target/release/split-lan-relay "${STAGE}/bin/split-lan-relay"
+          install -m 0755 target/release/split-mcp "${STAGE}/bin/split-mcp"
+          install -m 0755 target/release/split-wasm-host "${STAGE}/bin/split-wasm-host"
           install -m 0644 assets/icons/* "${STAGE}/assets/icons/"
           install -m 0644 desktop/*.desktop "${STAGE}/desktop/"
           cp -a system "${STAGE}/system"
