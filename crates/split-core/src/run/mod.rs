@@ -865,7 +865,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                             .and_then(Value::as_object)
                             .unwrap_or(&empty_env);
                         let (init_gid, init_store) =
-                            doctor::resolve_umu_gameid_and_store(&cfg, cfg_env)?;
+                            doctor::resolve_umu_gameid_and_store(&cfg, cfg_env, slug)?;
                         doctor::validate_umu_launch_env(&init_gid, &init_store, &proton_path)?;
                         let mut e_init = base_env.clone();
                         e_init.insert("WINEPREFIX".into(), pfx.to_string_lossy().into_owned());
@@ -946,7 +946,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                                 .and_then(Value::as_object)
                                 .unwrap_or(&empty_env);
                             let (rt_gid, rt_store) =
-                                doctor::resolve_umu_gameid_and_store(&cfg, cfg_env)?;
+                                doctor::resolve_umu_gameid_and_store(&cfg, cfg_env, slug)?;
                             doctor::validate_umu_launch_env(&rt_gid, &rt_store, &proton_path)?;
                             let mut e_rt = base_env.clone();
                             e_rt.insert("WINEPREFIX".into(), pfx.to_string_lossy().into_owned());
@@ -1166,7 +1166,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                     }
                 };
                 env_d.insert("PROTON_VERB".into(), Value::String(verb));
-                let (gid, store) = doctor::resolve_umu_gameid_and_store(&cfg, &env_d)?;
+                let (gid, store) = doctor::resolve_umu_gameid_and_store(&cfg, &env_d, slug)?;
                 doctor::validate_umu_launch_env(&gid, &store, &proton_path)?;
                 env_d.insert("GAMEID".into(), Value::String(gid));
                 env_d.insert("STORE".into(), Value::String(store));

@@ -364,9 +364,13 @@ pub fn validate_umu_launch_env(
 }
 
 /// Resolves `(GAMEID, STORE)` from game config and env map without falling back to `umu-default` / `"none"`.
+/// When no `umu_gameid`/`steam_appid` is configured, the validated game
+/// slug is used as a unique GAMEID (never the generic `umu-default`),
+/// with `steam` as the default store.
 pub fn resolve_umu_gameid_and_store(
     cfg: &Map<String, Value>,
     env_d: &Map<String, Value>,
+    slug: &str,
 ) -> Result<(String, String), String> {
     let env_gid = env_d
         .get("GAMEID")
@@ -379,12 +383,14 @@ pub fn resolve_umu_gameid_and_store(
         Value::String(s) => s.trim().parse::<u64>().ok(),
         _ => None,
     });
-    let (gid, from_steam_appid) = if !env_gid.is_empty() {
+    let (gid, default_store_steam) = if !env_gid.is_empty() {
         (env_gid.to_owned(), false)
     } else if !cfg_gid.trim().is_empty() {
         (cfg_gid.trim().to_owned(), false)
     } else if let Some(aid) = appid {
         (format!("umu-{aid}"), true)
+    } else if valid_slug(slug) {
+        (slug.to_owned(), true)
     } else {
         (String::new(), false)
     };
@@ -399,7 +405,7 @@ pub fn resolve_umu_gameid_and_store(
         env_store.to_owned()
     } else if !cfg_store.trim().is_empty() {
         cfg_store.trim().to_owned()
-    } else if from_steam_appid {
+    } else if default_store_steam {
         "steam".to_owned()
     } else {
         String::new()
@@ -2225,25 +2231,42 @@ mod tests {
 
         let mut cfg = Map::new();
         let env_d = Map::new();
-        let (gid, st) = resolve_umu_gameid_and_store(&cfg, &env_d).unwrap();
+        let (gid, st) = resolve_umu_gameid_and_store(&cfg, &env_d, "").unwrap();
         assert!(validate_umu_launch_env(&gid, &st, &valid_proton).is_err());
 
         cfg.insert("steam_appid".into(), json!(480));
-        let (gid2, st2) = resolve_umu_gameid_and_store(&cfg, &env_d).unwrap();
+        let (gid2, st2) = resolve_umu_gameid_and_store(&cfg, &env_d, "").unwrap();
         assert_eq!(gid2, "umu-480");
         assert_eq!(st2, "steam");
         assert!(validate_umu_launch_env(&gid2, &st2, &valid_proton).is_ok());
 
         cfg.insert("umu_store".into(), json!("none"));
-        let (gid3, st3) = resolve_umu_gameid_and_store(&cfg, &env_d).unwrap();
+        let (gid3, st3) = resolve_umu_gameid_and_store(&cfg, &env_d, "").unwrap();
         assert!(validate_umu_launch_env(&gid3, &st3, &valid_proton).is_err());
 
         let mut cfg_nonsteam = Map::new();
         cfg_nonsteam.insert("umu_gameid".into(), json!("umu-custom-123"));
-        let (gid4, st4) = resolve_umu_gameid_and_store(&cfg_nonsteam, &env_d).unwrap();
+        let (gid4, st4) = resolve_umu_gameid_and_store(&cfg_nonsteam, &env_d, "").unwrap();
         assert_eq!(gid4, "umu-custom-123");
         assert_eq!(st4, "");
         assert!(validate_umu_launch_env(&gid4, &st4, &valid_proton).is_err());
+    }
+
+    #[test]
+    fn umu_resolution_falls_back_to_valid_slug_not_umu_default() {
+        let dir = tempdir().unwrap();
+        let valid_proton = dir.path().join("GE-Proton");
+        fs::create_dir_all(&valid_proton).unwrap();
+        fs::write(valid_proton.join("proton"), "#!/bin/sh\n").unwrap();
+        let cfg = Map::new();
+        let env_d = Map::new();
+        let (gid, st) = resolve_umu_gameid_and_store(&cfg, &env_d, "cod-bo2-mp").unwrap();
+        assert_eq!(gid, "cod-bo2-mp");
+        assert_eq!(st, "steam");
+        assert!(validate_umu_launch_env(&gid, &st, &valid_proton).is_ok());
+        // Invalid/empty slug must not invent a GAMEID.
+        let (gid2, st2) = resolve_umu_gameid_and_store(&cfg, &env_d, "").unwrap();
+        assert!(validate_umu_launch_env(&gid2, &st2, &valid_proton).is_err());
     }
 
     #[test]
