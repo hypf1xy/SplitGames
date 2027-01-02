@@ -84,7 +84,7 @@ sha2 = "0.11.3"
 hex = "0.4.3"
 landlock = "0.4.8"
 seccompiler = "0.5.0"
-tokio = { version = "=1.55.0", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process", "signal"] }
+tokio = { version = "=1.55.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process", "signal"] }
 oxc_parser = "0.164.0"
 oxc_allocator = "0.164.0"
 oxc_ast = "0.164.0"
